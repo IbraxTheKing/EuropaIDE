@@ -1,28 +1,58 @@
-//! Point d'entree d'EuropaIDE. Pour l'instant : verifie le lien avec le Core C++.
-//! La fenetre NativeUI arrivera quand le sous-module NativeUI sera ajoute.
+//! Point d'entrée d'EuropaIDE : vérifie le Core C++, puis ouvre la fenêtre.
+//!
+//! ```text
+//! europa-shell [dossier [fichier…]]   ouvre le dossier (par défaut : dossier
+//!                                     courant) et les fichiers donnés
+//! europa-shell --selftest    vérifie le lien avec le Core, sans fenêtre
+//! ```
 
 mod core_ffi;
+mod ui;
+mod workspace;
 
+#[cfg(test)]
+mod testutil;
+
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let selftest = std::env::args().any(|a| a == "--selftest");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let selftest = args.iter().any(|a| a == "--selftest");
 
     let abi = core_ffi::abi_version();
     if abi != core_ffi::EXPECTED_ABI_VERSION {
         eprintln!("ABI du Core incompatible : {abi}, attendue {}", core_ffi::EXPECTED_ABI_VERSION);
         return ExitCode::from(3);
     }
-
-    println!("EuropaIDE {} (ABI du Core {abi})", core_ffi::version());
+    let core_version = core_ffi::version();
+    println!("EuropaIDE {} (Core {core_version}, ABI {abi})", env!("CARGO_PKG_VERSION"));
 
     if selftest {
         let code = core_ffi::selftest();
         if code != 0 {
-            eprintln!("selftest du Core en echec (code {code})");
+            eprintln!("selftest du Core en échec (code {code})");
             return ExitCode::FAILURE;
         }
         println!("selftest du Core : OK");
+        return ExitCode::SUCCESS;
     }
+
+    let mut paths = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from);
+    let root = paths.next().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let root = root.canonicalize().unwrap_or(root);
+    if !root.is_dir() {
+        eprintln!("{} n'est pas un dossier", root.display());
+        return ExitCode::from(2);
+    }
+
+    let app = nativeui::Application::new("org.europaide.EuropaIDE");
+    let workbench = ui::Workbench::new(root.clone(), core_version);
+    for f in paths {
+        let f = if f.is_absolute() { f } else { root.join(f) };
+        workbench.open(&f);
+    }
+    workbench.show();
+    app.exec();
     ExitCode::SUCCESS
 }
