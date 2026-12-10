@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.europaide.org/edition/v1.json",
+  "title": "EuropaIDE — manifeste d'édition (edition.json), version 1 (brouillon v0.1)",
+  "type": "object",
+  "required": ["manifestVersion", "edition", "core", "mods"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "manifestVersion": { "const": 1 },
+    "edition": {
+      "type": "object", "required": ["id", "name", "version"], "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$" },
+        "name": { "type": "string" },
+        "version": { "$ref": "#/$defs/semver" },
+        "description": { "type": "string" },
+        "extends": { "type": "string", "description": "Édition de base dont la liste de Mods est reprise (ex. Full étend C++ et .NET)." }
+      }
+    },
+    "core": {
+      "type": "object", "required": ["version"], "additionalProperties": false,
+      "properties": { "version": { "$ref": "#/$defs/semver", "description": "Version exacte du Core livrée." } }
+    },
+    "platforms": { "type": "array", "uniqueItems": true, "items": { "enum": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"] } },
+    "mods": {
+      "type": "array", "minItems": 0,
+      "items": {
+        "type": "object", "required": ["id", "version"], "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$" },
+          "version": { "$ref": "#/$defs/semver", "description": "Version exacte : une édition est reproductible." },
+          "presence": { "enum": ["required", "recommended", "optional"], "default": "required" },
+          "platforms": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "components": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["id", "version"], "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "version": { "type": "string" },
+          "presence": { "enum": ["required", "recommended", "optional"], "default": "recommended" },
+          "install": { "enum": ["bundled", "on-demand", "system"], "default": "on-demand" },
+          "platforms": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "defaults": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "settings": { "type": "object", "description": "Valeurs par défaut des paramètres (Core et Mods)." },
+        "layout": { "type": "string", "description": "Disposition initiale des panneaux." },
+        "theme": { "type": "string" },
+        "aiEnabled": { "type": "boolean", "default": false }
+      }
+    }
+  },
+  "$defs": {
+    "semver": { "type": "string", "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$" }
+  }
+}

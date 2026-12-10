@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schemas.europaide.org/edition/v1.json",
+  "manifestVersion": 1,
+  "edition": {
+    "id": "com.europaide.edition.base",
+    "name": "EuropaIDE",
+    "version": "0.1.0",
+    "description": "Mods présents dans toutes les éditions : Git, Docker/Podman, HTML/CSS/JSON et Intelligence (IA facultative, désactivée par défaut). Les autres éditions l'étendent (« extends »)."
+  },
+  "core": { "version": "0.1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "mods": [
+    { "id": "com.europaide.git", "version": "0.1.0", "presence": "required" },
+    { "id": "com.europaide.docker", "version": "0.1.0", "presence": "required" },
+    { "id": "com.europaide.web", "version": "0.1.0", "presence": "required" },
+    { "id": "com.europaide.intelligence", "version": "0.1.0", "presence": "required" }
+  ],
+  "defaults": {
+    "aiEnabled": false
+  }
+}

@@ -1,0 +1,18 @@
+europa_add_library(mods
+  SOURCES src/manifest.cpp src/host.cpp src/lsp_session.cpp
+  DEPS    europa::base europa::process europa::rpc
+  TESTS   tests/manifest_tests.cpp tests/host_tests.cpp tests/lsp_tests.cpp)
+
+if(EUROPA_BUILD_TESTS)
+  # Mod de test : repond aux commandes, publie une vue, peut planter.
+  add_executable(europa_mods_test_mod tests/test_mod.cpp)
+  target_link_libraries(europa_mods_test_mod PRIVATE europa::rpc)
+  europa_apply_warnings(europa_mods_test_mod)
+  add_executable(europa_mods_test_lsp tests/test_lsp_server.cpp)
+  target_link_libraries(europa_mods_test_lsp PRIVATE europa::rpc)
+  europa_apply_warnings(europa_mods_test_lsp)
+  add_dependencies(europa_mods_tests europa_mods_test_mod europa_mods_test_lsp)
+  target_compile_definitions(europa_mods_tests PRIVATE
+    EUROPA_TEST_MOD="$<TARGET_FILE:europa_mods_test_mod>"
+    EUROPA_TEST_LSP="$<TARGET_FILE:europa_mods_test_lsp>")
+endif()

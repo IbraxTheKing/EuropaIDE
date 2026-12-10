@@ -1,0 +1,817 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.europaide.org/mod/v1.json",
+  "title": "EuropaIDE — manifeste de Mod (mod.json), version 1 (brouillon v0.1)",
+  "type": "object",
+  "required": [
+    "manifestVersion",
+    "id",
+    "name",
+    "version",
+    "description",
+    "category",
+    "publisher",
+    "license",
+    "engines",
+    "platforms"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "manifestVersion": {
+      "const": 1,
+      "description": "Version du format de manifeste (entier, change seulement en cas de rupture du format)."
+    },
+    "id": {
+      "$ref": "#/$defs/modId"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300
+    },
+    "category": {
+      "enum": [
+        "language",
+        "environment",
+        "integration",
+        "intelligence"
+      ]
+    },
+    "publisher": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$"
+    },
+    "license": {
+      "type": "string",
+      "description": "Expression SPDX, ex. Apache-2.0 OR MIT."
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri"
+    },
+    "repository": {
+      "type": "string",
+      "format": "uri"
+    },
+    "icon": {
+      "$ref": "#/$defs/relPath"
+    },
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 10,
+      "uniqueItems": true
+    },
+    "l10n": {
+      "$ref": "#/$defs/relPath",
+      "description": "Dossier des traductions (name, description, libellés)."
+    },
+    "engines": {
+      "type": "object",
+      "required": [
+        "core",
+        "modApi"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "core": {
+          "$ref": "#/$defs/range",
+          "description": "Versions du Core acceptées (min et max), ex. >=1.0.0 <2.0.0."
+        },
+        "modApi": {
+          "$ref": "#/$defs/range",
+          "description": "Version de l'API des Mods requise, ex. ^1.4."
+        },
+        "nativeAbi": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Version de l'ABI C du point d'entrée natif. Obligatoire si entryPoints.native existe."
+        }
+      }
+    },
+    "platforms": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/platformOrAny"
+      }
+    },
+    "platformRequirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "windows": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "minVersion": {
+              "type": "string"
+            }
+          }
+        },
+        "macos": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "minVersion": {
+              "type": "string"
+            }
+          }
+        },
+        "linux": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "libc": {
+              "enum": [
+                "glibc",
+                "musl"
+              ]
+            },
+            "minGlibc": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mods": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/modId"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/dependency"
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/capabilityName"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/dependency"
+          }
+        },
+        "components": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/componentId"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/componentDependency"
+          }
+        }
+      }
+    },
+    "conflicts": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/modId"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/range"
+      }
+    },
+    "provides": {
+      "type": "object",
+      "description": "Capacités offertes aux autres Mods, avec leur version.",
+      "propertyNames": {
+        "$ref": "#/$defs/capabilityName"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/semver"
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/permission"
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "isolation": {
+          "enum": [
+            "in-process",
+            "process",
+            "sandbox"
+          ],
+          "default": "process"
+        },
+        "maxMemoryMb": {
+          "type": "integer",
+          "minimum": 16
+        },
+        "restartPolicy": {
+          "enum": [
+            "never",
+            "on-failure"
+          ],
+          "default": "on-failure"
+        }
+      }
+    },
+    "activation": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(onStartup|onLanguage:[a-z0-9.+#-]+|onCommand:[A-Za-z0-9._-]+|workspaceContains:.+|onProjectType:[a-z0-9.-]+|onDebug:[a-z0-9.-]+|onView:[A-Za-z0-9._-]+|onCapability:[a-z0-9.-]+)$"
+      },
+      "description": "Évènements qui déclenchent le chargement du Mod. Absent = chargement à la demande uniquement via ses contributions."
+    },
+    "entryPoints": {
+      "type": "object",
+      "description": "Absent = Mod purement déclaratif (thème, grammaire, modèles).",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "native": {
+          "type": "object",
+          "required": [
+            "library"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "library": {
+              "$ref": "#/$defs/platformPath"
+            },
+            "symbol": {
+              "type": "string",
+              "default": "europa_mod_entry"
+            }
+          }
+        },
+        "process": {
+          "type": "object",
+          "required": [
+            "executable"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "executable": {
+              "$ref": "#/$defs/platformPath"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "transport": {
+              "enum": [
+                "stdio",
+                "pipe"
+              ],
+              "default": "stdio"
+            },
+            "protocol": {
+              "const": "jsonrpc-2.0",
+              "default": "jsonrpc-2.0"
+            }
+          }
+        },
+        "languageServers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/externalServer"
+          }
+        },
+        "debugAdapters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/externalServer"
+          }
+        }
+      }
+    },
+    "contributes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "aliases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "filenames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "grammar": {
+                "$ref": "#/$defs/relPath"
+              },
+              "configuration": {
+                "$ref": "#/$defs/relPath"
+              }
+            }
+          }
+        },
+        "commands": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "category": {
+                "type": "string"
+              },
+              "icon": {
+                "$ref": "#/$defs/relPath"
+              },
+              "menu": {
+                "type": "boolean",
+                "default": true,
+                "description": "false : la commande n'apparaît pas dans le menu Outils (elle attend des arguments)."
+              }
+            }
+          }
+        },
+        "keybindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "command",
+              "key"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "key": {
+                "type": "string"
+              },
+              "mac": {
+                "type": "string"
+              },
+              "when": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "settings": {
+          "$ref": "#/$defs/relPath",
+          "description": "Fichier JSON Schema des paramètres du Mod."
+        },
+        "themes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relPath"
+          }
+        },
+        "templates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title",
+              "path"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "path": {
+                "$ref": "#/$defs/relPath"
+              }
+            }
+          }
+        },
+        "projectTypes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "detect"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "detect": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "buildSystems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "views": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title",
+              "location"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "location": {
+                "enum": [
+                  "sidebar",
+                  "panel",
+                  "editor",
+                  "statusbar"
+                ]
+              },
+              "container": {
+                "type": "string",
+                "description": "Conteneur de la barre latérale : « scm » (Contrôle de code source) ou un id de contributes.viewContainers. Défaut : scm."
+              },
+              "icon": {
+                "type": "string",
+                "description": "Icône nommée (docs/mods/protocole.md)."
+              }
+            }
+          }
+        },
+        "viewContainers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "title"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "icon": {
+                "type": "string",
+                "description": "Icône nommée (docs/mods/protocole.md)."
+              }
+            }
+          }
+        }
+      }
+    },
+    "services": {
+      "type": "object",
+      "description": "Interfaces que le Mod expose aux autres Mods via le Core (jamais en accès direct).",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9.-]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/semver"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "entryPoints": {
+            "required": [
+              "native"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "engines": {
+            "required": [
+              "core",
+              "modApi",
+              "nativeAbi"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "modId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*){2,}$",
+      "maxLength": 128
+    },
+    "componentId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "capabilityName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+    },
+    "range": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[0-9xX*^~<>=|. +A-Za-z-]+$",
+      "description": "Plage SemVer : *, 1.x, ^1.4, ~1.4.2, >=1.2.0 <2.0.0, combinaisons avec ||."
+    },
+    "platform": {
+      "enum": [
+        "windows-x64",
+        "windows-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "macos-x64",
+        "macos-arm64"
+      ]
+    },
+    "platformOrAny": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/platform"
+        },
+        {
+          "const": "any"
+        }
+      ]
+    },
+    "relPath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\.\\.)[^\\\\:]+$"
+    },
+    "platformPath": {
+      "description": "Chemin relatif ; ${platform}, ${os}, ${arch}, ${libext} (.dll/.so/.dylib) et ${exe} (.exe ou vide) sont substitués.",
+      "$ref": "#/$defs/relPath"
+    },
+    "presence": {
+      "enum": [
+        "required",
+        "recommended",
+        "optional"
+      ],
+      "default": "required"
+    },
+    "dependency": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/range"
+        },
+        {
+          "type": "object",
+          "required": [
+            "version"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "$ref": "#/$defs/range"
+            },
+            "presence": {
+              "$ref": "#/$defs/presence"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "platforms": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/platform"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "componentDependency": {
+      "type": "object",
+      "required": [
+        "version"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/range"
+        },
+        "presence": {
+          "$ref": "#/$defs/presence"
+        },
+        "install": {
+          "enum": [
+            "bundled",
+            "on-demand",
+            "system"
+          ],
+          "default": "on-demand"
+        },
+        "detect": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Commandes ou chemins pour trouver une installation système existante."
+        },
+        "platforms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/platform"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "externalServer": {
+      "type": "object",
+      "required": [
+        "id",
+        "command"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string",
+          "description": "Exécutable ; ${component:<id>} renvoie au dossier d'un composant partagé."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "transport": {
+          "enum": [
+            "stdio",
+            "socket"
+          ],
+          "default": "stdio"
+        },
+        "initializationOptions": {
+          "type": "object",
+          "description": "Options envoyées dans la requête initialize."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Réponses à workspace/configuration (par section : « css », « html.format »…)."
+        }
+      }
+    },
+    "permission": {
+      "type": "object",
+      "required": [
+        "id",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "enum": [
+            "fs.read",
+            "fs.write",
+            "project.read",
+            "project.write",
+            "process.spawn",
+            "network",
+            "terminal",
+            "system.info",
+            "environment.manage",
+            "secrets",
+            "clipboard",
+            "mod.services"
+          ]
+        },
+        "scope": {
+          "type": "object",
+          "description": "Restreint la permission. Clés selon la permission : paths, executables, hosts, services, keys.",
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "executables": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "services": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "keys": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 5,
+          "description": "Affiché à l'utilisateur lors de la demande."
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false,
+          "description": "true = demandée à l'exécution, le Mod fonctionne sans."
+        }
+      }
+    }
+  }
+}

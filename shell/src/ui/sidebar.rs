@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use nativeui::prelude::*;
+use serde_json::Value;
 
+use super::mod_views::{self, ModView, ViewAction};
 use crate::workspace::{self, FileTree, Row, SearchHit};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,6 +19,28 @@ pub enum View {
     SourceControl,
     Run,
     Mods,
+}
+
+/// Conteneur de vues fourni par les Mods : la page Contrôle de code source
+/// (« scm ») ou une page ajoutée à la barre (« docker », « intelligence »…).
+struct Container {
+    id: String,
+    title: String,
+    page_index: usize,
+    page: VBoxLayout,
+    placeholder: Option<VBoxLayout>,
+    views: Vec<(String, Rc<ModView>)>,
+}
+
+/// État d'un Mod, pour la page Mods.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub state: String,
+    pub error: String,
 }
 
 const VIEWS: [(View, StandardIcon, &str); 5] = [
@@ -29,7 +53,9 @@ const VIEWS: [(View, StandardIcon, &str); 5] = [
 
 pub struct Sidebar {
     pub root: VBoxLayout,
-    buttons: Vec<PushButton>,
+    bar: HBoxLayout,
+    buttons: RefCell<Vec<PushButton>>,
+    titles: RefCell<Vec<String>>,
     pages: StackedWidget,
     title: Label,
     visible: Cell<bool>,
@@ -43,10 +69,22 @@ pub struct Sidebar {
     search_results: ListWidget,
     hits: RefCell<Vec<SearchHit>>,
     search_summary: Label,
-    // Contrôle de code source
+    // Contrôle de code source et conteneurs des Mods
     branch_label: Label,
+    containers: RefCell<Vec<Container>>,
+    // Mods
+    mods_list: ListWidget,
+    mods: RefCell<Vec<ModInfo>>,
+    mod_detail: Label,
+    mod_toggle: PushButton,
     /// Fichier choisi dans l'explorateur ou les résultats de recherche.
     pub file_activated: Signal<PathBuf>,
+    /// Action dans une vue d'un Mod.
+    pub view_action: Signal<ViewAction>,
+    /// Vue d'un Mod affichée (active le Mod au besoin).
+    pub view_opened: Signal<String>,
+    /// Activer (true) ou désactiver un Mod.
+    pub mod_enabled: Signal<(String, bool)>,
 }
 
 impl Sidebar {
@@ -68,6 +106,7 @@ impl Sidebar {
                 b
             })
             .collect();
+        let titles = VIEWS.iter().map(|(_, _, t)| t.to_string()).collect();
         root.add_widget(&bar);
         root.add_widget(&Separator::new());
 
@@ -102,17 +141,22 @@ impl Sidebar {
         search_page.add_widget(&results_scroll);
         pages.add_widget(&search_page);
 
-        // Contrôle de code source.
-        let scm = VBoxLayout::with_spacing(8);
-        scm.set_contents_margins(12, 4, 12, 8);
+        // Contrôle de code source : vues des Mods (Git), sinon la branche.
+        let scm = VBoxLayout::with_spacing(4);
+        let scm_placeholder = VBoxLayout::with_spacing(8);
+        scm_placeholder.set_contents_margins(12, 4, 12, 8);
         let branch_row = HBoxLayout::with_spacing(6);
         branch_row.add_widget(&Icon::sized(StandardIcon::Branch, 16));
         let branch_label = Label::new("");
         branch_row.add_widget(&branch_label);
-        scm.add_widget(&branch_row);
-        scm.add_widget(&note("Les modifications, l'indexation et les commits arriveront avec le Mod Git (intégration)."));
-        scm.add_stretch();
-        pages.add_widget(&scm);
+        scm_placeholder.add_widget(&branch_row);
+        let scm_note = note("Le Mod Git (com.europaide.git) n'est pas chargé : les modifications et les commits apparaîtront ici.");
+        scm_placeholder.add_widget(&scm_note);
+        scm.add_widget(&scm_placeholder);
+        let scm_scroll = ScrollArea::new();
+        scm_scroll.set_widget(&scm);
+        scm_scroll.set_vexpand(true);
+        pages.add_widget(&scm_scroll);
 
         // Exécution et débogage.
         let run = VBoxLayout::with_spacing(8);
@@ -124,30 +168,26 @@ impl Sidebar {
         run.add_stretch();
         pages.add_widget(&run);
 
-        // Mods.
+        // Mods : ceux que l'hôte a trouvés, avec leur état.
         let mods = VBoxLayout::with_spacing(8);
         mods.set_contents_margins(12, 4, 12, 8);
-        mods.add_widget(&note("Mods officiels prévus (phase 2) :"));
-        let list = ListWidget::new();
-        list.set_items(
-            [
-                ("C/C++", "com.europaide.cpp — clangd, CMake, LLDB"),
-                ("SDK .NET", "com.europaide.dotnet.sdk — C#, MSBuild"),
-                ("Git", "com.europaide.git — contrôle de code source"),
-                ("Docker / Podman", "com.europaide.containers — conteneurs"),
-                ("Intelligence", "com.europaide.ai — modèles locaux (ONNX, llama.cpp)"),
-            ]
-            .iter()
-            .map(|(t, s)| ListItem { title: (*t).into(), subtitle: Some((*s).into()), icon: Some(StandardIcon::Extensions), indent: 0 })
-            .collect(),
-        );
-        mods.add_widget(&list);
-        mods.add_stretch();
+        let mods_list = ListWidget::new();
+        let mods_scroll = ScrollArea::new();
+        mods_scroll.set_widget(&mods_list);
+        mods_scroll.set_vexpand(true);
+        let mod_detail = note("Aucun Mod trouvé. Ils sont cherchés dans le dossier mods/ à côté d'EuropaIDE (ou EUROPA_MODS_DIR).");
+        let mod_toggle = PushButton::new("Désactiver");
+        mod_toggle.set_visible(false);
+        mods.add_widget(&mods_scroll);
+        mods.add_widget(&mod_detail);
+        mods.add_widget(&mod_toggle);
         pages.add_widget(&mods);
 
         let s = Self {
             root,
-            buttons,
+            bar,
+            buttons: RefCell::new(buttons),
+            titles: RefCell::new(titles),
             pages,
             title,
             visible: Cell::new(true),
@@ -160,7 +200,22 @@ impl Sidebar {
             hits: RefCell::new(Vec::new()),
             search_summary,
             branch_label,
+            containers: RefCell::new(vec![Container {
+                id: "scm".into(),
+                title: "Contrôle de code source".into(),
+                page_index: 2,
+                page: scm,
+                placeholder: Some(scm_placeholder),
+                views: Vec::new(),
+            }]),
+            mods_list,
+            mods: RefCell::new(Vec::new()),
+            mod_detail,
+            mod_toggle,
             file_activated: Signal::new(),
+            view_action: Signal::new(),
+            view_opened: Signal::new(),
+            mod_enabled: Signal::new(),
         };
         s.show(View::Explorer);
         s
@@ -176,17 +231,191 @@ impl Sidebar {
 
     pub fn show(&self, v: View) {
         let i = VIEWS.iter().position(|(x, _, _)| *x == v).unwrap_or(0);
-        for (n, b) in self.buttons.iter().enumerate() {
+        self.show_page(i);
+    }
+
+    /// Affiche la page `i` (vues intégrées, puis conteneurs des Mods).
+    pub fn show_page(&self, i: usize) {
+        for (n, b) in self.buttons.borrow().iter().enumerate() {
             b.set_checked(n == i);
         }
         self.pages.set_current_index(i);
-        let title = match v {
-            View::Explorer => self.tree.borrow().root_name().to_uppercase(),
-            other => VIEWS.iter().find(|(x, _, _)| *x == other).map(|(_, _, t)| t.to_uppercase()).unwrap_or_default(),
-        };
-        self.title.set_text(title);
-        if v == View::SourceControl {
+        let title = if i == 0 { self.tree.borrow().root_name() } else { self.titles.borrow().get(i).cloned().unwrap_or_default() };
+        self.title.set_text(title.to_uppercase());
+        if i == 2 {
             self.branch_label.set_text(self.branch().map(|b| format!("Branche {b}")).unwrap_or_else(|| "Aucun dépôt Git dans ce dossier".into()));
+        }
+        let opened: Vec<String> = self
+            .containers
+            .borrow()
+            .iter()
+            .filter(|c| c.page_index == i)
+            .flat_map(|c| c.views.iter().map(|(id, _)| id.clone()))
+            .collect();
+        for v in opened {
+            self.view_opened.emit(&v);
+        }
+    }
+
+    // ── Mods ──
+
+    /// Met à jour la page Mods et crée les conteneurs et vues contribués.
+    pub fn set_mods(self: &Rc<Self>, mods: &[Value]) {
+        let infos: Vec<ModInfo> = mods
+            .iter()
+            .map(|m| ModInfo {
+                id: str_of(m, "id"),
+                name: str_of(m, "name"),
+                version: str_of(m, "version"),
+                description: str_of(m, "description"),
+                state: str_of(m, "state"),
+                error: str_of(m, "error"),
+            })
+            .collect();
+        if *self.mods.borrow() != infos {
+            self.mods_list.set_items(
+                infos
+                    .iter()
+                    .map(|m| ListItem {
+                        title: format!("{} {}", m.name, m.version),
+                        subtitle: Some(format!("{} — {}", state_label(&m.state), m.id)),
+                        icon: Some(match m.state.as_str() {
+                            "failed" => StandardIcon::Error,
+                            "running" => StandardIcon::Success,
+                            _ => StandardIcon::Extensions,
+                        }),
+                        indent: 0,
+                    })
+                    .collect(),
+            );
+            let selected = self.mods_list.current_row();
+            *self.mods.borrow_mut() = infos;
+            if selected.is_some() {
+                self.mods_list.set_current_row(selected);
+            }
+            self.show_mod_detail(selected);
+        }
+        for m in mods {
+            let contributes = m.get("contributes").cloned().unwrap_or(Value::Null);
+            for c in contributes.get("viewContainers").and_then(Value::as_array).into_iter().flatten() {
+                self.ensure_container(&str_of(c, "id"), &str_of(c, "title"), c.get("icon").and_then(Value::as_str).unwrap_or(""));
+            }
+            for v in contributes.get("views").and_then(Value::as_array).into_iter().flatten() {
+                if v.get("location").and_then(Value::as_str).unwrap_or("sidebar") != "sidebar" {
+                    continue;
+                }
+                let container = v.get("container").and_then(Value::as_str).unwrap_or("scm");
+                self.ensure_view(container, &str_of(v, "id"), &str_of(v, "title"));
+            }
+        }
+    }
+
+    fn show_mod_detail(&self, row: Option<usize>) {
+        let mods = self.mods.borrow();
+        match row.and_then(|r| mods.get(r)) {
+            Some(m) => {
+                let mut text = m.description.clone();
+                if !m.error.is_empty() {
+                    text = format!("{text}\n\nErreur : {}", m.error);
+                }
+                self.mod_detail.set_text(text);
+                let disabled = m.state == "disabled" || m.state == "failed";
+                self.mod_toggle.set_text(if disabled { "Activer" } else { "Désactiver" });
+                self.mod_toggle.set_visible(true);
+            }
+            None => {
+                self.mod_detail.set_text(if mods.is_empty() {
+                    "Aucun Mod trouvé. Ils sont cherchés dans le dossier mods/ à côté d'EuropaIDE (ou EUROPA_MODS_DIR)."
+                } else {
+                    "Choisissez un Mod pour voir son état."
+                });
+                self.mod_toggle.set_visible(false);
+            }
+        }
+    }
+
+    fn toggle_selected_mod(&self) {
+        let Some(m) = self.mods_list.current_row().and_then(|r| self.mods.borrow().get(r).cloned()) else { return };
+        let enable = m.state == "disabled" || m.state == "failed";
+        self.mod_enabled.emit(&(m.id, enable));
+    }
+
+    /// Crée (une fois) une page de la barre pour le conteneur `id`.
+    fn ensure_container(self: &Rc<Self>, id: &str, title: &str, icon: &str) {
+        if id.is_empty() || self.containers.borrow().iter().any(|c| c.id == id) {
+            return;
+        }
+        let b = PushButton::new("");
+        b.set_icon(mod_views::icon(icon).unwrap_or(StandardIcon::Extensions));
+        b.set_style(ButtonStyle::Flat);
+        b.set_tool_tip(title);
+        // Avant le bouton Mods, qui reste le dernier.
+        let index = self.buttons.borrow().len();
+        self.bar.insert_widget(index - 1, &b);
+        let page = VBoxLayout::with_spacing(4);
+        let scroll = ScrollArea::new();
+        scroll.set_widget(&page);
+        scroll.set_vexpand(true);
+        self.pages.add_widget(&scroll);
+        let w = Rc::downgrade(self);
+        b.clicked().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.show_page(index);
+            }
+        });
+        // L'ordre des boutons et celui des pages diffèrent (Mods reste le
+        // dernier bouton) : on range les boutons par indice de page.
+        self.buttons.borrow_mut().push(b);
+        self.titles.borrow_mut().push(title.to_string());
+        self.containers.borrow_mut().push(Container {
+            id: id.into(),
+            title: title.into(),
+            page_index: index,
+            page,
+            placeholder: None,
+            views: Vec::new(),
+        });
+    }
+
+    fn ensure_view(self: &Rc<Self>, container: &str, id: &str, title: &str) {
+        if id.is_empty() || self.containers.borrow().iter().any(|c| c.views.iter().any(|(v, _)| v == id)) {
+            return;
+        }
+        if !self.containers.borrow().iter().any(|c| c.id == container) {
+            self.ensure_container(container, title, "");
+        }
+        let view = ModView::new(id);
+        let w = Rc::downgrade(self);
+        view.action.connect(move |a| {
+            if let Some(me) = w.upgrade() {
+                me.view_action.emit(a);
+            }
+        });
+        let mut containers = self.containers.borrow_mut();
+        let Some(c) = containers.iter_mut().find(|c| c.id == container) else { return };
+        if let Some(p) = c.placeholder.take() {
+            p.set_visible(false);
+        }
+        // Plusieurs vues dans un conteneur : chacune sous son titre.
+        if !c.views.is_empty() || title != c.title {
+            let h = Label::styled(&title.to_uppercase(), TextStyle::Caption);
+            h.set_tone(Tone::Dim);
+            h.set_contents_margins(10, 8, 10, 0);
+            c.page.add_widget(&h);
+        }
+        c.page.add_widget(&view.root);
+        c.views.push((id.to_string(), view));
+    }
+
+    /// Contenu d'une vue envoyé par son Mod.
+    pub fn update_view(&self, id: &str, content: &Value) -> bool {
+        let view = self.containers.borrow().iter().flat_map(|c| c.views.iter()).find(|(v, _)| v == id).map(|(_, v)| v.clone());
+        match view {
+            Some(v) => {
+                v.update(content);
+                true
+            }
+            None => false,
         }
     }
 
@@ -303,7 +532,7 @@ pub fn wire(s: &Rc<Sidebar>) {
             }
         }
     });
-    for (n, b) in s.buttons.iter().enumerate() {
+    for (n, b) in s.buttons.borrow().iter().enumerate() {
         let me = Rc::downgrade(s);
         b.clicked().connect(move |_| {
             if let Some(me) = me.upgrade() {
@@ -311,6 +540,18 @@ pub fn wire(s: &Rc<Sidebar>) {
             }
         });
     }
+    let me = Rc::downgrade(s);
+    s.mods_list.current_row_changed().connect(move |row| {
+        if let Some(me) = me.upgrade() {
+            me.show_mod_detail(*row);
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.mod_toggle.clicked().connect(move |_| {
+        if let Some(me) = me.upgrade() {
+            me.toggle_selected_mod();
+        }
+    });
     let me = Rc::downgrade(s);
     s.query.text_changed().connect(move |t| {
         if let Some(me) = me.upgrade() {
@@ -321,6 +562,22 @@ pub fn wire(s: &Rc<Sidebar>) {
 
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+fn str_of(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn state_label(state: &str) -> &'static str {
+    match state {
+        "running" => "actif",
+        "starting" => "démarrage…",
+        "inactive" => "en attente",
+        "stopped" => "arrêté",
+        "failed" => "en échec",
+        "disabled" => "désactivé",
+        _ => "inconnu",
+    }
 }
 
 fn note(text: &str) -> Label {

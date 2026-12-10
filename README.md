@@ -16,8 +16,16 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `core/async` | pool de threads, `Strand`, `Task<T>` (coroutines), exécuteur UI | testé |
 | `core/events` | Event System : bus typé + événements JSON nommés | testé |
 | `core/text` | tampon de texte des éditeurs : lignes UTF-8, annuler/rétablir, état enregistré | testé |
-| `core/capi` | API C du Core, appelée par le shell Rust (version, tampon de texte) | testé |
-| `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core | première interface |
+| `core/process` | processus enfants avec tubes (fork/exec, CreateProcessW + Job Windows) | testé |
+| `core/rpc` | JSON-RPC 2.0 avec le cadrage de LSP : requêtes dans les deux sens, processus enfant, stdio | testé |
+| `core/mods` | hôte des Mods : `mod.json`, activation, un processus par Mod, relance, vues et commandes, client LSP | testé |
+| `core/capi` | API C du Core, appelée par le shell Rust (version, tampon de texte, hôte des Mods) | testé |
+| `sdk/` | SDK C++ des Mods hors processus (`europa::modsdk`) | testé |
+| `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
+| `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
+| `mods/web` | Mod HTML/CSS/JSON : serveurs de langage de VS Code (Node.js installé à la demande), grammaires | testé |
+| `mods/intelligence` | Mod Intelligence : assistant (llama.cpp local ou point d'accès compatible OpenAI), désactivé par défaut | testé |
+| `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core ; coloration, diagnostics, complétion, formatage | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 
 ![EuropaIDE sous GNOME](docs/screenshots/workbench-gnome.png)
@@ -37,6 +45,45 @@ plusieurs lignes, couper/copier/coller (ligne entière sans sélection),
 annuler/rétablir par mots, guides d'indentation, thème sombre/clair et accent
 du système. La coloration syntaxique viendra des Mods de langage, comme
 construire, exécuter et déboguer.
+
+### Mods
+
+Les Mods officiels sont des exécutables lancés par le Core, un processus par
+Mod, qui dialoguent avec lui en JSON-RPC ([protocole](docs/mods/protocole.md)).
+Ils sont construits avec l'IDE dans `build/<preset>/mods/` et présents dans
+toutes les éditions ([`editions/base.edition.json`](editions/base.edition.json)) :
+Git, Docker/Podman, HTML/CSS/JSON et Intelligence (désactivée par défaut). La
+page **Mods** de la barre latérale montre leur état et permet de les activer
+ou désactiver ; leurs commandes sont dans le menu **Outils**.
+
+Paramètres : `settings.json` dans `%APPDATA%\EuropaIDE` (Windows),
+`~/Library/Application Support/EuropaIDE` (macOS) ou `~/.config/europaide`
+(Linux), puis `.europaide/settings.json` dans le dossier ouvert :
+
+```jsonc
+{
+  "com.europaide.git": { "path": "C:/Program Files/Git/cmd/git.exe" },
+  "mods.disabled": ["com.europaide.docker"]
+}
+```
+
+L'assistant (Mod Intelligence) ne fait aucune requête tant qu'il n'est pas
+activé. Il parle à un point d'accès compatible OpenAI : un serveur llama.cpp
+qu'il lance lui-même avec un modèle GGUF, Ollama, LM Studio ou un service
+distant (clé lue dans une variable d'environnement, jamais dans le fichier) :
+
+```jsonc
+{
+  "com.europaide.intelligence": {
+    "enabled": true,
+    // Modèle local, servi par llama.cpp (llama-server dans le PATH) :
+    "server": { "model": "C:/modeles/qwen2.5-coder-7b-instruct-q4_k_m.gguf", "args": ["-ngl", "99"] }
+    // ou un serveur existant :
+    // "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:7b"
+    // "endpoint": "https://api.exemple.com/v1", "model": "…", "apiKeyEnv": "MON_API_KEY"
+  }
+}
+```
 
 Le document d'architecture du Core décrit la suite (Command System, Settings,
 Workspace, Mod Manager, intégration de NativeUI).

@@ -25,7 +25,12 @@ corrosion_import_crate(MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml CRAT
 # Corrosion ne suit pas les dependances transitives des bibliotheques
 # statiques : on les liste dans l'ordre de liaison (du haut vers le bas).
 corrosion_link_libraries(europa-shell
-  europa::capi europa::text europa::events europa::async europa::base)
+  europa::capi europa::mods europa::rpc europa::process europa::text europa::events europa::async europa::base)
+
+# Les Mods officiels sont construits avec le shell (build/<preset>/mods).
+if(TARGET europa_mods_all)
+  add_dependencies(cargo-build_europa-shell europa_mods_all)
+endif()
 
 # Windows : la DLL d'amorcage du Windows App Runtime doit etre a cote de l'exe
 # (europa-shell est une cible importee : la commande s'accroche a la cible cargo).
@@ -60,7 +65,7 @@ if(EUROPA_BUILD_TESTS)
     COMMAND ${CMAKE_COMMAND} -E env
             "EUROPA_CORE_LINK_ARGS=${_europa_link_args}"
             "RUSTFLAGS=${_europa_rustflags}"
-            "EUROPA_CORE_LINK=$<TARGET_FILE:europa_capi>|$<TARGET_FILE:europa_text>|$<TARGET_FILE:europa_events>|$<TARGET_FILE:europa_async>|$<TARGET_FILE:europa_base>"
+            "EUROPA_CORE_LINK=$<TARGET_FILE:europa_capi>|$<TARGET_FILE:europa_mods>|$<TARGET_FILE:europa_rpc>|$<TARGET_FILE:europa_process>|$<TARGET_FILE:europa_text>|$<TARGET_FILE:europa_events>|$<TARGET_FILE:europa_async>|$<TARGET_FILE:europa_base>"
             ${Rust_CARGO_CACHED} test --quiet
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
             --target-dir ${CMAKE_CURRENT_BINARY_DIR}/cargo-test)

@@ -195,6 +195,40 @@ pub fn git_branch(root: &Path) -> Option<String> {
 }
 
 /// Nom du langage affiché dans la barre d'état.
+/// Identifiant de langage (LSP, activation `onLanguage:` des Mods).
+pub fn language_id(path: &Path) -> &'static str {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == "cmakelists.txt" {
+        return "cmake";
+    }
+    if name == "dockerfile" || name.starts_with("dockerfile.") || name.ends_with(".dockerfile") {
+        return "dockerfile";
+    }
+    match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+        Some("c" | "h") => "c",
+        Some("cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp") => "cpp",
+        Some("rs") => "rust",
+        Some("cs") => "csharp",
+        Some("py") => "python",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("ts") => "typescript",
+        Some("tsx") => "typescriptreact",
+        Some("json") => "json",
+        Some("jsonc") => "jsonc",
+        Some("toml") => "toml",
+        Some("yml" | "yaml") => "yaml",
+        Some("md") => "markdown",
+        Some("cmake") => "cmake",
+        Some("sh" | "bash") => "shellscript",
+        Some("html" | "htm") => "html",
+        Some("css") => "css",
+        Some("scss") => "scss",
+        Some("less") => "less",
+        Some("xml" | "xaml") => "xml",
+        _ => "plaintext",
+    }
+}
+
 pub fn language(path: &Path) -> &'static str {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name == "cmakelists.txt" {
@@ -280,5 +314,33 @@ mod tests {
         let p = d.0.join("bin");
         fs::write(&p, [0u8, 1, 2]).unwrap();
         assert!(read_text(&p).is_err());
+    }
+}
+
+/// Chemin canonique sans le préfixe `\\?\` que Windows ajoute
+/// (`C:\x` plutôt que `\\?\C:\x`) : plus lisible, et accepté par tous les
+/// programmes. Les chemins réseau `\\?\UNC\…` sont gardés tels quels.
+pub fn canonical(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    strip_verbatim(c)
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let stripped = match p.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") && rest.as_bytes().get(1) == Some(&b':') => Some(PathBuf::from(rest)),
+        _ => None,
+    };
+    stripped.unwrap_or(p)
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\C:\Users\ib\x")), PathBuf::from(r"C:\Users\ib\x"));
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\UNC\srv\x")), PathBuf::from(r"\\?\UNC\srv\x"));
+        assert_eq!(strip_verbatim(PathBuf::from("/home/x")), PathBuf::from("/home/x"));
     }
 }

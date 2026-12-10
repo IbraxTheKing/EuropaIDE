@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define EUROPA_CORE_ABI_VERSION 2u
+#define EUROPA_CORE_ABI_VERSION 3u
 
 /* Version de l'ABI, a comparer a EUROPA_CORE_ABI_VERSION. */
 uint32_t europa_core_abi_version(void);
@@ -74,6 +74,33 @@ int32_t europa_text_redo(europa_text_buffer* buffer, europa_text_pos* cursor);
 uint64_t europa_text_version(const europa_text_buffer* buffer);
 void europa_text_mark_saved(europa_text_buffer* buffer);
 int32_t europa_text_modified(const europa_text_buffer* buffer);
+
+/* ── Hote des Mods (europa::mods) ─────────────────────────────────────────
+ * Echanges en JSON UTF-8, decrits dans docs/mods/protocole.md (« Interface »).
+ * Toutes les fonctions sont sures depuis n'importe quel thread.
+ */
+typedef struct europa_mod_host europa_mod_host;
+
+/* Configuration :
+ *   {"modDirs": ["..."], "workspace": "...", "disabled": ["id"],
+ *    "settings": {"id": {...}}, "coreVersion": "..."}
+ * NULL si la configuration est invalide. */
+europa_mod_host* europa_mods_new(const char* config_json);
+/* Arrete tous les Mods (bloque jusqu'a quelques secondes). */
+void europa_mods_free(europa_mod_host* host);
+/* Decouvre et active les Mods (en arriere-plan). */
+void europa_mods_start(europa_mod_host* host);
+/* Message de l'interface vers les Mods. */
+void europa_mods_post(europa_mod_host* host, const char* message_json);
+/* Prochain evenement pour l'interface, ou NULL. A liberer avec
+ * europa_string_free. */
+char* europa_mods_poll(europa_mod_host* host);
+/* Liste des Mods et de leur etat (tableau JSON). A liberer avec
+ * europa_string_free. */
+char* europa_mods_list(europa_mod_host* host);
+
+/* Libere une chaine renvoyee par le Core. */
+void europa_string_free(char* s);
 
 #ifdef __cplusplus
 }
