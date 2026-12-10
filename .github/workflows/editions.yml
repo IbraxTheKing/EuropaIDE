@@ -1,0 +1,132 @@
+# Paquets des éditions, un par édition et par système :
+#
+#   EuropaIDE Core : Core + Mods principaux (Git, Docker/Podman, HTML/CSS/JSON, Intelligence)
+#   EuropaIDE Café : Core + Mods principaux + Java et Kotlin (UML, Maven, Gradle, débogage)
+#
+#   Windows x64 : .zip et installateur .exe (NSIS)
+#   Linux x64   : .tar.gz et .deb
+#   macOS arm64 : .dmg (application non signée)
+#
+# Les paquets sont des artefacts du workflow (onglet Actions, 14 jours) :
+# rien n'est publié et aucune release n'est créée.
+#
+# Les runners macOS et Windows coûtent cher en minutes sur un dépôt privé :
+# sur une pull request, le workflow ne tourne que si la construction ou
+# l'empaquetage changent. Sur main, à chaque push ; et à la main
+# (Actions > Éditions > Run workflow).
+name: Éditions
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/**"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - "cmake/**"
+      - "editions/**"
+      - "packaging/**"
+      - "vcpkg.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: editions-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VCPKG_COMMIT: ba0a3af9dbabc56fb515bf9d43f0ab12f95668f0  # = builtin-baseline de vcpkg.json
+
+jobs:
+  package:
+    name: ${{ matrix.edition }} · ${{ matrix.platform.name }}
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [core, cafe]
+        platform:
+          - { name: windows-x64, os: windows-2022, preset: windows-release }
+          - { name: linux-x64, os: ubuntu-24.04, preset: linux-release }
+          - { name: macos-arm64, os: macos-15, preset: macos-release }
+    env:
+      EDITION: ${{ matrix.edition }}
+      PRESET: ${{ matrix.platform.preset }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Une édition dont le manifeste n'est pas encore sur la branche (Café
+      # avant la fusion de son Mod) est ignorée, sans faire échouer le job.
+      - name: Édition présente ?
+        shell: bash
+        run: |
+          if [ -f "editions/$EDITION.edition.json" ]; then
+            echo "BUILD=1" >> "$GITHUB_ENV"
+          else
+            echo "::notice::editions/$EDITION.edition.json absent de cette branche : édition ignorée."
+          fi
+
+      - name: Préparer (NativeUI, GTK, MSVC, Rust, Ninja, vcpkg)
+        if: env.BUILD == '1'
+        uses: ./.github/actions/preparer
+        with:
+          nativeui-token: ${{ secrets.NATIVEUI_TOKEN }}
+          require-shell: "true"
+          cache-key: ${{ matrix.platform.preset }}
+
+      - name: Configurer
+        if: env.BUILD == '1'
+        run: cmake --preset ${{ env.PRESET }} -DEUROPA_EDITION=${{ env.EDITION }}
+
+      - name: Construire
+        if: env.BUILD == '1'
+        run: cmake --build --preset ${{ env.PRESET }}
+
+      # Installation de contrôle : le shell installé trouve-t-il le Core ?
+      - name: Vérifier l'installation
+        if: env.BUILD == '1'
+        shell: bash
+        run: |
+          cmake --install "build/$PRESET" --prefix "$RUNNER_TEMP/install"
+          cd "$RUNNER_TEMP/install"
+          case "$RUNNER_OS" in
+            Windows) shell=bin/europa-shell.exe ;;
+            macOS)   shell=$(ls -d *.app)/Contents/MacOS/europa-shell ;;
+            *)       shell=bin/europaide-$EDITION ;;
+          esac
+          "./$shell" --selftest
+          find . -name edition.json -exec cat {} \;
+
+      - name: NSIS (Windows)
+        if: env.BUILD == '1' && runner.os == 'Windows'
+        shell: bash
+        run: command -v makensis || choco install nsis -y --no-progress
+
+      - name: Empaqueter
+        if: env.BUILD == '1'
+        working-directory: build/${{ env.PRESET }}
+        shell: bash
+        run: |
+          # Sous Windows, le PATH de MSVC peut masquer makensis.
+          if [ "$RUNNER_OS" = "Windows" ]; then export PATH="$PATH:/c/Program Files (x86)/NSIS"; fi
+          cpack
+          ls -l EuropaIDE-* europaide-* 2>/dev/null || true
+
+      - name: Publier les paquets en artefact
+        if: env.BUILD == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: EuropaIDE-${{ matrix.edition }}-${{ matrix.platform.name }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            build/${{ env.PRESET }}/EuropaIDE-*.zip
+            build/${{ env.PRESET }}/EuropaIDE-*.exe
+            build/${{ env.PRESET }}/EuropaIDE-*.tar.gz
+            build/${{ env.PRESET }}/EuropaIDE-*.dmg
+            build/${{ env.PRESET }}/europaide-*.deb
+            build/${{ env.PRESET }}/*.sha256
