@@ -195,6 +195,40 @@ pub fn git_branch(root: &Path) -> Option<String> {
 }
 
 /// Nom du langage affiché dans la barre d'état.
+/// Identifiant de langage (LSP, activation `onLanguage:` des Mods).
+pub fn language_id(path: &Path) -> &'static str {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == "cmakelists.txt" {
+        return "cmake";
+    }
+    if name == "dockerfile" || name.starts_with("dockerfile.") || name.ends_with(".dockerfile") {
+        return "dockerfile";
+    }
+    match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+        Some("c" | "h") => "c",
+        Some("cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp") => "cpp",
+        Some("rs") => "rust",
+        Some("cs") => "csharp",
+        Some("py") => "python",
+        Some("js" | "mjs" | "cjs") => "javascript",
+        Some("ts") => "typescript",
+        Some("tsx") => "typescriptreact",
+        Some("json") => "json",
+        Some("jsonc") => "jsonc",
+        Some("toml") => "toml",
+        Some("yml" | "yaml") => "yaml",
+        Some("md") => "markdown",
+        Some("cmake") => "cmake",
+        Some("sh" | "bash") => "shellscript",
+        Some("html" | "htm") => "html",
+        Some("css") => "css",
+        Some("scss") => "scss",
+        Some("less") => "less",
+        Some("xml" | "xaml") => "xml",
+        _ => "plaintext",
+    }
+}
+
 pub fn language(path: &Path) -> &'static str {
     let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     if name == "cmakelists.txt" {

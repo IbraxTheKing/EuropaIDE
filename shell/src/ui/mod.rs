@@ -20,16 +20,20 @@
 
 mod code_editor;
 mod editors;
+mod mod_views;
 mod panel;
 mod sidebar;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 use nativeui::prelude::*;
+use serde_json::{json, Value};
 
-use crate::workspace::FileTree;
+use crate::mods::{self, ModHost};
+use crate::workspace::{self, FileTree};
 
 pub use editors::Editors;
 pub use panel::Panel;
@@ -50,7 +54,15 @@ pub struct Workbench {
     side_width: Cell<i32>,
     panel_height: Cell<i32>,
     actions: RefCell<Vec<Action>>,
+    base_menus: RefCell<Vec<Menu>>,
     pub(crate) core_version: String,
+    /// Hôte des Mods du Core (absent si le Core n'a pas pu le créer).
+    mod_host: RefCell<Option<ModHost>>,
+    mod_timer: Timer,
+    /// Commandes contribuées par les Mods : (id, titre, catégorie).
+    mod_commands: RefCell<Vec<(String, String, String)>>,
+    next_request: Cell<u64>,
+    pending: RefCell<HashMap<u64, Box<dyn Fn(&Workbench, Result<Value, String>)>>>,
 }
 
 impl Workbench {
@@ -104,7 +116,13 @@ impl Workbench {
             side_width: Cell::new(SIDEBAR_WIDTH),
             panel_height: Cell::new(PANEL_HEIGHT),
             actions: RefCell::new(Vec::new()),
+            base_menus: RefCell::new(Vec::new()),
             core_version,
+            mod_host: RefCell::new(None),
+            mod_timer: Timer::with_interval(40),
+            mod_commands: RefCell::new(Vec::new()),
+            next_request: Cell::new(1),
+            pending: RefCell::new(HashMap::new()),
         });
         wb.connect();
         wb.install_actions();
@@ -112,7 +130,173 @@ impl Workbench {
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("CARGO_PKG_VERSION"), wb.core_version));
         wb.panel.log(&format!("Dossier ouvert : {}", wb.sidebar.root().display()));
+        wb.start_mods();
         wb
+    }
+
+    // ── Mods ──
+
+    /// Crée l'hôte des Mods du Core et relève ses évènements à intervalle
+    /// régulier sur le thread UI.
+    fn start_mods(self: &Rc<Self>) {
+        let root = self.sidebar.root();
+        let settings = mods::load_settings(&root);
+        let config = mods::Config {
+            mod_dirs: mods::default_mod_dirs(),
+            disabled: mods::disabled_mods(&settings),
+            workspace: root,
+            settings,
+        };
+        let dirs: Vec<String> = config.mod_dirs.iter().map(|d| d.display().to_string()).collect();
+        let Some(host) = ModHost::new(&config) else {
+            self.panel.log("Hôte des Mods indisponible.");
+            return;
+        };
+        self.panel.log(&if dirs.is_empty() { "Aucun dossier de Mods trouvé.".to_string() } else { format!("Mods : {}", dirs.join(", ")) });
+        host.start();
+        *self.mod_host.borrow_mut() = Some(host);
+        let me = Rc::downgrade(self);
+        self.mod_timer.timeout().connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.pump_mods();
+            }
+        });
+        self.mod_timer.start();
+    }
+
+    /// Arrête les Mods (à la fermeture).
+    pub fn shutdown_mods(&self) {
+        self.mod_timer.stop();
+        self.mod_host.borrow_mut().take();
+    }
+
+    pub fn post_to_mods(&self, message: Value) {
+        if let Some(h) = self.mod_host.borrow().as_ref() {
+            h.post(&message);
+        }
+    }
+
+    /// Exécute une commande d'un Mod ; `done` reçoit son résultat.
+    pub fn run_mod_command(&self, command: &str, args: Value, done: impl Fn(&Workbench, Result<Value, String>) + 'static) {
+        let id = self.next_request.get();
+        self.next_request.set(id + 1);
+        self.pending.borrow_mut().insert(id, Box::new(done));
+        self.post_to_mods(json!({"type": "command", "command": command, "args": args, "requestId": id}));
+    }
+
+    /// Traite les évènements en attente (au plus quelques centaines par tour).
+    pub fn pump_mods(self: &Rc<Self>) {
+        for _ in 0..256 {
+            let e = match self.mod_host.borrow().as_ref() {
+                Some(h) => h.poll(),
+                None => None,
+            };
+            let Some(e) = e else { break };
+            self.on_mod_event(&e);
+        }
+    }
+
+    fn on_mod_event(self: &Rc<Self>, e: &Value) {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let source = text("mod");
+        let short = source.rsplit('.').next().unwrap_or_default().to_string();
+        match e.get("type").and_then(Value::as_str).unwrap_or_default() {
+            "mods" => {
+                let list = e.get("mods").and_then(Value::as_array).cloned().unwrap_or_default();
+                self.sidebar.set_mods(&list);
+                self.install_mod_commands(&list);
+            }
+            "view" => {
+                self.sidebar.update_view(&text("view"), e);
+            }
+            "status" => self.status.set_mod_item(self, e),
+            "output" | "log" => {
+                for line in text("text").lines() {
+                    self.panel.log(&format!("[{short}] {line}"));
+                }
+            }
+            "message" => {
+                let level = text("level");
+                let m = text("text");
+                self.status.set_message(&m);
+                self.panel.log(&format!("[{short}] {}{m}", if level == "error" { "erreur : " } else { "" }));
+                if level == "error" {
+                    self.panel.show_output();
+                }
+            }
+            "progress" => {
+                let done = e.get("done").and_then(Value::as_bool).unwrap_or(true);
+                self.status.set_message(&if done { String::new() } else { format!("{}…", text("title")) });
+            }
+            "open" => {
+                let path = PathBuf::from(text("path"));
+                if path.is_file() {
+                    self.open(&path);
+                }
+            }
+            "result" => {
+                let id = e.get("requestId").and_then(Value::as_u64).unwrap_or(0);
+                let Some(done) = self.pending.borrow_mut().remove(&id) else { return };
+                let r = match e.get("error") {
+                    Some(err) => Err(err.as_str().unwrap_or("erreur").to_string()),
+                    None => Ok(e.get("result").cloned().unwrap_or(Value::Null)),
+                };
+                done(self, r);
+            }
+            _ => {}
+        }
+    }
+
+    /// Menu « Outils » : commandes contribuées par les Mods, par catégorie.
+    fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
+        let mut cmds: Vec<(String, String, String)> = Vec::new();
+        for m in mods {
+            if m.get("state").and_then(Value::as_str) == Some("disabled") {
+                continue;
+            }
+            for c in m.pointer("/contributes/commands").and_then(Value::as_array).into_iter().flatten() {
+                let id = c.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                if id.is_empty() || c.get("menu").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let title = c.get("title").and_then(Value::as_str).unwrap_or(&id).to_string();
+                let category = c.get("category").and_then(Value::as_str).unwrap_or("Mods").to_string();
+                cmds.push((id, title, category));
+            }
+        }
+        if *self.mod_commands.borrow() == cmds {
+            return;
+        }
+        let mut categories: Vec<(String, Menu)> = Vec::new();
+        for (id, title, category) in &cmds {
+            let me = Rc::downgrade(self);
+            let cmd = id.clone();
+            let a = self.action(&format!("mod.{id}"), title, None, move |w| {
+                let _ = &me;
+                w.run_mod_command(&cmd, json!([]), |w, r| {
+                    if let Err(e) = r {
+                        w.status.set_message(&e);
+                        w.panel.log(&e);
+                    }
+                });
+            });
+            match categories.iter_mut().find(|(c, _)| c == category) {
+                Some((_, m)) => *m = m.clone().action(&a),
+                None => categories.push((category.clone(), Menu::new(category).action(&a))),
+            }
+        }
+        let mut tools = Menu::new("Outils");
+        for (_, m) in categories {
+            tools = tools.submenu(m);
+        }
+        let mut menus = self.base_menus.borrow().clone();
+        if !cmds.is_empty() {
+            // Avant le menu Aide.
+            let at = menus.len().saturating_sub(1);
+            menus.insert(at, tools);
+        }
+        self.window.set_menu_bar(&menus);
+        *self.mod_commands.borrow_mut() = cmds;
     }
 
     fn connect(self: &Rc<Self>) {
@@ -139,6 +323,36 @@ impl Workbench {
             if let Some(me) = me.upgrade() {
                 me.status.set_message(m);
                 me.panel.log(m);
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.sidebar.view_action.connect(move |a| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "viewAction", "view": a.view, "item": a.item, "action": a.action, "value": a.value}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.sidebar.view_opened.connect(move |v| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "viewOpened", "view": v}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.sidebar.mod_enabled.connect(move |(id, on)| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": if *on { "enable" } else { "disable" }, "id": id}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.editors.saved.connect(move |p| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "didSave", "path": p.to_string_lossy()}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.editors.opened.connect(move |p| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "didOpen", "path": p.to_string_lossy(), "language": workspace::language_id(p)}));
             }
         });
         let w = self.clone_weak();
@@ -240,7 +454,7 @@ impl Workbench {
             w.panel.show_output();
         });
 
-        self.window.set_menu_bar(&[
+        let menus = vec![
             Menu::new("Fichier").action(&save).action(&save_all).separator().action(&close).separator().action(&quit),
             Menu::new("Édition").action(&find),
             Menu::new("Affichage")
@@ -256,7 +470,9 @@ impl Workbench {
                 .action(&refresh),
             Menu::new("Exécuter").action(&start).action(&start_nodebug).separator().action(&build),
             Menu::new("Aide").action(&about),
-        ]);
+        ];
+        self.window.set_menu_bar(&menus);
+        *self.base_menus.borrow_mut() = menus;
         self.window.add_action(&build);
         self.window.add_action(&start);
         for id in ["run.build", "run.start", "run.start_nodebug"] {
@@ -281,13 +497,18 @@ impl Workbench {
 /// Barre d'état : branche, message, langage, encodage, fin de ligne, Core.
 pub struct StatusBar {
     root: HBoxLayout,
+    branch_box: HBoxLayout,
     branch: Label,
+    /// Éléments posés par les Mods (branche Git, conteneurs…), par id.
+    mod_box: HBoxLayout,
+    mod_items: RefCell<Vec<(String, PushButton)>>,
     message: Label,
     position: Label,
     language: Label,
     encoding: Label,
     eol: Label,
     core: Label,
+    mod_commands: RefCell<HashMap<String, String>>,
 }
 
 /// Ce que la barre d'état montre du document courant.
@@ -314,13 +535,86 @@ impl StatusBar {
         let left = HBoxLayout::with_spacing(6);
         left.add_widget(&branch_icon);
         left.add_widget(&branch);
+        let mod_box = HBoxLayout::with_spacing(4);
         root.add_widget(&left);
+        root.add_widget(&mod_box);
         root.add_widget(&message);
         root.add_stretch();
         for l in [&position, &language, &encoding, &eol, &core] {
             root.add_widget(l);
         }
-        Self { root, branch, message, position, language, encoding, eol, core }
+        Self {
+            root,
+            branch_box: left,
+            branch,
+            mod_box,
+            mod_items: RefCell::new(Vec::new()),
+            message,
+            position,
+            language,
+            encoding,
+            eol,
+            core,
+            mod_commands: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Élément de la barre d'état posé par un Mod : `{id, text, tooltip,
+    /// icon, command}` ; un texte vide le retire. L'élément « git.branch »
+    /// remplace l'affichage intégré de la branche.
+    fn set_mod_item(&self, wb: &Rc<Workbench>, e: &Value) {
+        let id = e.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let text = e.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
+        if id.is_empty() {
+            return;
+        }
+        let mut items = self.mod_items.borrow_mut();
+        let existing = items.iter().position(|(i, _)| *i == id);
+        if text.is_empty() {
+            if let Some(i) = existing {
+                let (_, b) = items.remove(i);
+                self.mod_box.remove_widget(&b);
+                b.delete_later();
+            }
+            if id == "git.branch" {
+                self.branch_box.set_visible(true);
+            }
+            return;
+        }
+        let button = match existing {
+            Some(i) => items[i].1.clone(),
+            None => {
+                let b = PushButton::new("");
+                b.set_style(ButtonStyle::Flat);
+                self.mod_box.add_widget(&b);
+                let me = Rc::downgrade(wb);
+                let item_id = id.clone();
+                b.clicked().connect(move |_| {
+                    let Some(me) = me.upgrade() else { return };
+                    let command = me.status.mod_commands.borrow().get(&item_id).cloned();
+                    if let Some(c) = command {
+                        me.run_mod_command(&c, json!([]), |w, r| {
+                            if let Err(e) = r {
+                                w.status.set_message(&e);
+                            }
+                        });
+                    }
+                });
+                items.push((id.clone(), b.clone()));
+                b
+            }
+        };
+        match e.get("icon").and_then(Value::as_str).and_then(mod_views::icon) {
+            Some(i) => button.set_icon(i),
+            None => {}
+        }
+        button.set_text(text);
+        button.set_tool_tip(e.get("tooltip").and_then(Value::as_str).unwrap_or_default());
+        let command = e.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.mod_commands.borrow_mut().insert(id.clone(), command);
+        if id == "git.branch" {
+            self.branch_box.set_visible(false);
+        }
     }
 
     fn update(&self, branch: Option<&str>, doc: Option<&DocInfo>, core: &str) {

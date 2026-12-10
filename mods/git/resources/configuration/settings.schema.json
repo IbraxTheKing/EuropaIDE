@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paramètres du Mod Git (clé « com.europaide.git » de settings.json)",
+  "type": "object",
+  "properties": {
+    "path": { "type": "string", "description": "Chemin de l'exécutable git. Défaut : git trouvé dans le PATH." },
+    "autoRefreshSeconds": { "type": "integer", "minimum": 0, "default": 3, "description": "Actualisation automatique de l'état (0 = désactivée)." }
+  }
+}

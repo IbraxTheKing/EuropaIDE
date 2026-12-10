@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.git",
+  "name": "Git",
+  "version": "0.1.0",
+  "description": "Contrôle de code source Git : modifications, index, commits, branches, tirer et pousser.",
+  "category": "integration",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "git.cli": {
+        "version": ">=2.30.0",
+        "install": "system",
+        "detect": ["git --version"],
+        "reason": "Le Mod pilote la commande git installée sur le système (ou celle du paramètre « path »)."
+      }
+    }
+  },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Lire l'état du dépôt." },
+    { "id": "fs.write", "scope": { "paths": ["${workspace}"] }, "reason": "Indexer, valider, annuler des modifications, changer de branche." },
+    { "id": "process.spawn", "scope": { "executables": ["git"] }, "reason": "Lancer git." },
+    { "id": "network", "reason": "Tirer et pousser vers les dépôts distants." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": ["onStartup"],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-git${exe}" }
+  },
+  "contributes": {
+    "views": [
+      { "id": "git.changes", "title": "Contrôle de code source", "location": "sidebar", "container": "scm" }
+    ],
+    "commands": [
+      { "id": "git.refresh", "title": "Actualiser", "category": "Git" },
+      { "id": "git.stageAll", "title": "Tout indexer", "category": "Git" },
+      { "id": "git.unstageAll", "title": "Tout retirer de l'index", "category": "Git" },
+      { "id": "git.commit", "title": "Valider (commit)", "category": "Git", "menu": false },
+      { "id": "git.fetch", "title": "Récupérer (fetch)", "category": "Git" },
+      { "id": "git.pull", "title": "Tirer (pull)", "category": "Git" },
+      { "id": "git.push", "title": "Pousser (push)", "category": "Git" },
+      { "id": "git.sync", "title": "Synchroniser (pull puis push)", "category": "Git" },
+      { "id": "git.checkout", "title": "Changer de branche", "category": "Git", "menu": false },
+      { "id": "git.createBranch", "title": "Créer une branche", "category": "Git", "menu": false },
+      { "id": "git.init", "title": "Initialiser un dépôt", "category": "Git" }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}

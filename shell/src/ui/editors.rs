@@ -37,6 +37,10 @@ pub struct Editors {
     pub message: Signal<String>,
     /// Position du curseur du document courant (ligne, colonne).
     pub cursor_moved: Signal<Option<(usize, usize)>>,
+    /// Fichier ouvert dans un nouvel onglet.
+    pub opened: Signal<PathBuf>,
+    /// Fichier enregistré.
+    pub saved: Signal<PathBuf>,
 }
 
 impl Editors {
@@ -44,7 +48,15 @@ impl Editors {
         let tabs = TabWidget::new();
         tabs.set_hexpand(true);
         tabs.set_vexpand(true);
-        let me = Rc::new(Self { tabs, docs: RefCell::new(Vec::new()), changed: Signal::new(), message: Signal::new(), cursor_moved: Signal::new() });
+        let me = Rc::new(Self {
+            tabs,
+            docs: RefCell::new(Vec::new()),
+            changed: Signal::new(),
+            message: Signal::new(),
+            cursor_moved: Signal::new(),
+            opened: Signal::new(),
+            saved: Signal::new(),
+        });
 
         let w = Rc::downgrade(&me);
         me.tabs.current_changed().connect(move |_| {
@@ -144,6 +156,7 @@ impl Editors {
         self.tabs.set_current_index(at);
         editor.focus();
         self.changed.emit(&());
+        self.opened.emit(&path.to_path_buf());
     }
 
     /// Éditeur du document courant.
@@ -207,6 +220,7 @@ impl Editors {
                 }
                 self.tabs.set_tab_modified(i, false);
                 self.message.emit(&format!("{} enregistré", display_name(&path)));
+                self.saved.emit(&path);
                 true
             }
             Err(e) => {

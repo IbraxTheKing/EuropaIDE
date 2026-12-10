@@ -1,5 +1,6 @@
 option(EUROPA_BUILD_TESTS "Construire les tests unitaires" ON)
 option(EUROPA_BUILD_SHELL "Construire le shell Rust (necessite cargo)" ON)
+option(EUROPA_BUILD_MODS "Construire les Mods officiels (Git, Docker, Web, Intelligence)" ON)
 option(EUROPA_WARNINGS_AS_ERRORS "Traiter les avertissements comme des erreurs" OFF)
 set(EUROPA_SANITIZERS "" CACHE STRING "Sanitizers a activer, separes par ';' (address;undefined;thread)")
 
