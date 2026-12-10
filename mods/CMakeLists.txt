@@ -34,3 +34,4 @@ endfunction()
 add_custom_target(europa_mods_all)
 
 add_subdirectory(git)
+add_subdirectory(docker)

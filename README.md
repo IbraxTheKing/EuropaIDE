@@ -22,6 +22,7 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `core/capi` | API C du Core, appelée par le shell Rust (version, tampon de texte, hôte des Mods) | testé |
 | `sdk/` | SDK C++ des Mods hors processus (`europa::modsdk`) | testé |
 | `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
+| `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
 | `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 

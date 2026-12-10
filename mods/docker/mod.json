@@ -1,0 +1,58 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.docker",
+  "name": "Docker et Podman",
+  "version": "0.1.0",
+  "description": "Conteneurs, images et volumes Docker ou Podman ; fichiers Compose et Dockerfile de l'espace de travail.",
+  "category": "environment",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "docker.cli": {
+        "version": ">=20.10.0",
+        "presence": "optional",
+        "install": "system",
+        "detect": ["docker version", "podman version"],
+        "reason": "Le Mod pilote la commande docker ou podman installée sur le système."
+      }
+    }
+  },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Trouver les fichiers Compose et Dockerfile." },
+    { "id": "process.spawn", "scope": { "executables": ["docker", "podman"] }, "reason": "Lancer docker ou podman." },
+    { "id": "environment.manage", "reason": "Démarrer, arrêter et supprimer des conteneurs, images et volumes." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": [
+    "workspaceContains:**/Dockerfile",
+    "workspaceContains:**/*.Dockerfile",
+    "workspaceContains:**/Dockerfile.*",
+    "workspaceContains:**/compose.y*ml",
+    "workspaceContains:**/docker-compose*.y*ml",
+    "onView:docker.explorer"
+  ],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-docker${exe}" }
+  },
+  "contributes": {
+    "viewContainers": [
+      { "id": "docker", "title": "Conteneurs", "icon": "container" }
+    ],
+    "views": [
+      { "id": "docker.explorer", "title": "Conteneurs", "location": "sidebar", "container": "docker" }
+    ],
+    "commands": [
+      { "id": "docker.refresh", "title": "Actualiser", "category": "Conteneurs" },
+      { "id": "docker.composeUp", "title": "Compose : démarrer (up -d)", "category": "Conteneurs" },
+      { "id": "docker.composeDown", "title": "Compose : arrêter (down)", "category": "Conteneurs" },
+      { "id": "docker.pruneContainers", "title": "Supprimer les conteneurs arrêtés", "category": "Conteneurs" },
+      { "id": "docker.build", "title": "Construire une image", "category": "Conteneurs", "menu": false },
+      { "id": "docker.logs", "title": "Journaux d'un conteneur", "category": "Conteneurs", "menu": false }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}
