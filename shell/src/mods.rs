@@ -94,14 +94,14 @@ fn take(p: *mut c_char) -> Option<String> {
 /// compilation CMake : `build/<preset>/mods`).
 pub fn default_mod_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("EUROPA_MODS_DIR")
-        .map(|v| std::env::split_paths(&v).map(|p| p.canonicalize().unwrap_or(p)).collect())
+        .map(|v| std::env::split_paths(&v).map(|p| crate::workspace::canonical(&p)).collect())
         .unwrap_or_default();
     if let Ok(exe) = std::env::current_exe() {
-        let exe = exe.canonicalize().unwrap_or(exe);
+        let exe = crate::workspace::canonical(&exe);
         if let Some(dir) = exe.parent() {
             for candidate in [dir.join("mods"), dir.join("..").join("mods")] {
                 if candidate.is_dir() {
-                    let c = candidate.canonicalize().unwrap_or(candidate);
+                    let c = crate::workspace::canonical(&candidate);
                     if !dirs.contains(&c) {
                         dirs.push(c);
                     }

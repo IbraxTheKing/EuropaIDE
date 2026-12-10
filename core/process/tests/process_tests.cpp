@@ -69,3 +69,15 @@ TEST_CASE("find_executable et current_executable", "[process]") {
     CHECK_FALSE(eu::process::find_executable("europa-executable-qui-n-existe-pas"));
     CHECK(std::filesystem::exists(eu::process::current_executable()));
 }
+
+#ifdef _WIN32
+TEST_CASE("chemin \\\\?\\ avec des / (dossier des Mods canonique)", "[process]") {
+    // L'interface donne des chemins canoniques \\?\C:\… ; le manifeste ajoute
+    // « bin/europa-mod-….exe ». CreateProcess refuse les « / » dans ce cas.
+    const auto canonical = std::filesystem::canonical(EUROPA_TEST_CHILD);
+    const std::wstring verbatim = L"\\\\?\\" + canonical.parent_path().wstring() + L"/" + canonical.filename().wstring();
+    auto r = eu::process::run(Spec{std::filesystem::path(verbatim), {"echo"}, {}, {}}, "ok");
+    REQUIRE(r);
+    CHECK(r->out == "ok");
+}
+#endif

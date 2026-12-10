@@ -155,6 +155,9 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
         if (!found) return std::unexpected(found.error());
         program = *found;
     }
+    // Les chemins \\?\ (std::filesystem::canonical, Rust canonicalize) ne
+    // tolerent pas les « / » : separateurs natifs partout.
+    program.make_preferred();
 
     std::wstring cmd;
     append_quoted(cmd, program.wstring());
@@ -227,7 +230,7 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
     si.lpAttributeList = attrs;
 
     PROCESS_INFORMATION pi{};
-    const std::wstring cwd = spec.cwd.wstring();
+    const std::wstring cwd = std::filesystem::path(spec.cwd).make_preferred().wstring();
     const BOOL ok = CreateProcessW(application.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT |
                                        CREATE_SUSPENDED,
