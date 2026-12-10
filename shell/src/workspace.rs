@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Dossiers jamais affichés ni parcourus.
-const IGNORED: &[&str] = &[".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out"];
+const IGNORED: &[&str] = &[".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out", ".DS_Store"];
 
 /// Taille maximale d'un fichier ouvert ou fouillé (les gros fichiers
 /// attendront le moteur d'édition du Core).
@@ -62,6 +62,31 @@ impl FileTree {
         }
     }
 
+    /// Déplie `dir` (et ses parents).
+    pub fn expand(&mut self, dir: &Path) {
+        self.reveal(&dir.join("_"));
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+    }
+
+    /// Suit un renommage : les dossiers dépliés sous `from` passent sous `to`.
+    pub fn renamed(&mut self, from: &Path, to: &Path) {
+        let moved: Vec<PathBuf> = self.expanded.iter().filter(|p| p.starts_with(from)).cloned().collect();
+        for p in moved {
+            self.expanded.remove(&p);
+            if let Ok(rest) = p.strip_prefix(from) {
+                self.expanded.insert(to.join(rest));
+            }
+        }
+    }
+
+    /// Oublie les dossiers supprimés.
+    pub fn removed(&mut self, path: &Path) {
+        self.expanded.retain(|p| !p.starts_with(path));
+    }
+
     pub fn toggle(&mut self, dir: &Path) {
         if !self.expanded.remove(dir) {
             self.expanded.insert(dir.to_path_buf());
@@ -93,8 +118,10 @@ impl FileTree {
     }
 }
 
+/// Les fichiers cachés (`.gitignore`, `.github`…) restent visibles : on les
+/// crée et on les modifie dans l'IDE.
 fn is_ignored(name: &str) -> bool {
-    IGNORED.contains(&name) || name.starts_with('.') && name != ".github"
+    IGNORED.contains(&name)
 }
 
 /// Entrées d'un dossier (chemin, est un dossier), triées.
@@ -115,6 +142,84 @@ fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
         })
     });
     v
+}
+
+// ── Opérations de fichiers ───────────────────────────────────────────────
+
+/// Caractères refusés dans un nom (Windows est le plus strict ; on applique
+/// la même règle partout pour que les projets restent portables).
+const FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*', '\\'];
+const RESERVED: &[&str] = &["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "LPT1", "LPT2", "LPT3"];
+
+/// Vérifie un nom saisi dans l'explorateur. Les « / » créent des
+/// sous-dossiers (`src/main.cpp`) quand `allow_subdirs` est vrai.
+pub fn check_name(name: &str, allow_subdirs: bool) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Le nom ne peut pas être vide.".into());
+    }
+    if !allow_subdirs && name.contains('/') {
+        return Err("Le nom ne peut pas contenir « / ».".into());
+    }
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("« {name} » n'est pas un nom valide."));
+        }
+        if let Some(c) = part.chars().find(|c| FORBIDDEN.contains(c) || c.is_control()) {
+            return Err(format!("Le caractère « {c} » n'est pas autorisé dans un nom de fichier."));
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Err("Un nom ne peut pas finir par un point ou une espace.".into());
+        }
+        let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        if RESERVED.contains(&stem.as_str()) {
+            return Err(format!("« {part} » est un nom réservé par Windows."));
+        }
+    }
+    Ok(())
+}
+
+fn exists_error(path: &Path) -> io::Error {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    io::Error::new(io::ErrorKind::AlreadyExists, format!("« {name} » existe déjà à cet emplacement"))
+}
+
+/// Crée un fichier (et ses dossiers parents) ; échoue s'il existe déjà.
+pub fn create_file(path: &Path, contents: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => exists_error(path),
+        _ => e,
+    })?;
+    io::Write::write_all(&mut f, contents.as_bytes())
+}
+
+/// Crée un dossier (et ses parents) ; échoue s'il existe déjà.
+pub fn create_dir(path: &Path) -> io::Result<()> {
+    if path.exists() {
+        return Err(exists_error(path));
+    }
+    fs::create_dir_all(path)
+}
+
+/// Renomme ou déplace `from` en `to` ; refuse d'écraser un autre élément
+/// (un simple changement de casse reste permis sur les disques qui
+/// l'ignorent, Windows et macOS).
+pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    if to.starts_with(from) && to != from {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "un dossier ne peut pas être déplacé dans lui-même"));
+    }
+    let case_only = from.parent() == to.parent()
+        && from.file_name().map(|n| n.to_string_lossy().to_lowercase()) == to.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if to.exists() && !case_only {
+        return Err(exists_error(to));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(from, to)
 }
 
 /// Tous les fichiers du dossier (hors dossiers ignorés), au plus `limit`.
