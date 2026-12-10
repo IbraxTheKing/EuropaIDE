@@ -1,5 +1,11 @@
 # Shell d'interface en Rust (crate europa-shell), construit par Corrosion
-# et lie aux bibliotheques C++ statiques du Core.
+# et lie aux bibliotheques C++ statiques du Core. L'interface utilise NativeUI,
+# sous-module git dans external/nativeui.
+if(NOT EXISTS ${PROJECT_SOURCE_DIR}/external/nativeui/crates/nativeui/Cargo.toml)
+  message(FATAL_ERROR
+    "NativeUI absent : lancez `git submodule update --init` "
+    "(ou configurez avec -DEUROPA_BUILD_SHELL=OFF pour ne construire que le Core).")
+endif()
 include(FetchContent)
 FetchContent_Declare(Corrosion
   GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
@@ -20,4 +26,9 @@ endif()
 
 if(EUROPA_BUILD_TESTS)
   add_test(NAME shell.selftest COMMAND $<TARGET_FILE:europa-shell> --selftest)
+  # Tests Rust du shell (sans affichage : backend NativeUI enregistreur).
+  add_test(NAME shell.unit
+    COMMAND ${Rust_CARGO_CACHED} test --quiet
+            --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
+            --target-dir ${CMAKE_CURRENT_BINARY_DIR}/cargo-test)
 endif()

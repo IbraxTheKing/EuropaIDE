@@ -11,4 +11,9 @@ name = "europa-shell"
 path = "src/main.rs"
 
 [dependencies]
-# nativeui = { path = "../external/nativeui/crates/nativeui" }  # branche quand le sous-module sera ajoute
+# Sous-module git (external/nativeui) : `git submodule update --init`.
+nativeui = { path = "../external/nativeui/crates/nativeui" }
+
+[dev-dependencies]
+nativeui-core = { path = "../external/nativeui/crates/nativeui-core" }
+nativeui-platform = { path = "../external/nativeui/crates/nativeui-platform" }

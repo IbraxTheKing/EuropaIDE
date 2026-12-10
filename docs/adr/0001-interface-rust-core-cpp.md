@@ -33,3 +33,14 @@ avec NativeUI. Elle appelle le Core C++ par une API C (`core/capi`,
 - Sous Windows, Rust se lie toujours a la CRT release (`/MD`). Un build Debug
   C++ utilise la CRT de debug (`/MDd`) et l'edition de liens du shell echoue.
   Le preset `windows-msvc` construit donc en `RelWithDebInfo`.
+
+## Écart provisoire (2026-12-10)
+
+La première interface lit et écrit les fichiers elle-même
+(`shell/src/workspace.rs` : arborescence, recherche, branche Git, ouverture et
+enregistrement), parce que le Workspace du Core n'existe pas encore. Ce module
+est isolé : les vues n'appellent que ses fonctions publiques, qui deviendront
+des appels à l'API C du Core quand `core/workspace` sera écrit.
+
+NativeUI est inclus comme sous-module git (`external/nativeui`), épinglé sur un
+commit précis.
