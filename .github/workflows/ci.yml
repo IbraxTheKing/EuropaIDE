@@ -45,8 +45,11 @@ jobs:
             echo "EUROPA_SHELL=OFF" >> "$GITHUB_ENV"
             exit 0
           fi
-          git -c "url.https://x-access-token:${NATIVEUI_TOKEN}@github.com/.insteadOf=https://github.com/" \
-            submodule update --init external/nativeui
+          # actions/checkout a posé un en-tête d'authentification avec le jeton
+          # par défaut (sans accès à NativeUI) : on le vide pour ce clone.
+          git -c "http.https://github.com/.extraheader=" \
+              -c "url.https://x-access-token:${NATIVEUI_TOKEN}@github.com/.insteadOf=https://github.com/" \
+              submodule update --init external/nativeui
           echo "EUROPA_SHELL=ON" >> "$GITHUB_ENV"
 
       - name: GTK 4 et libadwaita (Linux)
