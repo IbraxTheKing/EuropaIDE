@@ -46,7 +46,6 @@ impl Workbench {
 
     /// Enregistre le contenu initial des fichiers d'extension `ext` créés
     /// depuis l'explorateur (déclaration de package Java/Kotlin…).
-    #[allow(dead_code)] // branché par les Mods d'édition (Java/Kotlin…)
     pub fn register_file_template(&self, ext: &str, f: impl Fn(&Path, &Path) -> String + 'static) {
         self.file_templates.borrow_mut().insert(ext.trim_start_matches('.').to_lowercase(), Rc::new(f));
     }

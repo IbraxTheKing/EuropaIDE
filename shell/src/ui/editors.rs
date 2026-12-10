@@ -15,13 +15,23 @@ use super::code_editor::{CodeEditor, EditCommand};
 use super::sidebar::file_icon;
 use super::welcome::Welcome;
 use super::DocInfo;
-use crate::core_ffi::LineEnding;
+use crate::core_ffi::{LineEnding, Pos};
 use crate::workspace;
 
 enum Page {
     Welcome(Rc<Welcome>),
     /// Éditeur, sous son fil d'Ariane (dossiers › fichier).
     Editor(Rc<CodeEditor>, EditorPage),
+    /// Autre vue d'un fichier (diagramme UML…).
+    Custom(Rc<dyn CustomDoc>),
+}
+
+/// Document affiché par une vue autre que l'éditeur de texte (diagramme
+/// UML…) : il s'enregistre lui-même.
+pub trait CustomDoc {
+    fn widget(&self) -> &VBoxLayout;
+    fn is_modified(&self) -> bool;
+    fn save(&self, path: &Path) -> Result<(), String>;
 }
 
 /// Contenu d'un onglet de document : fil d'Ariane au-dessus de l'éditeur.
@@ -60,6 +70,16 @@ pub struct Editors {
     pub text_changed: Signal<PathBuf>,
     /// Complétion demandée dans un document (caractère déclencheur).
     pub completion_requested: Signal<(PathBuf, Option<char>)>,
+    /// Ctrl+clic sur un symbole.
+    pub definition_requested: Signal<(PathBuf, Pos)>,
+    /// Clic dans la colonne des points d'arrêt (ligne à partir de 0).
+    pub breakpoint_toggled: Signal<(PathBuf, usize)>,
+    /// Choix dans une liste ouverte par `CodeEditor::show_choices`.
+    pub choice_made: Signal<(PathBuf, usize)>,
+    /// Touche non traitée par un éditeur (raccourcis F5, F12…).
+    pub editor_key: Signal<KeyEvent>,
+    /// Commande du menu contextuel de l'éditeur (id d'action du workbench).
+    pub context_command: Signal<String>,
 }
 
 impl Editors {
@@ -80,6 +100,11 @@ impl Editors {
             closed: Signal::new(),
             text_changed: Signal::new(),
             completion_requested: Signal::new(),
+            definition_requested: Signal::new(),
+            breakpoint_toggled: Signal::new(),
+            choice_made: Signal::new(),
+            editor_key: Signal::new(),
+            context_command: Signal::new(),
         });
 
         let w = Rc::downgrade(&me);
@@ -197,6 +222,36 @@ impl Editors {
         });
         let w = Rc::downgrade(self);
         let ew = Rc::downgrade(&editor);
+        editor.definition_requested.connect(move |pos| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.definition_requested.emit(&(p, *pos));
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.breakpoint_toggled.connect(move |line| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.breakpoint_toggled.emit(&(p, *line));
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.choice_made.connect(move |i| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.choice_made.emit(&(p, *i));
+            }
+        });
+        let w = Rc::downgrade(self);
+        editor.unhandled_key.connect(move |k| {
+            if let Some(me) = w.upgrade() {
+                me.editor_key.emit(k);
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
         editor.cursor_moved.connect(move |c| {
             let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
             if me.current_editor().is_some_and(|cur| Rc::ptr_eq(&cur, &e)) {
@@ -206,8 +261,20 @@ impl Editors {
 
         // Menu contextuel de l'éditeur : commandes d'édition natives.
         let ew = Rc::downgrade(&editor);
+        let w = Rc::downgrade(self);
         editor.canvas.context_menu_requested().connect(move |&(x, y)| {
-            let Some(e) = ew.upgrade() else { return };
+            let (Some(e), Some(me)) = (ew.upgrade(), w.upgrade()) else { return };
+            let command = |id: &str, title: &str| {
+                let a = Action::new(&format!("ed.{id}"), title);
+                let w = Rc::downgrade(&me);
+                let id = id.to_string();
+                a.triggered().connect(move |_| {
+                    if let Some(me) = w.upgrade() {
+                        me.context_command.emit(&id);
+                    }
+                });
+                a
+            };
             let item = |id: &str, title: &str, c: EditCommand| {
                 let a = Action::new(id, title);
                 let ew = Rc::downgrade(&e);
@@ -219,6 +286,11 @@ impl Editors {
                 a
             };
             let menu = Menu::new("")
+                .action(&command("nav.definition", "Aller à la définition"))
+                .action(&command("nav.references", "Rechercher toutes les références"))
+                .action(&command("nav.rename", "Renommer le symbole"))
+                .action(&command("nav.quick_fix", "Actions rapides et correctifs"))
+                .separator()
                 .action(&item("ed.undo", "Annuler", EditCommand::Undo))
                 .action(&item("ed.redo", "Rétablir", EditCommand::Redo))
                 .separator()
@@ -256,6 +328,39 @@ impl Editors {
         self.opened.emit(&path.to_path_buf());
     }
 
+    /// Chemin actuel du document d'un éditeur (il a pu être renommé).
+    pub fn path_of_editor(&self, e: &Rc<CodeEditor>) -> Option<PathBuf> {
+        self.docs.borrow().iter().find_map(|d| match (&d.page, &d.path) {
+            (Page::Editor(x, _), Some(p)) if Rc::ptr_eq(x, e) => Some(p.clone()),
+            _ => None,
+        })
+    }
+
+    /// Ouvre un document dans une vue personnalisée (diagramme…).
+    pub fn open_custom(self: &Rc<Self>, path: &Path, doc: Rc<dyn CustomDoc>, icon: StandardIcon) {
+        if let Some(i) = self.index_of(path) {
+            self.tabs.set_current_index(i);
+            return;
+        }
+        let item = TabItem {
+            title: display_name(path),
+            tooltip: Some(path.display().to_string()),
+            icon: Some(icon),
+            closable: true,
+            modified: false,
+        };
+        let at = self.tabs.current_index().map(|i| i + 1).unwrap_or(self.tabs.count());
+        self.tabs.insert_tab(at, doc.widget(), item);
+        self.docs.borrow_mut().insert(at, Doc { page: Page::Custom(doc), path: Some(path.to_path_buf()), modified: false });
+        self.tabs.set_current_index(at);
+        self.changed.emit(&());
+    }
+
+    /// Une vue personnalisée signale un changement de son état « modifié ».
+    pub fn custom_changed(&self, path: &Path) {
+        self.on_edited(path);
+    }
+
     /// Éditeur qui affiche `path`.
     pub fn editor_for(&self, path: &Path) -> Option<Rc<CodeEditor>> {
         self.docs.borrow().iter().find_map(|d| match (&d.page, &d.path) {
@@ -287,7 +392,7 @@ impl Editors {
         let i = self.tabs.current_index()?;
         match &self.docs.borrow().get(i)?.page {
             Page::Editor(e, _) => Some(e.clone()),
-            Page::Welcome(_) => None,
+            Page::Welcome(_) | Page::Custom(_) => None,
         }
     }
 
@@ -298,6 +403,7 @@ impl Editors {
             let d = &mut docs[i];
             let m = match &d.page {
                 Page::Editor(e, _) => e.modified(),
+                Page::Custom(c) => c.is_modified(),
                 Page::Welcome(_) => false,
             };
             if m == d.modified {
@@ -327,6 +433,30 @@ impl Editors {
     }
 
     fn save(&self, i: usize) -> bool {
+        let custom = {
+            let docs = self.docs.borrow();
+            match docs.get(i) {
+                Some(Doc { page: Page::Custom(c), path: Some(p), .. }) => Some((c.clone(), p.clone())),
+                _ => None,
+            }
+        };
+        if let Some((c, path)) = custom {
+            return match c.save(&path) {
+                Ok(()) => {
+                    if let Some(d) = self.docs.borrow_mut().get_mut(i) {
+                        d.modified = false;
+                    }
+                    self.tabs.set_tab_modified(i, false);
+                    self.message.emit(&format!("{} enregistré", display_name(&path)));
+                    self.saved.emit(&path);
+                    true
+                }
+                Err(e) => {
+                    self.message.emit(&format!("Échec de l'enregistrement de {} : {e}", display_name(&path)));
+                    false
+                }
+            };
+        }
         let (path, text, editor) = {
             let docs = self.docs.borrow();
             let Some(d) = docs.get(i) else { return false };
@@ -506,6 +636,7 @@ fn doc_widget(d: &Doc) -> &dyn Widget {
     match &d.page {
         Page::Welcome(w) => &w.root,
         Page::Editor(_, p) => &p.root,
+        Page::Custom(c) => c.widget(),
     }
 }
 
@@ -547,7 +678,7 @@ mod tests {
     fn editor_id(e: &Editors, i: usize) -> nativeui_platform::WidgetId {
         match &e.docs.borrow()[i].page {
             Page::Editor(t, _) => t.canvas.widget_id(),
-            Page::Welcome(_) => panic!("page d'accueil"),
+            _ => panic!("pas un éditeur"),
         }
     }
 

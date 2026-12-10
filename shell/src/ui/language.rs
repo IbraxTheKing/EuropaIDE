@@ -26,19 +26,22 @@ pub struct LanguageState {
     servers: Vec<Value>,
     /// Diagnostics par fichier (clé normalisée) puis par serveur.
     diagnostics: BTreeMap<String, (PathBuf, BTreeMap<String, Vec<Diagnostic>>)>,
+    /// Diagnostics bruts (JSON LSP) par fichier puis par serveur, renvoyés
+    /// aux serveurs avec `textDocument/codeAction`.
+    raw_diagnostics: BTreeMap<String, BTreeMap<String, Vec<Value>>>,
     /// Documents modifiés pas encore envoyés.
     dirty: BTreeSet<PathBuf>,
 }
 
 /// Clé de comparaison des chemins (les URI LSP peuvent changer la casse de la
 /// lettre de lecteur sous Windows).
-fn path_key(p: &Path) -> String {
+pub(super) fn path_key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
 /// Position LSP (ligne, caractère UTF-16) → position de l'éditeur.
-fn lsp_pos(e: &CodeEditor, line: usize, character: usize) -> Pos {
+pub(super) fn lsp_pos(e: &CodeEditor, line: usize, character: usize) -> Pos {
     match e.line_text(line) {
         Some(t) => Pos::new(line, lsp::utf16_to_byte(&t, character)),
         None => {
@@ -82,6 +85,7 @@ impl Workbench {
                 me.lang.borrow_mut().dirty.remove(p);
                 me.post_to_mods(json!({"type": "didClose", "path": p.to_string_lossy()}));
                 me.lang.borrow_mut().diagnostics.remove(&path_key(p));
+                me.lang.borrow_mut().raw_diagnostics.remove(&path_key(p));
                 me.refresh_problems();
             }
         });
@@ -103,7 +107,7 @@ impl Workbench {
     }
 
     /// Langage d'un fichier : celui d'un Mod s'il le déclare, sinon le nôtre.
-    fn language_of(&self, path: &Path) -> String {
+    pub(super) fn language_of(&self, path: &Path) -> String {
         match self.lang.borrow().languages.for_path(path) {
             Some(l) => l.id.clone(),
             None => workspace::language_id(path).to_string(),
@@ -178,6 +182,13 @@ impl Workbench {
         let diags = lsp::parse_diagnostics(e.get("diagnostics").unwrap_or(&Value::Null));
         {
             let mut st = self.lang.borrow_mut();
+            let raw = e.get("diagnostics").and_then(Value::as_array).cloned().unwrap_or_default();
+            let r = st.raw_diagnostics.entry(path_key(&path)).or_default();
+            if raw.is_empty() {
+                r.remove(&server);
+            } else {
+                r.insert(server.clone(), raw);
+            }
             let entry = st.diagnostics.entry(path_key(&path)).or_insert_with(|| (path.clone(), BTreeMap::new()));
             if diags.is_empty() {
                 entry.1.remove(&server);
@@ -245,13 +256,38 @@ impl Workbench {
         }
     }
 
+    /// Diagnostics bruts de `path` qui touchent les lignes `from..=to`.
+    pub(super) fn raw_diagnostics_at(&self, path: &Path, from: usize, to: usize) -> Vec<Value> {
+        let st = self.lang.borrow();
+        let Some(by_server) = st.raw_diagnostics.get(&path_key(path)) else { return Vec::new() };
+        let line = |d: &Value, p: &str| d.pointer(p).and_then(Value::as_u64).unwrap_or(0) as usize;
+        by_server
+            .values()
+            .flatten()
+            .filter(|d| line(d, "/range/start/line") <= to && line(d, "/range/end/line") >= from)
+            .cloned()
+            .collect()
+    }
+
     /// Envoie une requête au serveur de langage du document `path`.
-    fn lsp_request(&self, path: &Path, method: &str, params: Value, done: impl Fn(&Workbench, Result<Value, String>) + 'static) {
+    pub(super) fn lsp_request(&self, path: &Path, method: &str, params: Value, done: impl Fn(&Workbench, Result<Value, String>) + 'static) {
+        self.lsp_request_with(json!({"path": path.to_string_lossy()}), method, params, done);
+    }
+
+    /// Requête LSP : `target` choisit le serveur (`path`, `language` ou
+    /// `server`, et `"document": false` pour ne pas ajouter le document).
+    pub(super) fn lsp_request_with(&self, target: Value, method: &str, params: Value, done: impl Fn(&Workbench, Result<Value, String>) + 'static) {
         self.flush_changes();
         let id = self.next_request.get();
         self.next_request.set(id + 1);
         self.pending.borrow_mut().insert(id, Box::new(done));
-        self.post_to_mods(json!({"type": "lsp", "requestId": id, "path": path.to_string_lossy(), "method": method, "params": params}));
+        let mut msg = json!({"type": "lsp", "requestId": id, "method": method, "params": params});
+        if let (Some(m), Some(t)) = (msg.as_object_mut(), target.as_object()) {
+            for (k, v) in t {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        self.post_to_mods(msg);
     }
 
     fn request_completion(&self, path: &Path, trigger: Option<char>) {

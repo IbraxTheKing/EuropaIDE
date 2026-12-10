@@ -253,6 +253,139 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<u32> {
     Some(10 + gaps)
 }
 
+/// URI `file://` → chemin (décodage pour cent ; `/C:/…` → `C:/…` sous Windows).
+pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let mut s = String::from_utf8_lossy(&out).into_owned();
+    // file:///C:/x → C:/x ; file://serveur/partage reste tel quel.
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() {
+        s.remove(0);
+    }
+    Some(std::path::PathBuf::from(s))
+}
+
+/// Emplacement (`Location` ou `LocationLink`) : URI et position de début.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Location {
+    pub uri: String,
+    pub line: usize,
+    pub character: usize,
+}
+
+/// `Location | Location[] | LocationLink[] | null`.
+pub fn parse_locations(v: &Value) -> Vec<Location> {
+    let one = |l: &Value| -> Option<Location> {
+        let uri = l.get("uri").or_else(|| l.get("targetUri"))?.as_str()?.to_string();
+        let range = l.get("range").or_else(|| l.get("targetSelectionRange")).or_else(|| l.get("targetRange"))?;
+        Some(Location {
+            uri,
+            line: range.pointer("/start/line")?.as_u64()? as usize,
+            character: range.pointer("/start/character")?.as_u64()? as usize,
+        })
+    };
+    match v {
+        Value::Array(a) => a.iter().filter_map(one).collect(),
+        Value::Object(_) => one(v).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Opération d'un `WorkspaceEdit`, dans l'ordre où l'appliquer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditOp {
+    Text { uri: String, edits: Vec<TextEdit> },
+    Create { uri: String, overwrite: bool },
+    Rename { old_uri: String, new_uri: String },
+    Delete { uri: String },
+}
+
+/// `WorkspaceEdit` : `documentChanges` (prioritaires) ou `changes`.
+pub fn parse_workspace_edit(v: &Value) -> Vec<EditOp> {
+    let mut out = Vec::new();
+    if let Some(dc) = v.get("documentChanges").and_then(Value::as_array) {
+        for c in dc {
+            let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            match c.get("kind").and_then(Value::as_str) {
+                Some("create") => out.push(EditOp::Create {
+                    uri: s("uri"),
+                    overwrite: c.pointer("/options/overwrite").and_then(Value::as_bool).unwrap_or(false),
+                }),
+                Some("rename") => out.push(EditOp::Rename { old_uri: s("oldUri"), new_uri: s("newUri") }),
+                Some("delete") => out.push(EditOp::Delete { uri: s("uri") }),
+                _ => {
+                    let uri = c.pointer("/textDocument/uri").and_then(Value::as_str).unwrap_or_default().to_string();
+                    out.push(EditOp::Text { uri, edits: parse_text_edits(c.get("edits").unwrap_or(&Value::Null)) });
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(ch) = v.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in ch {
+            out.push(EditOp::Text { uri: uri.clone(), edits: parse_text_edits(edits) });
+        }
+    }
+    out
+}
+
+/// Applique des `TextEdit` LSP à un texte (fichier non ouvert).
+pub fn apply_text_edits(text: &str, edits: &[TextEdit]) -> String {
+    // Débuts de lignes (octets).
+    let mut starts = vec![0usize];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    let offset = |line: usize, ch: usize| -> usize {
+        if line >= starts.len() {
+            return text.len();
+        }
+        let begin = starts[line];
+        let end = starts.get(line + 1).map_or(text.len(), |&e| e);
+        let content = text[begin..end].trim_end_matches(['\n', '\r']);
+        begin + utf16_to_byte(content, ch)
+    };
+    let mut ranges: Vec<(usize, usize, &str)> = edits.iter().map(|e| (offset(e.start.0, e.start.1), offset(e.end.0, e.end.1), e.text.as_str())).collect();
+    ranges.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out = text.to_string();
+    for (a, b, t) in ranges {
+        let (a, b) = (a.min(out.len()), b.min(out.len()).max(a.min(out.len())));
+        out.replace_range(a..b, t);
+    }
+    out
+}
+
+/// Texte d'un `Hover` (`MarkupContent`, `MarkedString` ou tableau).
+pub fn hover_text(v: &Value) -> String {
+    fn part(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Object(o) => o.get("value").and_then(Value::as_str).unwrap_or_default().to_string(),
+            Value::Array(a) => a.iter().map(part).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n"),
+            _ => String::new(),
+        }
+    }
+    let raw = part(v.get("contents").unwrap_or(&Value::Null));
+    // Blocs de code Markdown : on garde le code, sans les clôtures.
+    raw.lines().filter(|l| !l.trim_start().starts_with("```")).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +447,40 @@ mod tests {
         assert_eq!(fuzzy_score("Col", "color"), Some(1));
         assert!(fuzzy_score("bgc", "background-color").is_some());
         assert_eq!(fuzzy_score("xyz", "color"), None);
+    }
+
+    #[test]
+    fn uris_and_locations() {
+        assert_eq!(uri_to_path("file:///tmp/mon%20projet/A.java").unwrap(), std::path::PathBuf::from("/tmp/mon projet/A.java"));
+        assert_eq!(uri_to_path("file:///C:/src/A.java").unwrap(), std::path::PathBuf::from("C:/src/A.java"));
+        assert!(uri_to_path("jdt://contents/rt.jar/java.util/List.class").is_none());
+        let one = json!({"uri": "file:///a", "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 9}}});
+        assert_eq!(parse_locations(&one), vec![Location { uri: "file:///a".into(), line: 3, character: 4 }]);
+        let links = json!([{"targetUri": "file:///b", "targetRange": {"start": {"line": 1, "character": 0}},
+                            "targetSelectionRange": {"start": {"line": 2, "character": 6}}}]);
+        assert_eq!(parse_locations(&links)[0].line, 2);
+        assert!(parse_locations(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn workspace_edits() {
+        let v = json!({"documentChanges": [
+            {"textDocument": {"uri": "file:///a.java", "version": 1}, "edits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "x"}]},
+            {"kind": "rename", "oldUri": "file:///a.java", "newUri": "file:///b.java"}
+        ]});
+        let ops = parse_workspace_edit(&v);
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(&ops[1], EditOp::Rename { new_uri, .. } if new_uri == "file:///b.java"));
+        let c = parse_workspace_edit(&json!({"changes": {"file:///c": [{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}, "newText": "int"}]}}));
+        assert!(matches!(&c[0], EditOp::Text { edits, .. } if edits.len() == 1));
+        let text = "package a;\nvar x = 1;\r\nclass B {}\n";
+        let edits = vec![
+            TextEdit { start: (1, 0), end: (1, 3), text: "int".into() },
+            TextEdit { start: (0, 10), end: (0, 10), text: "\n\nimport java.util.List;".into() },
+            TextEdit { start: (9, 0), end: (9, 0), text: "// fin\n".into() },
+        ];
+        assert_eq!(apply_text_edits(text, &edits), "package a;\n\nimport java.util.List;\nint x = 1;\r\nclass B {}\n// fin\n");
+        assert_eq!(hover_text(&json!({"contents": [{"language": "java", "value": "int total"}, "Le total."]})), "int total\n\nLe total.");
+        assert_eq!(hover_text(&json!({"contents": {"kind": "markdown", "value": "```java\nList<String>\n```"}})), "List<String>");
     }
 }
