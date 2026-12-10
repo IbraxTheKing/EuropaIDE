@@ -291,6 +291,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     void on_ready(std::size_t i, std::uint64_t generation) {
         std::shared_ptr<rpc::ChildConnection> c;
         std::vector<Outgoing> queued;
+        std::vector<Json> open_docs;
         {
             std::lock_guard lock(mutex);
             auto& m = mods[i];
@@ -298,9 +299,12 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             m.state = State::Running;
             c = m.conn;
             queued.swap(m.queued);
+            for (const auto& [path, doc] : docs) open_docs.push_back(Json{{"path", path}, {"language", doc.language}});
         }
         emit_list();
         c->peer().notify("initialized", Json::object());
+        // Documents deja ouverts avant le demarrage du Mod.
+        for (auto& d : open_docs) c->peer().notify("workspace/didOpen", std::move(d));
         for (auto& o : queued) send(c, i, std::move(o));
     }
 

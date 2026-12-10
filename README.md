@@ -24,6 +24,7 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
 | `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
 | `mods/web` | Mod HTML/CSS/JSON : serveurs de langage de VS Code (Node.js installé à la demande), grammaires | testé |
+| `mods/intelligence` | Mod Intelligence : assistant (llama.cpp local ou point d'accès compatible OpenAI), désactivé par défaut | testé |
 | `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core ; coloration, diagnostics, complétion, formatage | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 
@@ -63,6 +64,24 @@ Paramètres : `settings.json` dans `%APPDATA%\EuropaIDE` (Windows),
 {
   "com.europaide.git": { "path": "C:/Program Files/Git/cmd/git.exe" },
   "mods.disabled": ["com.europaide.docker"]
+}
+```
+
+L'assistant (Mod Intelligence) ne fait aucune requête tant qu'il n'est pas
+activé. Il parle à un point d'accès compatible OpenAI : un serveur llama.cpp
+qu'il lance lui-même avec un modèle GGUF, Ollama, LM Studio ou un service
+distant (clé lue dans une variable d'environnement, jamais dans le fichier) :
+
+```jsonc
+{
+  "com.europaide.intelligence": {
+    "enabled": true,
+    // Modèle local, servi par llama.cpp (llama-server dans le PATH) :
+    "server": { "model": "C:/modeles/qwen2.5-coder-7b-instruct-q4_k_m.gguf", "args": ["-ngl", "99"] }
+    // ou un serveur existant :
+    // "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:7b"
+    // "endpoint": "https://api.exemple.com/v1", "model": "…", "apiKeyEnv": "MON_API_KEY"
+  }
 }
 ```
 
