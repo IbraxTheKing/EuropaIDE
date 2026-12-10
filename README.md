@@ -16,12 +16,32 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `core/async` | pool de threads, `Strand`, `Task<T>` (coroutines), exécuteur UI | testé |
 | `core/events` | Event System : bus typé + événements JSON nommés | testé |
 | `core/capi` | API C du Core, appelée par le shell Rust | minimale |
-| `shell/` | crate Rust `europa-shell` (point d'entrée), liée au Core | squelette, sans fenêtre |
+| `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core | première interface |
+| `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
+
+![EuropaIDE sous GNOME](docs/screenshots/workbench-gnome.png)
+
+L'interface suit les conventions de chaque OS : explorateur et vues dans une
+barre latérale, éditeurs en onglets (`AdwTabBar`, `TabView` WinUI, barre
+d'onglets AppKit), panneau du bas (Problèmes, Sortie, Terminal), barre d'état,
+menus (menu principal GNOME, `MenuBar` WinUI, barre de menus macOS) et
+raccourcis (Ctrl, ⌘ sous macOS). L'éditeur est pour l'instant le champ de
+texte natif en chasse fixe ; la surface de dessin de NativeUI et le moteur de
+texte du Core le remplaceront (coloration, numéros de ligne, grands fichiers).
+Construire, exécuter et déboguer arriveront avec les Mods de langage.
 
 Le document d'architecture du Core décrit la suite (Command System, Settings,
 Workspace, Mod Manager, intégration de NativeUI).
 
 ## Construire
+
+Le dépôt utilise un sous-module (NativeUI) :
+
+```sh
+git clone --recursive https://github.com/IbraxTheKing/EuropaIDE.git
+# ou, dans un clone existant :
+git submodule update --init
+```
 
 Prérequis :
 
@@ -30,13 +50,24 @@ Prérequis :
   (Xcode 16+), MSVC 17.10+
 - [vcpkg](https://vcpkg.io), avec la variable `VCPKG_ROOT`
 - Rust stable (pour le shell ; `-DEUROPA_BUILD_SHELL=OFF` s'en passe)
+- Linux : GTK 4.14+ et libadwaita 1.5+ (`libgtk-4-dev libadwaita-1-dev`)
+- Windows : le [Windows App Runtime 2.7](https://aka.ms/windowsappsdk/2.7/latest/windowsappruntimeinstall-x64.exe)
+  pour lancer l'interface (Windows propose de l'installer au premier lancement)
 
 ```sh
 cmake --preset linux-gcc          # ou linux-clang, macos-clang, windows-msvc
 cmake --build --preset linux-gcc
 ctest --preset linux-gcc
 ./build/linux-gcc/shell/europa-shell --selftest
+./build/linux-gcc/shell/europa-shell .            # ouvre le dossier courant
 ```
+
+`europa-shell [dossier [fichier…]]` ouvre un dossier et, s'il y en a, des
+fichiers. Sous Windows : `build\windows-msvc\shell\europa-shell.exe .`
+
+En CI, le shell n'est construit que si le secret `NATIVEUI_TOKEN` (jeton en
+lecture seule sur le dépôt NativeUI, qui est privé) est défini ; sinon seul le
+Core l'est.
 
 Le preset `linux-gcc-asan` active AddressSanitizer et UndefinedBehaviorSanitizer.
 
@@ -46,6 +77,7 @@ Le preset `linux-gcc-asan` active AddressSanitizer et UndefinedBehaviorSanitizer
 cmake/          fonctions CMake du projet (europa_add_library, avertissements, sanitizers)
 core/           bibliothèques C++ du Core, une par dossier (include/, src/, tests/)
 shell/          interface en Rust (NativeUI), construite par Corrosion
+external/       sous-modules (NativeUI)
 docs/adr/       décisions d'architecture
 ```
 

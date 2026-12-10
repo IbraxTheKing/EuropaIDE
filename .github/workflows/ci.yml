@@ -31,6 +31,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # NativeUI est un dépôt privé : le jeton par défaut de la CI ne peut pas
+      # le lire. Avec le secret NATIVEUI_TOKEN (jeton en lecture seule sur
+      # IbraxTheKing/nativeui), le shell est construit et testé ; sans lui,
+      # seul le Core l'est.
+      - name: NativeUI (sous-module privé)
+        shell: bash
+        env:
+          NATIVEUI_TOKEN: ${{ secrets.NATIVEUI_TOKEN }}
+        run: |
+          if [ -z "$NATIVEUI_TOKEN" ]; then
+            echo "::warning::Secret NATIVEUI_TOKEN absent : shell non construit (Core seul)."
+            echo "EUROPA_SHELL=OFF" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git -c "url.https://x-access-token:${NATIVEUI_TOKEN}@github.com/.insteadOf=https://github.com/" \
+            submodule update --init external/nativeui
+          echo "EUROPA_SHELL=ON" >> "$GITHUB_ENV"
+
+      - name: GTK 4 et libadwaita (Linux)
+        if: runner.os == 'Linux' && env.EUROPA_SHELL == 'ON'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
       - name: Environnement MSVC (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -70,7 +92,7 @@ jobs:
           key: vcpkg-${{ matrix.preset }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}
 
       - name: Configurer
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake --preset ${{ matrix.preset }} -DEUROPA_BUILD_SHELL=${{ env.EUROPA_SHELL }}
 
       - name: Construire
         run: cmake --build --preset ${{ matrix.preset }}

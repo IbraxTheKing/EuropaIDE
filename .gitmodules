@@ -1,0 +1,3 @@
+[submodule "external/nativeui"]
+	path = external/nativeui
+	url = https://github.com/IbraxTheKing/nativeui.git
