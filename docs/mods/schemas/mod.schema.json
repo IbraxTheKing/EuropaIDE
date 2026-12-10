@@ -729,6 +729,14 @@
             "socket"
           ],
           "default": "stdio"
+        },
+        "initializationOptions": {
+          "type": "object",
+          "description": "Options envoyées dans la requête initialize."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Réponses à workspace/configuration (par section : « css », « html.format »…)."
         }
       }
     },
