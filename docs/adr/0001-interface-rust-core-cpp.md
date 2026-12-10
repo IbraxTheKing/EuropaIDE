@@ -30,3 +30,6 @@ avec NativeUI. Elle appelle le Core C++ par une API C (`core/capi`,
   en Rust, dans NativeUI.
 - Corrosion ne suit pas les dépendances transitives des bibliothèques
   statiques : `shell/CMakeLists.txt` les liste explicitement.
+- Sous Windows, Rust se lie toujours a la CRT release (`/MD`). Un build Debug
+  C++ utilise la CRT de debug (`/MDd`) et l'edition de liens du shell echoue.
+  Le preset `windows-msvc` construit donc en `RelWithDebInfo`.
