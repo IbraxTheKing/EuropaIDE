@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 # Sous-module git (external/nativeui) : `git submodule update --init`.
 nativeui = { path = "../external/nativeui/crates/nativeui" }
+serde_json = "1"
 
 [dev-dependencies]
 nativeui-core = { path = "../external/nativeui/crates/nativeui-core" }

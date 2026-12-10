@@ -7,6 +7,7 @@
 //! ```
 
 mod core_ffi;
+mod mods;
 mod ui;
 mod workspace;
 
@@ -54,5 +55,6 @@ fn main() -> ExitCode {
     }
     workbench.show();
     app.exec();
+    workbench.shutdown_mods();
     ExitCode::SUCCESS
 }

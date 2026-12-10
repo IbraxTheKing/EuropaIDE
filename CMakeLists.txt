@@ -21,6 +21,11 @@ if(EUROPA_BUILD_TESTS)
 endif()
 
 add_subdirectory(core)
+add_subdirectory(sdk)
+
+if(EUROPA_BUILD_MODS)
+  add_subdirectory(mods)
+endif()
 
 if(EUROPA_BUILD_SHELL)
   add_subdirectory(shell)

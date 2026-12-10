@@ -1,0 +1,251 @@
+//! Hôte des Mods du Core (`europa::mods`), vu depuis l'interface.
+//!
+//! Le Core lance les Mods dans leurs propres processus et dialogue avec eux ;
+//! l'interface lui envoie des messages JSON ([`ModHost::post`]) et relève ses
+//! évènements ([`ModHost::poll`]) sur le thread UI, à intervalle régulier.
+//! Format des messages : `docs/mods/protocole.md`.
+
+use std::ffi::{c_char, CStr, CString};
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+#[repr(C)]
+struct RawHost {
+    _private: [u8; 0],
+}
+
+extern "C" {
+    fn europa_mods_new(config: *const c_char) -> *mut RawHost;
+    fn europa_mods_free(h: *mut RawHost);
+    fn europa_mods_start(h: *mut RawHost);
+    fn europa_mods_post(h: *mut RawHost, message: *const c_char);
+    fn europa_mods_poll(h: *mut RawHost) -> *mut c_char;
+    fn europa_string_free(s: *mut c_char);
+}
+
+pub struct ModHost {
+    raw: *mut RawHost,
+}
+
+/// Configuration de l'hôte.
+pub struct Config {
+    pub mod_dirs: Vec<PathBuf>,
+    pub workspace: PathBuf,
+    pub disabled: Vec<String>,
+    pub settings: Value,
+}
+
+impl ModHost {
+    pub fn new(config: &Config) -> Option<Self> {
+        let cfg = json!({
+            "modDirs": config.mod_dirs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            "workspace": config.workspace.to_string_lossy(),
+            "disabled": config.disabled,
+            "settings": config.settings,
+        });
+        let c = CString::new(cfg.to_string()).ok()?;
+        // SAFETY: chaîne C valide ; le Core ne garde pas le pointeur.
+        let raw = unsafe { europa_mods_new(c.as_ptr()) };
+        (!raw.is_null()).then_some(Self { raw })
+    }
+
+    /// Découvre et active les Mods (en arrière-plan, dans le Core).
+    pub fn start(&self) {
+        // SAFETY: `raw` est valide pendant toute la vie de `self`.
+        unsafe { europa_mods_start(self.raw) }
+    }
+
+    pub fn post(&self, message: &Value) {
+        let Ok(c) = CString::new(message.to_string()) else { return };
+        // SAFETY: `raw` valide ; chaîne C valide, copiée par le Core.
+        unsafe { europa_mods_post(self.raw, c.as_ptr()) }
+    }
+
+    /// Prochain évènement des Mods, s'il y en a un.
+    pub fn poll(&self) -> Option<Value> {
+        // SAFETY: `raw` valide ; la chaîne rendue est libérée par `take`.
+        let p = unsafe { europa_mods_poll(self.raw) };
+        take(p).and_then(|s| serde_json::from_str(&s).ok())
+    }
+}
+
+impl Drop for ModHost {
+    fn drop(&mut self) {
+        // SAFETY: `raw` vient de europa_mods_new et n'est libéré qu'ici.
+        unsafe { europa_mods_free(self.raw) }
+    }
+}
+
+fn take(p: *mut c_char) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: chaîne terminée par zéro allouée par le Core, libérée ici.
+    unsafe {
+        let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+        europa_string_free(p);
+        Some(s)
+    }
+}
+
+/// Dossiers où chercher les Mods : `EUROPA_MODS_DIR` (séparés comme le PATH),
+/// puis `mods/` à côté de l'exécutable ou dans le dossier parent (arbre de
+/// compilation CMake : `build/<preset>/mods`).
+pub fn default_mod_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("EUROPA_MODS_DIR").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("mods"), dir.join("..").join("mods")] {
+                if candidate.is_dir() {
+                    dirs.push(candidate.canonicalize().unwrap_or(candidate));
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Paramètres de l'utilisateur : `settings.json` dans le dossier de
+/// configuration (`%APPDATA%\EuropaIDE`, `~/Library/Application Support/EuropaIDE`,
+/// `$XDG_CONFIG_HOME/europaide`), surchargé par `.europaide/settings.json`
+/// dans l'espace de travail. Clés « id.du.mod » → objet de paramètres.
+pub fn load_settings(workspace: &Path) -> Value {
+    let mut merged = json!({});
+    for file in [config_dir().map(|d| d.join("settings.json")), Some(workspace.join(".europaide").join("settings.json"))].into_iter().flatten() {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&strip_comments(&text)) else { continue };
+        for (k, v) in obj {
+            match (merged.get_mut(&k), v) {
+                (Some(Value::Object(dst)), Value::Object(src)) => dst.extend(src),
+                (_, v) => {
+                    merged[k] = v;
+                }
+            }
+        }
+    }
+    merged
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("EuropaIDE"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/EuropaIDE"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("europaide"))
+    }
+}
+
+/// Retire les commentaires `//` et `/* */` (JSONC), hors des chaînes.
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                out.push(c);
+            }
+            ('/', Some('/')) => {
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut prev = ' ';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Mods désactivés : `"mods.disabled": [...]` dans les paramètres, et
+/// l'Intelligence tant que `"com.europaide.intelligence": {"enabled": true}`
+/// n'y figure pas (IA facultative, désactivée par défaut).
+pub fn disabled_mods(settings: &Value) -> Vec<String> {
+    let mut out: Vec<String> = settings
+        .get("mods.disabled")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let ai = settings.get("com.europaide.intelligence").and_then(|s| s.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
+    if !ai && !out.iter().any(|m| m == "com.europaide.intelligence") {
+        out.push("com.europaide.intelligence".into());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn jsonc_comments_are_removed_outside_strings() {
+        let t = "{\n // commentaire\n \"a\": \"http://x\", /* bloc */ \"b\": 1\n}";
+        let v: Value = serde_json::from_str(&strip_comments(t)).unwrap();
+        assert_eq!(v["a"], "http://x");
+        assert_eq!(v["b"], 1);
+    }
+
+    #[test]
+    fn workspace_settings_override_and_ai_is_off_by_default() {
+        let d = TempDir::new();
+        std::fs::create_dir_all(d.0.join(".europaide")).unwrap();
+        std::fs::write(d.0.join(".europaide/settings.json"), r#"{"com.europaide.git": {"path": "/opt/git"}, "mods.disabled": ["com.europaide.docker"]}"#).unwrap();
+        let s = load_settings(&d.0);
+        assert_eq!(s["com.europaide.git"]["path"], "/opt/git");
+        let disabled = disabled_mods(&s);
+        assert!(disabled.contains(&"com.europaide.docker".to_string()));
+        assert!(disabled.contains(&"com.europaide.intelligence".to_string()));
+        let on = json!({"com.europaide.intelligence": {"enabled": true}});
+        assert!(disabled_mods(&on).is_empty());
+    }
+
+    #[test]
+    fn host_starts_with_an_empty_mod_dir() {
+        let d = TempDir::new();
+        let h = ModHost::new(&Config { mod_dirs: vec![d.0.clone()], workspace: d.0.clone(), disabled: vec![], settings: json!({}) }).unwrap();
+        h.start();
+        // Premier évènement : la liste (vide) des Mods.
+        let mut got = None;
+        for _ in 0..200 {
+            if let Some(e) = h.poll() {
+                got = Some(e);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let e = got.expect("évènement mods");
+        assert_eq!(e["type"], "mods");
+        assert_eq!(e["mods"], json!([]));
+    }
+}
