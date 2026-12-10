@@ -1,5 +1,6 @@
 #include "europa/mods/host.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -10,6 +11,7 @@
 #include "europa/base/path.hpp"
 #include "europa/mods/manifest.hpp"
 #include "europa/rpc/child_connection.hpp"
+#include "lsp_session.hpp"
 
 namespace eu::mods {
 
@@ -50,6 +52,24 @@ struct ModRuntime {
     std::vector<Outgoing> queued;
 };
 
+// Serveur de langage declare par un Mod (manifeste ou languageServers/register).
+struct ServerEntry {
+    std::size_t mod = 0;
+    LspServerSpec spec;
+    std::shared_ptr<LspSession> session;
+    std::uint64_t generation = 0;
+    int failures = 0;
+    bool failed = false;
+    bool ready = false;
+};
+
+// Document ouvert dans l'interface.
+struct Doc {
+    std::string language;
+    int version = 1;
+    std::string text;
+};
+
 }  // namespace
 
 struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
@@ -61,6 +81,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     std::deque<Json> events;
     std::function<void()> wakeup;
     bool started = false;
+    std::vector<ServerEntry> servers;
+    std::map<std::string, Doc> docs;  // chemin UTF-8 -> document
 
     std::thread worker;
     std::mutex task_mutex;
@@ -223,7 +245,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         });
     }
 
-    void install_handlers(rpc::ChildConnection& c, std::size_t /*i*/, const std::string& id) {
+    void install_handlers(rpc::ChildConnection& c, std::size_t i, const std::string& id) {
         std::weak_ptr<Impl> weak = weak_from_this();
         auto forward = [&](const char* method, const char* type) {
             c.peer().on_notification(method, [weak, id, type](const Json& params) {
@@ -241,6 +263,22 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         forward("window/showMessage", "message");
         forward("editor/open", "open");
         forward("progress/report", "progress");
+        c.peer().on_request("languageServers/register", [weak, i](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            LspServerSpec spec;
+            spec.id = params.value("id", std::string());
+            for (const auto& l : params.value("languages", Json::array())) spec.languages.push_back(l.get<std::string>());
+            spec.process.program = path_from_utf8(params.value("command", std::string()));
+            for (const auto& a : params.value("args", Json::array())) spec.process.args.push_back(a.get<std::string>());
+            spec.initialization_options = params.value("initializationOptions", Json::object());
+            spec.settings = params.value("settings", Json::object());
+            if (spec.id.empty() || spec.languages.empty() || spec.process.program.empty()) {
+                throw rpc::RpcException(rpc::codes::InvalidParams, "id, languages et command sont requis");
+            }
+            self->schedule([self, i, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec)); });
+            return Json::object();
+        });
         c.peer().on_request("host/info", [weak](const Json&) -> rpc::Result {
             auto self = weak.lock();
             if (!self) return Json::object();
@@ -413,6 +451,206 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         emit_list();
     }
 
+
+    // ── Serveurs de langage ──
+
+    void emit_servers() {
+        Json list = Json::array();
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& s : servers) {
+                std::string state = s.failed ? "failed" : s.ready ? "running" : s.session ? "starting" : "idle";
+                list.push_back({{"id", s.spec.id}, {"mod", mods[s.mod].manifest.id}, {"languages", s.spec.languages}, {"state", state}});
+            }
+        }
+        emit(Json{{"type", "languageServers"}, {"servers", std::move(list)}});
+    }
+
+    static bool serves(const ServerEntry& s, const std::string& language) {
+        for (const auto& l : s.spec.languages) {
+            if (l == language) return true;
+        }
+        return false;
+    }
+
+    void register_server(std::size_t mod, LspServerSpec spec) {
+        std::shared_ptr<LspSession> old;
+        std::size_t index;
+        bool has_docs = false;
+        {
+            std::lock_guard lock(mutex);
+            spec.process.cwd = config.workspace;
+            auto it = std::find_if(servers.begin(), servers.end(), [&](const ServerEntry& e) { return e.mod == mod && e.spec.id == spec.id; });
+            if (it == servers.end()) {
+                servers.push_back(ServerEntry{});
+                it = std::prev(servers.end());
+            }
+            old = std::move(it->session);
+            it->mod = mod;
+            it->spec = std::move(spec);
+            it->failures = 0;
+            it->failed = false;
+            it->ready = false;
+            ++it->generation;
+            index = static_cast<std::size_t>(it - servers.begin());
+            for (const auto& [path, doc] : docs) has_docs = has_docs || serves(*it, doc.language);
+        }
+        if (old) old->stop();
+        old.reset();
+        if (has_docs) start_server(index);
+        emit_servers();
+    }
+
+    // Demarre le serveur `index` et lui ouvre les documents de ses langages.
+    void start_server(std::size_t index) {
+        LspServerSpec spec;
+        std::uint64_t generation;
+        {
+            std::lock_guard lock(mutex);
+            auto& e = servers[index];
+            if (e.session || e.failed) return;
+            spec = e.spec;
+            generation = e.generation;
+        }
+        std::weak_ptr<Impl> weak = weak_from_this();
+        const std::string sid = spec.id;
+        LspSession::Callbacks cb;
+        cb.on_notification = [weak, sid](const std::string& method, const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            if (method == "textDocument/publishDiagnostics") {
+                self->emit(Json{{"type", "diagnostics"},
+                                {"server", sid},
+                                {"path", path_to_utf8(uri_to_path(params.value("uri", std::string())))},
+                                {"diagnostics", params.value("diagnostics", Json::array())}});
+            } else if (method == "window/logMessage" || method == "window/showMessage") {
+                self->emit(Json{{"type", "log"}, {"mod", sid}, {"text", params.value("message", std::string())}});
+            }
+        };
+        cb.on_stderr = [weak, sid](std::string_view line) {
+            if (auto self = weak.lock()) self->emit(Json{{"type", "log"}, {"mod", sid}, {"text", std::string(line)}});
+        };
+        cb.on_exit = [weak, index, generation](int code, bool) {
+            if (auto self = weak.lock()) self->schedule([self, index, generation, code] { self->on_server_exit(index, generation, code); });
+        };
+        cb.on_ready = [weak, index, generation, sid](bool ok, const std::string& error) {
+            auto self = weak.lock();
+            if (!self) return;
+            {
+                std::lock_guard lock(self->mutex);
+                if (self->servers[index].generation != generation) return;
+                self->servers[index].ready = ok;
+            }
+            if (!ok) self->message("error", "Serveur de langage " + sid + " : " + error);
+            self->emit_servers();
+        };
+        auto session = LspSession::start(spec, config.workspace, std::move(cb));
+        if (!session) {
+            {
+                std::lock_guard lock(mutex);
+                servers[index].failed = true;
+            }
+            message("error", "Serveur de langage " + sid + " : lancement impossible : " + session.error().message());
+            emit_servers();
+            return;
+        }
+        std::vector<std::pair<std::string, Doc>> open;
+        {
+            std::lock_guard lock(mutex);
+            auto& e = servers[index];
+            if (e.generation != generation) {
+                (*session)->stop();
+                return;
+            }
+            e.session = *session;
+            for (const auto& [path, doc] : docs) {
+                if (serves(e, doc.language)) open.emplace_back(path, doc);
+            }
+        }
+        for (const auto& [path, doc] : open) (*session)->did_open(path_from_utf8(path), doc.language, doc.version, doc.text);
+        emit_servers();
+    }
+
+    void on_server_exit(std::size_t index, std::uint64_t generation, int code) {
+        std::shared_ptr<LspSession> old;
+        bool restart = false;
+        std::string sid;
+        {
+            std::lock_guard lock(mutex);
+            auto& e = servers[index];
+            if (e.generation != generation || !e.session) return;
+            old = std::move(e.session);
+            e.ready = false;
+            sid = e.spec.id;
+            if (++e.failures > config.max_restarts) {
+                e.failed = true;
+            } else {
+                restart = true;
+            }
+        }
+        old.reset();
+        if (restart) {
+            message("warning", "Le serveur de langage " + sid + " s'est arrete (code " + std::to_string(code) + "), relance.");
+            start_server(index);
+        } else {
+            message("error", "Le serveur de langage " + sid + " s'est arrete trop souvent.");
+            emit_servers();
+        }
+    }
+
+    // Sessions des serveurs du langage `language` ; demarre ceux qui ne
+    // tournent pas (ils recoivent alors tous les documents ouverts).
+    std::vector<std::shared_ptr<LspSession>> sessions_for(const std::string& language, bool start_missing) {
+        std::vector<std::shared_ptr<LspSession>> out;
+        std::vector<std::size_t> to_start;
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t i = 0; i < servers.size(); ++i) {
+                if (!serves(servers[i], language)) continue;
+                if (servers[i].session) {
+                    out.push_back(servers[i].session);
+                } else if (!servers[i].failed) {
+                    to_start.push_back(i);
+                }
+            }
+        }
+        if (start_missing) {
+            for (auto i : to_start) start_server(i);
+        }
+        return out;
+    }
+
+    void lsp_request(const Json& msg) {
+        const Json request_id = msg.value("requestId", Json());
+        const std::string path = msg.value("path", std::string());
+        auto reply_error = [&](std::string error) {
+            emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", std::move(error)}});
+        };
+        std::string language;
+        {
+            std::lock_guard lock(mutex);
+            auto it = docs.find(path);
+            if (it != docs.end()) language = it->second.language;
+        }
+        if (language.empty()) return reply_error("document non ouvert");
+        auto sessions = sessions_for(language, true);
+        if (sessions.empty()) return reply_error("aucun serveur de langage pour " + language);
+        Json params = msg.value("params", Json::object());
+        params["textDocument"] = {{"uri", path_to_uri(path_from_utf8(path))}};
+        std::weak_ptr<Impl> weak = weak_from_this();
+        sessions.front()->request(msg.value("method", std::string()), std::move(params), [weak, request_id](rpc::Result r) {
+            auto self = weak.lock();
+            if (!self) return;
+            Json e{{"type", "result"}, {"requestId", request_id}};
+            if (r) {
+                e["result"] = *r;
+            } else {
+                e["error"] = r.error().message;
+            }
+            self->emit(std::move(e));
+        });
+    }
+
     // ── Messages de l'interface ──
 
     std::optional<std::size_t> find(const std::string& id) {
@@ -478,10 +716,56 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!i) return;
             deliver(*i, Outgoing{"view/opened", Json{{"view", view}}, false, nullptr});
         } else if (type == "didOpen") {
-            if (msg.contains("language")) activate_matching("onLanguage:" + msg.value("language", std::string()));
-            broadcast("workspace/didOpen", msg);
+            const std::string path = msg.value("path", std::string());
+            const std::string language = msg.value("language", std::string());
+            if (!language.empty()) activate_matching("onLanguage:" + language);
+            Json notice = msg;
+            notice.erase("text");
+            broadcast("workspace/didOpen", notice);
+            if (path.empty() || !msg.contains("text")) return;
+            Doc doc{language, 1, msg.value("text", std::string())};
+            {
+                std::lock_guard lock(mutex);
+                docs[path] = doc;
+            }
+            for (auto& session : sessions_for(language, true)) session->did_open(path_from_utf8(path), language, doc.version, doc.text);
+        } else if (type == "didChange") {
+            const std::string path = msg.value("path", std::string());
+            Doc doc;
+            {
+                std::lock_guard lock(mutex);
+                auto it = docs.find(path);
+                if (it == docs.end()) return;
+                ++it->second.version;
+                it->second.text = msg.value("text", std::string());
+                doc = it->second;
+            }
+            for (auto& session : sessions_for(doc.language, false)) session->did_change(path_from_utf8(path), doc.version, doc.text);
+        } else if (type == "didClose") {
+            const std::string path = msg.value("path", std::string());
+            std::string language;
+            {
+                std::lock_guard lock(mutex);
+                auto it = docs.find(path);
+                if (it == docs.end()) return;
+                language = it->second.language;
+                docs.erase(it);
+            }
+            for (auto& session : sessions_for(language, false)) session->did_close(path_from_utf8(path));
+        } else if (type == "lsp") {
+            lsp_request(msg);
         } else if (type == "didSave") {
             broadcast("workspace/didSave", msg);
+            std::string language;
+            const std::string path = msg.value("path", std::string());
+            {
+                std::lock_guard lock(mutex);
+                auto it = docs.find(path);
+                if (it != docs.end()) language = it->second.language;
+            }
+            if (!language.empty()) {
+                for (auto& session : sessions_for(language, false)) session->did_save(path_from_utf8(path));
+            }
         } else if (type == "focus") {
             broadcast("window/focus", msg);
         } else if (type == "enable" || type == "disable") {
@@ -542,6 +826,27 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
         }
         for (const auto& e : found.errors) message("warning", "Mod ignore : " + e);
+        // Serveurs de langage declares dans les manifestes.
+        std::vector<std::pair<std::size_t, LspServerSpec>> declared;
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t i = 0; i < mods.size(); ++i) {
+                if (mods[i].state == State::Disabled) continue;
+                for (const auto& ls : mods[i].manifest.language_servers) {
+                    LspServerSpec spec;
+                    spec.id = ls.id;
+                    spec.languages = ls.languages;
+                    auto program = path_from_utf8(expand_variables(ls.command, mods[i].manifest));
+                    if (program.has_parent_path() && program.is_relative()) program = mods[i].manifest.dir / program;
+                    spec.process.program = program;
+                    for (const auto& a : ls.args) spec.process.args.push_back(expand_variables(a, mods[i].manifest));
+                    spec.initialization_options = ls.raw.value("initializationOptions", Json::object());
+                    spec.settings = ls.raw.value("settings", Json::object());
+                    declared.emplace_back(i, std::move(spec));
+                }
+            }
+        }
+        for (auto& [i, spec] : declared) register_server(i, std::move(spec));
         emit_list();
         std::size_t n;
         {
@@ -579,7 +884,16 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 c->stop(std::chrono::milliseconds(1000));
             });
         }
+        std::vector<std::shared_ptr<LspSession>> sessions;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& e : servers) {
+                if (e.session) sessions.push_back(std::move(e.session));
+            }
+        }
+        for (auto& session : sessions) stoppers.emplace_back([session] { session->stop(); });
         for (auto& t : stoppers) t.join();
+        sessions.clear();
         std::vector<std::shared_ptr<rpc::ChildConnection>> conns;
         {
             std::lock_guard lock(mutex);
