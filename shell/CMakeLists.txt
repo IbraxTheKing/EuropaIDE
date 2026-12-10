@@ -6,6 +6,15 @@ if(NOT EXISTS ${PROJECT_SOURCE_DIR}/external/nativeui/crates/nativeui/Cargo.toml
     "NativeUI absent : lancez `git submodule update --init` "
     "(ou configurez avec -DEUROPA_BUILD_SHELL=OFF pour ne construire que le Core).")
 endif()
+# Rust compile pour la cible 64 bits de l'hôte : un Core en 32 bits (console
+# « x86 » de Visual Studio) ne se lierait pas au shell.
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR
+    "Le shell exige un compilateur 64 bits, or CMake utilise ${CMAKE_CXX_COMPILER} (32 bits). "
+    "Sous Windows : ouvrez « x64 Native Tools Command Prompt for VS », supprimez le dossier "
+    "de build, puis relancez cmake --preset windows-msvc.")
+endif()
+
 include(FetchContent)
 FetchContent_Declare(Corrosion
   GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
