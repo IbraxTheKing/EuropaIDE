@@ -20,10 +20,12 @@
 
 mod code_editor;
 mod editors;
+mod files;
 mod language;
 mod mod_views;
 mod panel;
 mod sidebar;
+mod welcome;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -34,10 +36,13 @@ use nativeui::prelude::*;
 use serde_json::{json, Value};
 
 use crate::mods::{self, ModHost};
+use crate::recent;
 use crate::workspace::FileTree;
 
 pub use editors::Editors;
 pub use panel::Panel;
+pub use code_editor::EditCommand;
+pub use files::FileTemplate;
 pub use sidebar::{Sidebar, View};
 
 /// Largeur de la barre latérale et hauteur du panneau du bas, par défaut.
@@ -67,6 +72,9 @@ pub struct Workbench {
     lang: RefCell<language::LanguageState>,
     /// Envoi différé du texte modifié aux serveurs de langage.
     sync_timer: Timer,
+    /// Contenu initial des nouveaux fichiers, par extension (voir
+    /// [`Workbench::register_file_template`]).
+    file_templates: RefCell<HashMap<String, FileTemplate>>,
 }
 
 impl Workbench {
@@ -129,8 +137,14 @@ impl Workbench {
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
             sync_timer: Timer::with_interval(language::SYNC_DELAY_MS),
+            file_templates: RefCell::new(HashMap::new()),
         });
+        if !cfg!(test) {
+            recent::add_folder(&wb.sidebar.root());
+        }
+        wb.editors.set_root(&wb.sidebar.root(), &recent_others(&wb.sidebar.root()));
         wb.connect();
+        wb.wire_files();
         wb.install_actions();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
@@ -420,13 +434,101 @@ impl Workbench {
         a
     }
 
+    /// Déclenche l'action d'id `id` (page d'accueil, palette…).
+    pub fn trigger_action(&self, id: &str) {
+        let a = self.actions.borrow().iter().find(|a| a.id() == id).cloned();
+        if let Some(a) = a {
+            a.trigger();
+        }
+    }
+
+    fn edit_command(&self, c: EditCommand) {
+        if let Some(e) = self.editors.current_editor() {
+            e.run_edit_command(c);
+        }
+    }
+
     fn install_actions(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        let weak = move || me.upgrade();
+        let w2 = weak.clone();
+        let new_file = self.action("file.new", "Nouveau fichier…", Some("Primary+N"), move |w| {
+            if let Some(me) = w2() {
+                me.prompt_new_file(&w.new_item_dir());
+            }
+        });
+        let w2 = weak.clone();
+        let new_folder = self.action("file.new_folder", "Nouveau dossier…", None, move |w| {
+            if let Some(me) = w2() {
+                me.prompt_new_folder(&w.new_item_dir());
+            }
+        });
+        let w2 = weak.clone();
+        let open_file = self.action("file.open", "Ouvrir un fichier…", Some("Primary+O"), move |_| {
+            if let Some(me) = w2() {
+                me.open_file_dialog();
+            }
+        });
+        let w2 = weak.clone();
+        let open_folder = self.action("file.open_folder", "Ouvrir un dossier…", Some("Primary+Alt+O"), move |_| {
+            if let Some(me) = w2() {
+                me.open_folder_dialog();
+            }
+        });
+        let mut recent_menu = Menu::new("Ouvrir récent");
+        for (n, dir) in recent_others(&self.sidebar.root()).into_iter().take(8).enumerate() {
+            let w2 = weak.clone();
+            let title = dir.display().to_string();
+            let a = self.action(&format!("file.recent.{n}"), &title, None, move |_| {
+                if let Some(me) = w2() {
+                    me.open_folder(&dir);
+                }
+            });
+            recent_menu = recent_menu.action(&a);
+        }
+        let w2 = weak.clone();
+        let rename = self.action("file.rename", "Renommer…", Some("F2"), move |w| {
+            if let (Some(me), Some(p)) = (w2(), w.sidebar.focused().or_else(|| w.editors.current_path())) {
+                me.prompt_rename(&p);
+            }
+        });
+        let w2 = weak.clone();
+        let delete = self.action("file.delete", "Mettre à la corbeille", None, move |w| {
+            if let (Some(me), Some(p)) = (w2(), w.sidebar.focused().or_else(|| w.editors.current_path())) {
+                me.confirm_delete(&p);
+            }
+        });
+        let reveal = self.action("file.reveal", sidebar::reveal_label(), None, |w| {
+            if let Some(p) = w.editors.current_path().or_else(|| w.sidebar.focused()) {
+                if let Err(e) = nativeui::system::reveal_in_file_manager(&p) {
+                    w.show_error("Impossible d'afficher l'élément", &e);
+                }
+            }
+        });
+        let w2 = weak.clone();
+        let welcome = self.action("help.welcome", "Page d'accueil", None, move |_| {
+            if let Some(me) = w2() {
+                me.editors.show_welcome();
+            }
+        });
+        let undo = self.action("edit.undo", "Annuler", None, |w| w.edit_command(EditCommand::Undo));
+        let redo = self.action("edit.redo", "Rétablir", None, |w| w.edit_command(EditCommand::Redo));
+        let cut = self.action("edit.cut", "Couper", None, |w| w.edit_command(EditCommand::Cut));
+        let copy = self.action("edit.copy", "Copier", None, |w| w.edit_command(EditCommand::Copy));
+        let paste = self.action("edit.paste", "Coller", None, |w| w.edit_command(EditCommand::Paste));
+        let select_all = self.action("edit.select_all", "Tout sélectionner", None, |w| w.edit_command(EditCommand::SelectAll));
         let save = self.action("file.save", "Enregistrer", Some("Primary+S"), |w| w.editors.save_current());
         let save_all = self.action("file.save_all", "Tout enregistrer", Some("Primary+Alt+S"), |w| w.editors.save_all());
-        let close = self.action("file.close", "Fermer l'éditeur", Some("Primary+W"), |w| w.editors.close_current());
-        let quit = self.action("app.quit", "Quitter", Some("Primary+Q"), |_| {
-            if let Some(app) = Application::instance() {
-                app.quit();
+        let w2 = weak.clone();
+        let close = self.action("file.close", "Fermer l'éditeur", Some("Primary+W"), move |_| {
+            if let Some(me) = w2() {
+                me.editors.close_current();
+            }
+        });
+        let w2 = weak.clone();
+        let quit = self.action("app.quit", "Quitter", Some("Primary+Q"), move |_| {
+            if let Some(me) = w2() {
+                me.request_quit();
             }
         });
 
@@ -461,8 +563,36 @@ impl Workbench {
         });
 
         let menus = vec![
-            Menu::new("Fichier").action(&save).action(&save_all).separator().action(&close).separator().action(&quit),
-            Menu::new("Édition").action(&format).separator().action(&find),
+            Menu::new("Fichier")
+                .action(&new_file)
+                .action(&new_folder)
+                .separator()
+                .action(&open_file)
+                .action(&open_folder)
+                .submenu(recent_menu)
+                .separator()
+                .action(&save)
+                .action(&save_all)
+                .separator()
+                .action(&rename)
+                .action(&delete)
+                .action(&reveal)
+                .separator()
+                .action(&close)
+                .separator()
+                .action(&quit),
+            Menu::new("Édition")
+                .action(&undo)
+                .action(&redo)
+                .separator()
+                .action(&cut)
+                .action(&copy)
+                .action(&paste)
+                .action(&select_all)
+                .separator()
+                .action(&format)
+                .separator()
+                .action(&find),
             Menu::new("Affichage")
                 .action(&explorer)
                 .action(&search)
@@ -476,7 +606,7 @@ impl Workbench {
                 .separator()
                 .action(&refresh),
             Menu::new("Exécuter").action(&start).action(&start_nodebug).separator().action(&build),
-            Menu::new("Aide").action(&about),
+            Menu::new("Aide").action(&welcome).action(&about),
         ];
         self.window.set_menu_bar(&menus);
         *self.base_menus.borrow_mut() = menus;
@@ -497,6 +627,14 @@ impl Workbench {
     pub fn show(&self) {
         self.window.show();
     }
+}
+
+/// Dossiers récents, sans le dossier ouvert.
+fn recent_others(root: &Path) -> Vec<PathBuf> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    recent::folders().into_iter().filter(|p| p != root).collect()
 }
 
 // ── Barre d'état ────────────────────────────────────────────────────────

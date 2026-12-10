@@ -12,6 +12,20 @@ use serde_json::Value;
 use super::mod_views::{self, ModView, ViewAction};
 use crate::workspace::{self, FileTree, Row, SearchHit};
 
+/// Commande de l'explorateur, exécutée par le workbench (dialogues,
+/// éditeurs ouverts) : voir `ui/files.rs`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExplorerCommand {
+    /// Nouveau fichier dans ce dossier.
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Open(PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
+    /// Montrer dans l'Explorateur, le Finder ou Fichiers.
+    Reveal(PathBuf),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum View {
     Explorer,
@@ -58,12 +72,19 @@ pub struct Sidebar {
     titles: RefCell<Vec<String>>,
     pages: StackedWidget,
     title: Label,
+    /// Boutons de l'explorateur (nouveau fichier, dossier…), à droite du titre.
+    explorer_tools: HBoxLayout,
     visible: Cell<bool>,
     // Explorateur
     tree: RefCell<FileTree>,
     rows: RefCell<Vec<Row>>,
     filter: RefCell<String>,
     explorer: ListWidget,
+    /// Dernier élément choisi dans l'explorateur (cible de « Nouveau
+    /// fichier », de F2…).
+    focus: RefCell<Option<PathBuf>>,
+    /// Relecture périodique du disque (fichiers créés hors de l'IDE).
+    watch: Timer,
     // Recherche
     query: LineEdit,
     search_results: ListWidget,
@@ -79,6 +100,11 @@ pub struct Sidebar {
     mod_toggle: PushButton,
     /// Fichier choisi dans l'explorateur ou les résultats de recherche.
     pub file_activated: Signal<PathBuf>,
+    /// Commande de l'explorateur (barre d'outils, menu contextuel).
+    pub explorer_command: Signal<ExplorerCommand>,
+    /// Fichier créé depuis l'explorateur (après écriture de son contenu
+    /// initial).
+    pub file_created: Signal<PathBuf>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
     /// Vue d'un Mod affichée (active le Mod au besoin).
@@ -110,9 +136,17 @@ impl Sidebar {
         root.add_widget(&bar);
         root.add_widget(&Separator::new());
 
-        let title = Label::styled("", TextStyle::Heading);
-        title.set_contents_margins(12, 8, 12, 4);
-        root.add_widget(&title);
+        // Titre de la vue, avec les actions de l'explorateur à droite
+        // (comme l'en-tête de l'explorateur de VS Code ou de Xcode).
+        let header = HBoxLayout::with_spacing(2);
+        header.set_contents_margins(12, 6, 6, 2);
+        let title = Label::styled("", TextStyle::Caption);
+        title.set_hexpand(true);
+        title.set_tone(Tone::Dim);
+        header.add_widget(&title);
+        let explorer_tools = HBoxLayout::with_spacing(0);
+        header.add_widget(&explorer_tools);
+        root.add_widget(&header);
 
         let pages = StackedWidget::new();
         pages.set_vexpand(true);
@@ -120,6 +154,7 @@ impl Sidebar {
 
         // Explorateur.
         let explorer = ListWidget::new();
+        explorer.set_compact(true);
         let scroll = ScrollArea::new();
         scroll.set_widget(&explorer);
         scroll.set_vexpand(true);
@@ -190,11 +225,14 @@ impl Sidebar {
             titles: RefCell::new(titles),
             pages,
             title,
+            explorer_tools,
             visible: Cell::new(true),
             tree: RefCell::new(tree),
             rows: RefCell::new(Vec::new()),
             filter: RefCell::new(String::new()),
             explorer,
+            focus: RefCell::new(None),
+            watch: Timer::with_interval(2000),
             query,
             search_results,
             hits: RefCell::new(Vec::new()),
@@ -213,6 +251,8 @@ impl Sidebar {
             mod_detail,
             mod_toggle,
             file_activated: Signal::new(),
+            explorer_command: Signal::new(),
+            file_created: Signal::new(),
             view_action: Signal::new(),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
@@ -242,6 +282,7 @@ impl Sidebar {
         self.pages.set_current_index(i);
         let title = if i == 0 { self.tree.borrow().root_name() } else { self.titles.borrow().get(i).cloned().unwrap_or_default() };
         self.title.set_text(title.to_uppercase());
+        self.explorer_tools.set_visible(i == 0);
         if i == 2 {
             self.branch_label.set_text(self.branch().map(|b| format!("Branche {b}")).unwrap_or_else(|| "Aucun dépôt Git dans ce dossier".into()));
         }
@@ -453,13 +494,157 @@ impl Sidebar {
                     icon: Some(match (r.is_dir, r.expanded) {
                         (true, true) => StandardIcon::FolderOpen,
                         (true, false) => StandardIcon::Folder,
-                        _ => StandardIcon::Document,
+                        _ => file_icon(&r.path),
                     }),
                     indent: r.depth,
                 })
                 .collect(),
         );
         *self.rows.borrow_mut() = rows;
+        // Garde la ligne choisie, même après un renommage ou une relecture.
+        let focus = self.focus.borrow().clone();
+        let i = focus.and_then(|f| self.rows.borrow().iter().position(|r| r.path == f && !r.is_dir));
+        self.explorer.set_current_row(i);
+    }
+
+    /// Relit le disque et ne met la liste à jour que si elle a changé.
+    pub fn refresh_if_changed(&self) {
+        if !self.filter.borrow().is_empty() {
+            return;
+        }
+        let rows = self.tree.borrow().rows();
+        if *self.rows.borrow() != rows {
+            self.refresh_tree();
+        }
+    }
+
+    /// Dossier visé par « Nouveau fichier » : celui de l'élément choisi.
+    pub fn target_dir(&self) -> PathBuf {
+        match self.focus.borrow().as_ref() {
+            Some(p) if p.is_dir() => p.clone(),
+            Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root()),
+            None => self.root(),
+        }
+    }
+
+    /// Élément choisi dans l'explorateur.
+    pub fn focused(&self) -> Option<PathBuf> {
+        self.focus.borrow().clone().filter(|p| p.exists())
+    }
+
+    pub fn set_focused(&self, p: Option<PathBuf>) {
+        *self.focus.borrow_mut() = p;
+    }
+
+    /// Déplie `dir` dans l'arborescence.
+    pub fn expand(&self, dir: &Path) {
+        if dir != self.root() {
+            self.tree.borrow_mut().expand(dir);
+        }
+    }
+
+    /// Suit un renommage ou un déplacement.
+    pub fn renamed(&self, from: &Path, to: &Path) {
+        self.tree.borrow_mut().renamed(from, to);
+        let f = self.focus.borrow().clone();
+        if let Some(rest) = f.as_ref().and_then(|f| f.strip_prefix(from).ok()) {
+            *self.focus.borrow_mut() = Some(to.join(rest));
+        }
+        self.refresh_tree();
+    }
+
+    pub fn removed(&self, path: &Path) {
+        self.tree.borrow_mut().removed(path);
+        if self.focus.borrow().as_ref().is_some_and(|f| f.starts_with(path)) {
+            *self.focus.borrow_mut() = None;
+        }
+        self.refresh_tree();
+    }
+
+    pub fn collapse_all(&self) {
+        self.tree.borrow_mut().collapse_all();
+        self.refresh_tree();
+    }
+
+    /// Menu contextuel de l'explorateur sur la ligne `row` (ou le vide).
+    fn show_context_menu(self: &Rc<Self>, row: Option<usize>, x: f32, y: f32) {
+        let target = row.and_then(|i| self.rows.borrow().get(i).cloned());
+        let root = self.root();
+        let (path, is_dir) = match &target {
+            Some(r) => (r.path.clone(), r.is_dir),
+            None => (root.clone(), true),
+        };
+        let dir = if is_dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or(root.clone()) };
+        let me = Rc::downgrade(self);
+        let act = |id: &str, title: &str, cmd: ExplorerCommand| {
+            let a = Action::new(id, title);
+            let me = me.clone();
+            a.triggered().connect(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.explorer_command.emit(&cmd);
+                }
+            });
+            a
+        };
+        let mut menu = Menu::new("")
+            .action(&act("ctx.new_file", "Nouveau fichier…", ExplorerCommand::NewFile(dir.clone())))
+            .action(&act("ctx.new_folder", "Nouveau dossier…", ExplorerCommand::NewFolder(dir.clone())))
+            .separator();
+        if target.as_ref().is_some_and(|r| !r.is_dir) {
+            menu = menu.action(&act("ctx.open", "Ouvrir", ExplorerCommand::Open(path.clone())));
+        }
+        menu = menu.action(&act("ctx.reveal", reveal_label(), ExplorerCommand::Reveal(path.clone()))).separator();
+        let copy = |id: &str, title: &str, text: String| {
+            let a = Action::new(id, title);
+            a.triggered().connect(move |_| nativeui::clipboard::set_text(&text));
+            a
+        };
+        menu = menu.action(&copy("ctx.copy_path", "Copier le chemin", path.display().to_string()));
+        menu = menu.action(&copy("ctx.copy_rel", "Copier le chemin relatif", rel(&root, &path)));
+        if target.is_some() {
+            let rename = act("ctx.rename", "Renommer…", ExplorerCommand::Rename(path.clone())).with_shortcut("F2");
+            menu = menu.separator().action(&rename).action(&act("ctx.delete", "Supprimer", ExplorerCommand::Delete(path.clone())));
+        } else {
+            let me = me.clone();
+            let refresh = Action::new("ctx.refresh", "Actualiser");
+            refresh.triggered().connect(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.refresh_tree();
+                }
+            });
+            menu = menu.separator().action(&refresh);
+        }
+        if target.is_some() {
+            *self.focus.borrow_mut() = Some(path);
+        }
+        self.explorer.popup_menu(&menu, x, y);
+    }
+
+    /// Boutons de l'en-tête de l'explorateur.
+    fn add_explorer_tools(self: &Rc<Self>) {
+        let tools: [(StandardIcon, &str, u8); 4] = [
+            (StandardIcon::Page, "Nouveau fichier…", 0),
+            (StandardIcon::NewFolder, "Nouveau dossier…", 1),
+            (StandardIcon::Refresh, "Actualiser l'explorateur", 2),
+            (StandardIcon::CollapseAll, "Tout replier", 3),
+        ];
+        for (icon, tip, what) in tools {
+            let b = PushButton::new("");
+            b.set_icon(icon);
+            b.set_style(ButtonStyle::Flat);
+            b.set_tool_tip(tip);
+            let me = Rc::downgrade(self);
+            b.clicked().connect(move |_| {
+                let Some(me) = me.upgrade() else { return };
+                match what {
+                    0 => me.explorer_command.emit(&ExplorerCommand::NewFile(me.target_dir())),
+                    1 => me.explorer_command.emit(&ExplorerCommand::NewFolder(me.target_dir())),
+                    2 => me.refresh_tree(),
+                    _ => me.collapse_all(),
+                }
+            });
+            self.explorer_tools.add_widget(&b);
+        }
     }
 
     /// Déplie l'arborescence jusqu'à `path` et le sélectionne.
@@ -480,6 +665,7 @@ impl Sidebar {
 
     fn activate_row(&self, i: usize) {
         let Some(row) = self.rows.borrow().get(i).cloned() else { return };
+        *self.focus.borrow_mut() = Some(row.path.clone());
         if row.is_dir {
             self.tree.borrow_mut().toggle(&row.path);
             self.refresh_tree();
@@ -517,6 +703,20 @@ impl Sidebar {
 
 /// Branche les signaux internes de la barre latérale.
 pub fn wire(s: &Rc<Sidebar>) {
+    s.add_explorer_tools();
+    let me = Rc::downgrade(s);
+    s.explorer.context_menu_requested().connect(move |&(row, x, y)| {
+        if let Some(me) = me.upgrade() {
+            me.show_context_menu(row, x, y);
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.watch.timeout().connect(move |_| {
+        if let Some(me) = me.upgrade() {
+            me.refresh_if_changed();
+        }
+    });
+    s.watch.start();
     let me = Rc::downgrade(s);
     s.explorer.current_row_changed().connect(move |i| {
         if let (Some(me), Some(i)) = (me.upgrade(), *i) {
@@ -560,7 +760,42 @@ pub fn wire(s: &Rc<Sidebar>) {
     });
 }
 
-fn rel(root: &Path, p: &Path) -> String {
+/// Icône d'un fichier selon son type.
+pub fn file_icon(path: &Path) -> StandardIcon {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match name.as_str() {
+        "cmakelists.txt" | "dockerfile" | "containerfile" | "makefile" | ".gitignore" | ".gitattributes" | ".gitmodules"
+        | ".editorconfig" | ".clang-format" | ".clang-tidy" | ".env" => return StandardIcon::FileConfig,
+        "license" | "readme" | "changelog" | "authors" => return StandardIcon::FileText,
+        _ => {}
+    }
+    match ext.as_str() {
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hh" | "hpp" | "hxx" | "ixx" | "cppm" | "java" | "kt" | "kts" | "cs" | "fs"
+        | "py" | "js" | "mjs" | "cjs" | "ts" | "jsx" | "tsx" | "go" | "swift" | "m" | "mm" | "rb" | "php" | "lua" | "sh" | "bash"
+        | "zsh" | "ps1" | "bat" | "cmd" | "zig" | "dart" | "scala" | "groovy" | "html" | "htm" | "css" | "scss" | "less" | "vue"
+        | "svelte" | "sql" | "asm" | "s" => StandardIcon::FileCode,
+        "json" | "jsonc" | "toml" | "yaml" | "yml" | "xml" | "ini" | "cfg" | "conf" | "gradle" | "properties" | "lock" | "plist"
+        | "cmake" | "csproj" | "sln" | "slnx" | "props" | "targets" | "pom" | "manifest" => StandardIcon::FileConfig,
+        "md" | "markdown" | "txt" | "rst" | "adoc" | "log" | "csv" | "tsv" | "pdf" => StandardIcon::FileText,
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "bmp" | "webp" | "tif" | "tiff" | "icns" => StandardIcon::FileImage,
+        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" | "jar" | "war" | "nupkg" | "vsix" => StandardIcon::FileArchive,
+        _ => StandardIcon::Document,
+    }
+}
+
+/// « Afficher dans l'Explorateur / le Finder », selon l'OS.
+pub fn reveal_label() -> &'static str {
+    if cfg!(windows) {
+        "Afficher dans l'Explorateur"
+    } else if cfg!(target_os = "macos") {
+        "Afficher dans le Finder"
+    } else {
+        "Ouvrir le dossier contenant"
+    }
+}
+
+pub(crate) fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
