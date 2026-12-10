@@ -330,6 +330,10 @@ pub fn language_id(path: &Path) -> &'static str {
         Some("scss") => "scss",
         Some("less") => "less",
         Some("xml" | "xaml") => "xml",
+        Some("java") => "java",
+        Some("kt" | "kts") => "kotlin",
+        Some("gradle") => "groovy",
+        Some("properties") => "properties",
         _ => "plaintext",
     }
 }
@@ -356,6 +360,10 @@ pub fn language(path: &Path) -> &'static str {
         Some("html" | "htm") => "HTML",
         Some("css") => "CSS",
         Some("xml" | "xaml") => "XML",
+        Some("java") => "Java",
+        Some("kt" | "kts") => "Kotlin",
+        Some("gradle") => "Groovy",
+        Some("properties") => "Properties",
         _ => "Texte brut",
     }
 }

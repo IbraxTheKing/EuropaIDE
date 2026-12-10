@@ -798,10 +798,16 @@ public:
         uml::Model old = existing.is_object() ? uml::from_json(existing) : uml::Model{};
         // Positions conservees ; classes du diagramme absentes du code gardees
         // (pas encore generees) ; relations dessinees gardees.
+        // Nouvelles classes : replacees par layout() sous celles du diagramme
+        // (uml::extract les a mises en grille sans connaitre les anciennes).
+        const bool had_positions = std::any_of(old.classes.begin(), old.classes.end(), [](const uml::Class& o) { return o.x != 0 || o.y != 0; });
         for (auto& c : m.classes) {
             if (const auto* o = old.find(c.qualified()); o && (o->x != 0 || o->y != 0)) {
                 c.x = o->x;
                 c.y = o->y;
+            } else if (had_positions) {
+                c.x = 0;
+                c.y = 0;
             }
         }
         for (const auto& o : old.classes) {

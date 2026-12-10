@@ -255,6 +255,9 @@ struct State {
     /// Diagnostics du serveur de langage, triés.
     marks: Vec<Mark>,
     completion: Option<Completion>,
+    /// Points d'arrêt (lignes, à partir de 0) et ligne où le débogueur est arrêté.
+    breakpoints: Vec<usize>,
+    exec_line: Option<usize>,
 }
 
 /// Diagnostic placé dans le texte (positions en octets).
@@ -276,7 +279,13 @@ struct Completion {
     top: usize,
     /// Début du mot complété.
     start: Pos,
+    /// Liste de choix (actions rapides) : pas de filtrage ni d'insertion,
+    /// le choix est signalé par `choice_made`.
+    choice: bool,
 }
+
+/// Largeur de la colonne des points d'arrêt, à gauche des numéros de ligne.
+const BREAKPOINT_COLUMN: f32 = 16.0;
 
 impl State {
     fn m(&self) -> CanvasMetrics {
@@ -285,7 +294,7 @@ impl State {
 
     fn gutter_width(&self) -> f32 {
         let digits = self.buf.line_count().max(99).to_string().len();
-        (digits as f32 + 2.0) * self.m().char_width + 8.0
+        BREAKPOINT_COLUMN + (digits as f32 + 2.0) * self.m().char_width + 8.0
     }
 
     fn text_x(&self) -> f32 {
@@ -485,6 +494,9 @@ impl State {
     fn filter_completion(&mut self) {
         let cur = self.cursor;
         let Some(c) = self.completion.as_ref() else { return };
+        if c.choice {
+            return;
+        }
         let start = c.start;
         if cur.line != start.line || cur.column < start.column || self.has_selection() {
             self.completion = None;
@@ -690,6 +702,15 @@ pub struct CodeEditor {
     /// Complétion demandée : caractère déclencheur, ou `None` (Ctrl+Espace,
     /// frappe d'un mot).
     pub completion_requested: Signal<Option<char>>,
+    /// Clic dans la colonne des points d'arrêt (ligne, à partir de 0).
+    pub breakpoint_toggled: Signal<usize>,
+    /// Ctrl+clic sur un symbole : aller à sa définition.
+    pub definition_requested: Signal<Pos>,
+    /// Élément choisi dans une liste ouverte par `show_choices`.
+    pub choice_made: Signal<usize>,
+    /// Touche que l'éditeur ne traite pas (F5, F9, F12…) : le canvas la
+    /// garde quand il a le focus, l'interface la passe aux actions.
+    pub unhandled_key: Signal<KeyEvent>,
     weak: RefCell<Weak<CodeEditor>>,
     redraw_pending: Cell<bool>,
     hl: RefCell<Option<Highlighter>>,
@@ -728,11 +749,17 @@ impl CodeEditor {
                 dirty_from: 0,
                 marks: Vec::new(),
                 completion: None,
+                breakpoints: Vec::new(),
+                exec_line: None,
             }),
             blink: Timer::with_interval(CARET_BLINK_MS),
             edited: Signal::new(),
             cursor_moved: Signal::new(),
             completion_requested: Signal::new(),
+            breakpoint_toggled: Signal::new(),
+            definition_requested: Signal::new(),
+            choice_made: Signal::new(),
+            unhandled_key: Signal::new(),
             weak: RefCell::new(Weak::new()),
             redraw_pending: Cell::new(false),
             hl: RefCell::new(None),
@@ -981,10 +1008,77 @@ impl CodeEditor {
                 st.completion = None;
                 return;
             }
-            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start });
+            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start, choice: false });
             st.filter_completion();
         }
         self.redraw();
+    }
+
+    /// Liste de choix sous le curseur (actions rapides, imports…) ; le choix
+    /// arrive par `choice_made` (indice dans `labels`).
+    pub fn show_choices(&self, labels: Vec<(String, String)>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if labels.is_empty() {
+                st.completion = None;
+                return;
+            }
+            let items: Vec<CompletionItem> = labels
+                .into_iter()
+                .map(|(label, detail)| CompletionItem {
+                    filter: label.clone(),
+                    sort: String::new(),
+                    insert: String::new(),
+                    label,
+                    detail,
+                    kind: 0,
+                    snippet: false,
+                    edit: None,
+                })
+                .collect();
+            let shown = (0..items.len()).collect();
+            let start = st.cursor;
+            st.completion = Some(Completion { items, shown, selected: 0, top: 0, start, choice: true });
+        }
+        self.redraw();
+    }
+
+    /// Points d'arrêt affichés dans la gouttière.
+    pub fn set_breakpoints(&self, lines: Vec<usize>) {
+        let mut st = self.st.borrow_mut();
+        if st.breakpoints == lines {
+            return;
+        }
+        st.breakpoints = lines;
+        drop(st);
+        self.redraw();
+    }
+
+    /// Ligne où le programme débogué est arrêté (surlignée).
+    pub fn set_exec_line(&self, line: Option<usize>) {
+        let mut st = self.st.borrow_mut();
+        if st.exec_line == line {
+            return;
+        }
+        st.exec_line = line;
+        drop(st);
+        self.redraw();
+    }
+
+    /// Sélection (ancre, curseur), dans l'ordre du texte.
+    pub fn selection(&self) -> (Pos, Pos) {
+        let st = self.st.borrow();
+        (st.anchor.min(st.cursor), st.anchor.max(st.cursor))
+    }
+
+    /// Mot (identifiant) sous le curseur.
+    pub fn word_at_cursor(&self) -> String {
+        let st = self.st.borrow();
+        let (a, b) = st.word_at(st.cursor);
+        if a.line != b.line {
+            return String::new();
+        }
+        st.buf.line(a.line)[a.column..b.column].to_string()
     }
 
     pub fn completion_open(&self) -> bool {
@@ -1003,6 +1097,12 @@ impl CodeEditor {
         let mut st = self.st.borrow_mut();
         let Some(c) = st.completion.take() else { return };
         let Some(&i) = c.shown.get(c.selected) else { return };
+        if c.choice {
+            drop(st);
+            self.redraw();
+            self.choice_made.emit(&i);
+            return;
+        }
         let item = &c.items[i];
         let cursor = st.cursor;
         let line = st.buf.line(cursor.line).to_string();
@@ -1087,6 +1187,13 @@ impl CodeEditor {
                     drop(st);
                     self.accept_completion();
                     return;
+                }
+                _ if c.choice => {
+                    // Une autre touche ferme la liste de choix.
+                    st.completion = None;
+                    drop(st);
+                    self.redraw();
+                    return self.on_key_inner(k);
                 }
                 _ => {
                     drop(st);
@@ -1230,7 +1337,11 @@ impl CodeEditor {
             }
             Key::Char('z') if primary => st.undo(shift),
             Key::Char('y') if primary => st.undo(true),
-            _ => return,
+            _ => {
+                drop(st);
+                self.unhandled_key.emit(&k);
+                return;
+            }
         }
         if !keep_goal {
             st.goal = None;
@@ -1263,6 +1374,22 @@ impl CodeEditor {
                     return;
                 }
                 let pos = st.hit(p.x, p.y);
+                if p.x < BREAKPOINT_COLUMN {
+                    let line = ((p.y + st.scroll_y) / st.m().line_height).floor().max(0.0) as usize;
+                    if line < st.buf.line_count() {
+                        drop(st);
+                        self.breakpoint_toggled.emit(&line);
+                    }
+                    return;
+                }
+                if p.modifiers.primary && !in_gutter && p.clicks == 1 {
+                    st.set_cursor(pos, false);
+                    st.drag = Drag::None;
+                    drop(st);
+                    self.after_change(false);
+                    self.definition_requested.emit(&pos);
+                    return;
+                }
                 if in_gutter || p.clicks >= 3 {
                     let (a, b) = st.line_span(pos.line);
                     let a = if p.modifiers.shift { st.anchor.min(a) } else { a };
@@ -1402,6 +1529,10 @@ impl CodeEditor {
             let y = l as f32 * lh - st.scroll_y;
             let text = st.buf.line(l);
 
+            // Ligne où le débogueur est arrêté.
+            if st.exec_line == Some(l) {
+                ops.push(DrawOp::Rect { x: gutter, y, width: w - gutter, height: lh, color: pal.warning.with_alpha(60) });
+            }
             // Ligne courante (sans sélection).
             if l == st.cursor.line && !has_sel {
                 ops.push(DrawOp::Rect { x: gutter, y, width: w - gutter, height: lh, color: pal.current_line });
@@ -1489,6 +1620,19 @@ impl CodeEditor {
             let x = gutter - (n.len() as f32 + 1.0) * m.char_width;
             let color = if l == st.cursor.line { pal.gutter_current } else { pal.gutter_text };
             ops.push(DrawOp::Text { x, y, text: n, color, bold: false, italic: false });
+            // Point d'arrêt : disque rouge (trois rectangles), flèche si arrêté.
+            let cy = y + lh / 2.0;
+            if st.breakpoints.contains(&l) {
+                let (cx, r) = (BREAKPOINT_COLUMN / 2.0 + 1.0, 4.5);
+                ops.push(DrawOp::Rect { x: cx - r, y: cy - r + 1.5, width: 2.0 * r, height: 2.0 * r - 3.0, color: pal.error });
+                ops.push(DrawOp::Rect { x: cx - r + 1.5, y: cy - r, width: 2.0 * r - 3.0, height: 2.0 * r, color: pal.error });
+            }
+            if st.exec_line == Some(l) {
+                for k in 0..5 {
+                    let kf = k as f32;
+                    ops.push(DrawOp::Rect { x: 4.0 + kf * 1.6, y: cy - 5.0 + kf, width: 1.6, height: 10.0 - 2.0 * kf, color: pal.warning });
+                }
+            }
         }
 
         // Curseur.
