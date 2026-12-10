@@ -6,7 +6,9 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <chrono>
 #include <thread>
+#include <vector>
 
 #include "europa/base/path.hpp"
 #include "europa/rpc/stdio.hpp"
@@ -33,6 +35,38 @@ struct Mod::Impl {
     std::deque<std::function<void()>> tasks;
     bool quitting = false;
     std::thread worker;
+
+    struct Periodic {
+        std::function<int()> interval;
+        std::function<void()> task;
+    };
+    std::vector<Periodic> periodic;
+    std::condition_variable tick_cv;  // distinct de task_cv : post() reveille le fil de travail
+    std::vector<std::thread> tickers;
+
+    void start_tickers() {
+        for (auto& p : periodic) {
+            tickers.emplace_back([this, p] {
+                int elapsed = 0;
+                std::unique_lock lock(task_mutex);
+                while (!quitting) {
+                    tick_cv.wait_for(lock, std::chrono::seconds(1));
+                    if (quitting) break;
+                    lock.unlock();
+                    int every = 0;
+                    try {
+                        every = p.interval();
+                    } catch (...) {
+                    }
+                    if (every > 0 && ++elapsed >= every) {
+                        elapsed = 0;
+                        post(p.task);
+                    }
+                    lock.lock();
+                }
+            });
+        }
+    }
 
     void post(std::function<void()> task) {
         {
@@ -68,7 +102,11 @@ struct Mod::Impl {
             quitting = true;
         }
         task_cv.notify_all();
-        if (worker.joinable()) worker.join();
+        tick_cv.notify_all();
+        for (auto& t : tickers) {
+            if (t.joinable() && t.get_id() != std::this_thread::get_id()) t.join();
+        }
+        if (worker.joinable() && worker.get_id() != std::this_thread::get_id()) worker.join();
     }
 };
 
@@ -92,6 +130,7 @@ int Mod::run() {
     Impl& d = *impl_;
     rpc::Peer& p = *d.peer;
     d.worker = std::thread([&d] { d.run_worker(); });
+    d.start_tickers();
 
     p.on_request("initialize", [&d](const Json& params) -> rpc::Result {
         std::lock_guard lock(d.init_mutex);
@@ -213,5 +252,9 @@ void Mod::log(std::string_view text) {
 }
 
 void Mod::post(std::function<void()> task) { impl_->post(std::move(task)); }
+
+void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
+    impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});
+}
 
 }  // namespace eu::modsdk

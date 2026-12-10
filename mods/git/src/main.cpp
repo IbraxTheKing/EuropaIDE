@@ -5,11 +5,8 @@
 // s'executent une a une sur le fil de travail du SDK ; l'etat est relu apres
 // chaque operation, a chaque enregistrement et a intervalle regulier.
 
-#include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 #include "europa/base/path.hpp"
 #include "europa/modsdk/mod.hpp"
@@ -335,14 +332,12 @@ std::string arg(const Json& args, std::size_t i) {
 int main() {
     eu::modsdk::Mod mod;
     GitMod git(mod);
-    std::atomic<bool> stopping{false};
 
     mod.on_initialized([&] { git.start(); });
     mod.on_view_action([&](const eu::modsdk::ViewAction& a) { git.on_action(a); });
     mod.on_view_opened([&](const std::string&) { git.refresh(); });
     mod.on_did_save([&](const fs::path&) { git.refresh(); });
     mod.on_focus([&] { git.refresh(); });
-    mod.on_shutdown([&] { stopping = true; });
 
     mod.command("git.refresh", wrap([&](const Json&) { git.refresh(true); }));
     mod.command("git.stageAll", wrap([&](const Json&) { git.stage_all(); }));
@@ -357,22 +352,15 @@ int main() {
     mod.command("git.init", wrap([&](const Json&) { git.init(); }));
 
     // Actualisation periodique (modifications faites hors de l'IDE).
-    std::jthread ticker([&](std::stop_token stop) {
-        int seconds = 0;
-        while (!stop.stop_requested() && !stopping) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            int every = 3;
+    // Actualisation periodique (modifications faites hors de l'IDE).
+    mod.every(
+        [&] {
             try {
-                every = std::stoi(mod.setting("autoRefreshSeconds", "3"));
+                return std::stoi(mod.setting("autoRefreshSeconds", "3"));
             } catch (...) {
+                return 3;
             }
-            if (every > 0 && ++seconds >= every) {
-                seconds = 0;
-                mod.post([&] { git.refresh(); });
-            }
-        }
-    });
-    const int code = mod.run();
-    ticker.request_stop();
-    return code;
+        },
+        [&] { git.refresh(); });
+    return mod.run();
 }
