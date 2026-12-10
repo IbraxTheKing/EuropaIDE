@@ -41,6 +41,12 @@ pub struct Editors {
     pub opened: Signal<PathBuf>,
     /// Fichier enregistré.
     pub saved: Signal<PathBuf>,
+    /// Onglet d'un fichier fermé.
+    pub closed: Signal<PathBuf>,
+    /// Texte d'un document modifié.
+    pub text_changed: Signal<PathBuf>,
+    /// Complétion demandée dans un document (caractère déclencheur).
+    pub completion_requested: Signal<(PathBuf, Option<char>)>,
 }
 
 impl Editors {
@@ -56,6 +62,9 @@ impl Editors {
             cursor_moved: Signal::new(),
             opened: Signal::new(),
             saved: Signal::new(),
+            closed: Signal::new(),
+            text_changed: Signal::new(),
+            completion_requested: Signal::new(),
         });
 
         let w = Rc::downgrade(&me);
@@ -131,6 +140,14 @@ impl Editors {
         editor.edited.connect(move |_| {
             if let Some(me) = w.upgrade() {
                 me.on_edited(&p);
+                me.text_changed.emit(&p);
+            }
+        });
+        let w = Rc::downgrade(self);
+        let p = path.to_path_buf();
+        editor.completion_requested.connect(move |c| {
+            if let Some(me) = w.upgrade() {
+                me.completion_requested.emit(&(p.clone(), *c));
             }
         });
         let w = Rc::downgrade(self);
@@ -157,6 +174,32 @@ impl Editors {
         editor.focus();
         self.changed.emit(&());
         self.opened.emit(&path.to_path_buf());
+    }
+
+    /// Éditeur qui affiche `path`.
+    pub fn editor_for(&self, path: &Path) -> Option<Rc<CodeEditor>> {
+        self.docs.borrow().iter().find_map(|d| match (&d.page, &d.path) {
+            (Page::Editor(e), Some(p)) if p == path => Some(e.clone()),
+            _ => None,
+        })
+    }
+
+    /// Documents ouverts.
+    pub fn open_documents(&self) -> Vec<(PathBuf, Rc<CodeEditor>)> {
+        self.docs
+            .borrow()
+            .iter()
+            .filter_map(|d| match (&d.page, &d.path) {
+                (Page::Editor(e), Some(p)) => Some((p.clone(), e.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Chemin du document courant.
+    pub fn current_path(&self) -> Option<PathBuf> {
+        let i = self.tabs.current_index()?;
+        self.docs.borrow().get(i)?.path.clone()
     }
 
     /// Éditeur du document courant.
@@ -255,6 +298,9 @@ impl Editors {
         self.tabs.remove_tab(i);
         doc_widget(&doc).delete_later();
         self.changed.emit(&());
+        if let Some(p) = &doc.path {
+            self.closed.emit(p);
+        }
     }
 
     /// Langage, fin de ligne et taille du document courant.

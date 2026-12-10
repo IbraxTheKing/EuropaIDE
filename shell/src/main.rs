@@ -7,6 +7,8 @@
 //! ```
 
 mod core_ffi;
+mod highlight;
+mod lsp;
 mod mods;
 mod ui;
 mod workspace;

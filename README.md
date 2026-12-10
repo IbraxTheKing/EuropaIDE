@@ -18,12 +18,13 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `core/text` | tampon de texte des éditeurs : lignes UTF-8, annuler/rétablir, état enregistré | testé |
 | `core/process` | processus enfants avec tubes (fork/exec, CreateProcessW + Job Windows) | testé |
 | `core/rpc` | JSON-RPC 2.0 avec le cadrage de LSP : requêtes dans les deux sens, processus enfant, stdio | testé |
-| `core/mods` | hôte des Mods : `mod.json`, activation, un processus par Mod, relance, vues et commandes | testé |
+| `core/mods` | hôte des Mods : `mod.json`, activation, un processus par Mod, relance, vues et commandes, client LSP | testé |
 | `core/capi` | API C du Core, appelée par le shell Rust (version, tampon de texte, hôte des Mods) | testé |
 | `sdk/` | SDK C++ des Mods hors processus (`europa::modsdk`) | testé |
 | `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
 | `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
-| `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core | première interface |
+| `mods/web` | Mod HTML/CSS/JSON : serveurs de langage de VS Code (Node.js installé à la demande), grammaires | testé |
+| `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core ; coloration, diagnostics, complétion, formatage | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 
 ![EuropaIDE sous GNOME](docs/screenshots/workbench-gnome.png)

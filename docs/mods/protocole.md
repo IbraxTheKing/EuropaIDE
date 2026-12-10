@@ -130,10 +130,24 @@ messages JSON. Elle envoie :
 
 - `{"type": "command", "command", "args", "requestId"}` ;
 - `{"type": "viewAction", "view", "item", "action", "value"}` ;
-- `{"type": "viewOpened", "view"}`, `{"type": "didOpen", "path", "language"}`,
-  `{"type": "didSave", "path"}`, `{"type": "focus"}` ;
+- `{"type": "viewOpened", "view"}`, `{"type": "focus"}` ;
+- documents : `{"type": "didOpen", "path", "language", "text"}`,
+  `{"type": "didChange", "path", "text"}` (texte complet, envoyé après une
+  courte pause de frappe), `{"type": "didSave", "path"}`,
+  `{"type": "didClose", "path"}` ;
+- requêtes aux serveurs de langage : `{"type": "lsp", "requestId", "path",
+  "method", "params"}` (l'hôte ajoute `textDocument`), par exemple
+  `textDocument/completion` ou `textDocument/formatting` ;
 - `{"type": "enable" | "disable", "id"}`.
 
 Elle reçoit : `mods` (liste et état des Mods, avec leurs contributions),
 `view`, `status`, `output`, `log` (stderr d'un Mod), `message`, `open`,
-`progress` et `result` (`{requestId, result}` ou `{requestId, error}`).
+`progress`, `result` (`{requestId, result}` ou `{requestId, error}`),
+`diagnostics` (`{server, path, diagnostics}`, positions LSP) et
+`languageServers` (`{servers: [{id, mod, languages, state, capabilities}]}`).
+
+L'interface colore le texte avec les grammaires de `contributes.languages`
+(format décrit dans `mods/web/resources/grammars/README.md`), affiche les
+diagnostics dans « Problèmes » et sous forme de soulignés, et propose la
+complétion (Ctrl+Espace ou caractères déclencheurs du serveur) et le formatage
+(Maj+Alt+F).

@@ -20,6 +20,7 @@
 
 mod code_editor;
 mod editors;
+mod language;
 mod mod_views;
 mod panel;
 mod sidebar;
@@ -33,7 +34,7 @@ use nativeui::prelude::*;
 use serde_json::{json, Value};
 
 use crate::mods::{self, ModHost};
-use crate::workspace::{self, FileTree};
+use crate::workspace::FileTree;
 
 pub use editors::Editors;
 pub use panel::Panel;
@@ -63,6 +64,9 @@ pub struct Workbench {
     mod_commands: RefCell<Vec<(String, String, String)>>,
     next_request: Cell<u64>,
     pending: RefCell<HashMap<u64, Box<dyn Fn(&Workbench, Result<Value, String>)>>>,
+    lang: RefCell<language::LanguageState>,
+    /// Envoi différé du texte modifié aux serveurs de langage.
+    sync_timer: Timer,
 }
 
 impl Workbench {
@@ -123,6 +127,8 @@ impl Workbench {
             mod_commands: RefCell::new(Vec::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
+            lang: RefCell::new(language::LanguageState::default()),
+            sync_timer: Timer::with_interval(language::SYNC_DELAY_MS),
         });
         wb.connect();
         wb.install_actions();
@@ -205,6 +211,7 @@ impl Workbench {
                 let list = e.get("mods").and_then(Value::as_array).cloned().unwrap_or_default();
                 self.sidebar.set_mods(&list);
                 self.install_mod_commands(&list);
+                self.on_languages_changed(&list);
             }
             "view" => {
                 self.sidebar.update_view(&text("view"), e);
@@ -228,6 +235,8 @@ impl Workbench {
                 let done = e.get("done").and_then(Value::as_bool).unwrap_or(true);
                 self.status.set_message(&if done { String::new() } else { format!("{}…", text("title")) });
             }
+            "diagnostics" => self.on_diagnostics(e),
+            "languageServers" => self.on_language_servers(e),
             "open" => {
                 let path = PathBuf::from(text("path"));
                 if path.is_file() {
@@ -316,6 +325,7 @@ impl Workbench {
         self.editors.cursor_moved.connect(move |pos| {
             if let Some(me) = me.upgrade() {
                 me.status.set_position(*pos);
+                me.show_mark_at_cursor();
             }
         });
         let me = Rc::downgrade(self);
@@ -343,18 +353,7 @@ impl Workbench {
                 me.post_to_mods(json!({"type": if *on { "enable" } else { "disable" }, "id": id}));
             }
         });
-        let me = Rc::downgrade(self);
-        self.editors.saved.connect(move |p| {
-            if let Some(me) = me.upgrade() {
-                me.post_to_mods(json!({"type": "didSave", "path": p.to_string_lossy()}));
-            }
-        });
-        let me = Rc::downgrade(self);
-        self.editors.opened.connect(move |p| {
-            if let Some(me) = me.upgrade() {
-                me.post_to_mods(json!({"type": "didOpen", "path": p.to_string_lossy(), "language": workspace::language_id(p)}));
-            }
-        });
+        self.wire_language();
         let w = self.clone_weak();
         self.side_split.moved().connect(move |px| {
             if let (Some(me), true) = (w.upgrade(), *px > 0) {
@@ -431,6 +430,7 @@ impl Workbench {
             }
         });
 
+        let format = self.action("edit.format", "Mettre en forme le document", Some("Shift+Alt+F"), |w| w.format_document());
         let find = self.action("edit.find_in_files", "Rechercher dans les fichiers", Some("Primary+Shift+F"), |w| w.show_view(View::Search));
 
         let explorer = self.action("view.explorer", "Explorateur", Some("Primary+Shift+E"), |w| w.show_view(View::Explorer));
@@ -440,6 +440,12 @@ impl Workbench {
         let mods = self.action("view.mods", "Mods", Some("Primary+Shift+X"), |w| w.show_view(View::Mods));
         let sidebar = self.action("view.sidebar", "Afficher ou masquer la barre latérale", Some("Primary+B"), |w| w.toggle_sidebar());
         let panel = self.action("view.panel", "Afficher ou masquer le panneau", Some("Primary+J"), |w| w.toggle_panel());
+        let problems = self.action("view.problems", "Problèmes", Some("Primary+Shift+M"), |w| {
+            if !w.panel.is_visible() {
+                w.toggle_panel();
+            }
+            w.panel.show_problems();
+        });
         let refresh = self.action("view.refresh", "Actualiser l'explorateur", None, |w| w.sidebar.refresh_tree());
 
         // Construire et exécuter : fournis par les Mods de langage (phase 2).
@@ -456,7 +462,7 @@ impl Workbench {
 
         let menus = vec![
             Menu::new("Fichier").action(&save).action(&save_all).separator().action(&close).separator().action(&quit),
-            Menu::new("Édition").action(&find),
+            Menu::new("Édition").action(&format).separator().action(&find),
             Menu::new("Affichage")
                 .action(&explorer)
                 .action(&search)
@@ -466,6 +472,7 @@ impl Workbench {
                 .separator()
                 .action(&sidebar)
                 .action(&panel)
+                .action(&problems)
                 .separator()
                 .action(&refresh),
             Menu::new("Exécuter").action(&start).action(&start_nodebug).separator().action(&build),
