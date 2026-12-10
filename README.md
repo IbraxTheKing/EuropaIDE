@@ -51,7 +51,7 @@ construire, exécuter et déboguer.
 Les Mods officiels sont des exécutables lancés par le Core, un processus par
 Mod, qui dialoguent avec lui en JSON-RPC ([protocole](docs/mods/protocole.md)).
 Ils sont construits avec l'IDE dans `build/<preset>/mods/` et présents dans
-toutes les éditions ([`editions/base.edition.json`](editions/base.edition.json)) :
+toutes les éditions ([`editions/core.edition.json`](editions/core.edition.json)) :
 Git, Docker/Podman, HTML/CSS/JSON et Intelligence (désactivée par défaut). La
 page **Mods** de la barre latérale montre leur état et permet de les activer
 ou désactiver ; leurs commandes sont dans le menu **Outils**.
@@ -132,10 +132,44 @@ Core l'est.
 
 Le preset `linux-gcc-asan` active AddressSanitizer et UndefinedBehaviorSanitizer.
 
+## Éditions et paquets
+
+Une édition est le Core et une liste de Mods ([`editions/`](editions)) :
+
+| Édition | Fichier | Mods |
+| --- | --- | --- |
+| **EuropaIDE Core** | `core.edition.json` | Git, Docker/Podman, HTML/CSS/JSON, Intelligence |
+| **EuropaIDE Café** | `cafe.edition.json` | ceux de Core (`extends`), plus Java et Kotlin |
+
+`-DEUROPA_EDITION=core` (ou `cafe`) ne construit et n'installe que les Mods
+de l'édition ; sans cette option (développement), tous les Mods le sont. Les
+presets `*-release` construisent en Release et empaquettent avec CPack :
+
+```sh
+cmake --preset linux-release -DEUROPA_EDITION=cafe   # ou macos-release, windows-release
+cmake --build --preset linux-release
+cpack --preset linux-release
+```
+
+| Système | Paquets |
+| --- | --- |
+| Windows x64 | `EuropaIDE-<Édition>-<version>-windows-x64.zip` et installateur `.exe` (menu Démarrer, désinstallation) |
+| Linux x64 | `.tar.gz` (lanceur `bin/europaide-<édition>`) et `.deb` (`europaide-core`, `europaide-cafe`) |
+| macOS arm64 | `.dmg` contenant `EuropaIDE <Édition>.app` (non signée : clic droit > Ouvrir la première fois) |
+
+Le workflow **Éditions** (`.github/workflows/editions.yml`) produit ces six
+paquets (deux éditions, trois systèmes) sur chaque push sur `main`, à la
+demande (Actions > Éditions > Run workflow) et sur les pull requests qui
+touchent la construction. Ils sont dans les artefacts du run pendant 14 jours ;
+rien n'est publié. Les deux éditions s'installent côte à côte. Sous Windows,
+l'interface demande le Windows App Runtime 2.7 au premier lancement s'il manque.
+
 ## Organisation
 
 ```text
-cmake/          fonctions CMake du projet (europa_add_library, avertissements, sanitizers)
+cmake/          fonctions CMake du projet (europa_add_library, éditions, installation, paquets)
+editions/       éditions (Core, Café) : listes de Mods
+packaging/      fichiers des paquets (Info.plist macOS, .desktop Linux)
 core/           bibliothèques C++ du Core, une par dossier (include/, src/, tests/)
 shell/          interface en Rust (NativeUI), construite par Corrosion
 external/       sous-modules (NativeUI)

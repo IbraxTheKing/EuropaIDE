@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=@EUROPA_EDITION_NAME@
+GenericName=Environnement de développement
+Comment=IDE natif, multiplateforme et modulaire
+Exec=@EUROPA_DESKTOP_EXEC@ %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Development;IDE;TextEditor;
+StartupWMClass=org.europaide.EuropaIDE

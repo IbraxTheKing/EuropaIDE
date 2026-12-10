@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     }
 
     let mut paths = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from);
-    let root = paths.next().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let root = paths.next().unwrap_or_else(default_root);
     let root = workspace::canonical(&root);
     if !root.is_dir() {
         eprintln!("{} n'est pas un dossier", root.display());
@@ -60,4 +60,22 @@ fn main() -> ExitCode {
     app.exec();
     workbench.shutdown_mods();
     ExitCode::SUCCESS
+}
+
+/// Dossier ouvert sans argument : le dossier courant, sauf quand l'IDE est
+/// lancé depuis un raccourci (menu Démarrer, Dock), qui le place dans son
+/// dossier d'installation ou à la racine : on ouvre alors le dossier personnel.
+fn default_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd_c = workspace::canonical(&cwd);
+    let exe_dir = std::env::current_exe().ok().map(|e| workspace::canonical(&e)).and_then(|e| e.parent().map(PathBuf::from));
+    let launched_from_shortcut = cwd_c.parent().is_none()
+        || exe_dir.as_ref().is_some_and(|d| cwd_c == *d || d.parent() == Some(cwd_c.as_path()));
+    if launched_from_shortcut {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        if let Some(home) = home.map(PathBuf::from).filter(|h| h.is_dir()) {
+            return home;
+        }
+    }
+    cwd
 }
