@@ -17,10 +17,11 @@ use crate::core_ffi::Pos;
 use crate::lsp::{self, EditOp};
 use crate::workspace;
 
-/// Liste de choix ouverte dans un éditeur (actions rapides).
+/// Liste de choix ouverte dans un éditeur (actions rapides, menu Générer).
 #[derive(Default)]
 pub struct NavState {
     choices: Option<(PathBuf, Vec<Value>)>,
+    pub(super) generate: Option<super::generate::GenPick>,
 }
 
 impl Workbench {
@@ -240,6 +241,9 @@ impl Workbench {
     }
 
     fn on_choice(&self, path: &Path, i: usize) {
+        if self.on_generate_choice(path, i) {
+            return;
+        }
         let Some((p, actions)) = self.nav.borrow_mut().choices.take() else { return };
         if p != path {
             return;

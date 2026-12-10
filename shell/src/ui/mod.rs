@@ -22,6 +22,7 @@ mod code_editor;
 mod debug;
 mod editors;
 mod files;
+mod generate;
 mod language;
 mod mod_views;
 mod navigation;
@@ -173,6 +174,7 @@ impl Workbench {
         wb.register_language_templates();
         wb.install_actions();
         wb.wire_navigation();
+        wb.wire_generate();
         wb.wire_debug();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
@@ -728,6 +730,12 @@ impl Workbench {
         });
         let quick_fix = self.action("nav.quick_fix", "Actions rapides et correctifs", Some("Primary+."), |w| w.quick_fix());
         let organize = self.action("nav.organize_imports", "Organiser les imports", Some("Shift+Alt+O"), |w| w.organize_imports());
+        let generate = self.action("code.generate", "Générer… (Ctrl+Espace dans l'éditeur)", None, |w| {
+            if let Some(p) = w.editors.current_path() {
+                w.generate_menu(&p);
+            }
+        });
+        let test = self.action("nav.test", "Aller au test ou le créer", Some("Primary+Shift+T"), |w| w.go_to_test());
 
         // Construire, exécuter, déboguer : débogueurs déclarés par les Mods.
         let build = self.action("run.build", "Construire", Some("Primary+Shift+B"), |w| w.run_build()).with_icon(StandardIcon::Build);
@@ -778,6 +786,7 @@ impl Workbench {
                 .action(&format)
                 .action(&organize)
                 .action(&quick_fix)
+                .action(&generate)
                 .action(&rename_symbol)
                 .separator()
                 .action(&find),
@@ -793,7 +802,7 @@ impl Workbench {
                 .action(&problems)
                 .separator()
                 .action(&refresh),
-            Menu::new("Aller").action(&definition).action(&references).action(&symbols).separator().action(&hover),
+            Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
             Menu::new("Exécuter")
                 .action(&start)
                 .action(&start_nodebug)
