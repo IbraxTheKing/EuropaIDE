@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.intelligence",
+  "name": "Intelligence",
+  "version": "0.1.0",
+  "description": "Assistant de code local ou distant : serveur llama.cpp lancé par le Mod, ou tout point d'accès compatible OpenAI (Ollama, LM Studio…). Désactivé par défaut.",
+  "category": "intelligence",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "curl.cli": {
+        "version": ">=7.68.0",
+        "presence": "required",
+        "install": "system",
+        "detect": ["curl --version"],
+        "reason": "Requêtes HTTP vers le modèle (fourni avec Windows 10+, macOS et les distributions Linux)."
+      },
+      "llamacpp.server": {
+        "version": ">=0.0.0",
+        "presence": "optional",
+        "install": "system",
+        "detect": ["llama-server --version"],
+        "reason": "Modèle local (GGUF) servi par llama.cpp, si server.model est réglé."
+      }
+    }
+  },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Joindre le fichier ouvert à une question." },
+    { "id": "process.spawn", "scope": { "executables": ["curl", "llama-server"] }, "reason": "Requêtes HTTP et serveur de modèle local." },
+    { "id": "network", "reason": "Joindre le point d'accès du modèle (local par défaut)." },
+    { "id": "secrets", "scope": { "keys": ["${setting:apiKeyEnv}"] }, "optional": true, "reason": "Lire la clé d'API d'un service distant." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": ["onView:intelligence.chat", "onCommand:intelligence.newChat", "onCommand:intelligence.checkConnection"],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-intelligence${exe}" }
+  },
+  "contributes": {
+    "viewContainers": [
+      { "id": "intelligence", "title": "Assistant", "icon": "ai" }
+    ],
+    "views": [
+      { "id": "intelligence.chat", "title": "Assistant", "location": "sidebar", "container": "intelligence" }
+    ],
+    "commands": [
+      { "id": "intelligence.newChat", "title": "Nouvelle conversation", "category": "Assistant" },
+      { "id": "intelligence.checkConnection", "title": "Tester la connexion au modèle", "category": "Assistant" },
+      { "id": "intelligence.ask", "title": "Poser une question", "category": "Assistant", "menu": false }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}

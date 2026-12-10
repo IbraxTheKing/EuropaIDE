@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paramètres du Mod Docker (clé « com.europaide.docker » de settings.json)",
+  "type": "object",
+  "properties": {
+    "engine": { "enum": ["auto", "docker", "podman"], "default": "auto", "description": "Moteur à utiliser ; auto : docker, sinon podman." },
+    "path": { "type": "string", "description": "Chemin de l'exécutable docker ou podman (remplace la détection)." },
+    "autoRefreshSeconds": { "type": "integer", "minimum": 0, "default": 5 }
+  }
+}
