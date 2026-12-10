@@ -1,0 +1,89 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.java",
+  "name": "Java et Kotlin",
+  "version": "0.1.0",
+  "description": "Java et Kotlin : complétion, diagnostics, navigation, imports automatiques et refactorisations (Eclipse JDT LS, Kotlin LSP de JetBrains), projets Maven et Gradle, débogage (java-debug), création de modules, packages et classes, et diagrammes de classes UML dans les deux sens.",
+  "category": "language",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "java.jdk": {
+        "version": ">=21",
+        "install": "on-demand",
+        "detect": ["java -version"],
+        "reason": "Exécute les serveurs de langage et les programmes ; JDK Temurin téléchargé s'il n'y a pas de Java 21 ou plus."
+      },
+      "eclipse.jdtls": {
+        "version": "1.64.0",
+        "install": "on-demand",
+        "reason": "Serveur de langage Java (Eclipse JDT LS, licence EPL 2.0), avec l'import Maven et Gradle."
+      },
+      "microsoft.java-debug": {
+        "version": "0.53.1",
+        "install": "on-demand",
+        "reason": "Adaptateur de débogage Java (licence EPL 1.0), chargé dans JDT LS."
+      },
+      "jetbrains.kotlin-lsp": {
+        "version": "263.4702.0",
+        "install": "on-demand",
+        "reason": "Serveur de langage Kotlin de JetBrains (licence Apache 2.0)."
+      }
+    }
+  },
+  "provides": { "language.java": "0.1.0", "language.kotlin": "0.1.0", "buildsystem.maven": "0.1.0", "buildsystem.gradle": "0.1.0", "debugger.java": "0.1.0", "diagram.uml": "0.1.0" },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Lire les sources et les fichiers de construction." },
+    { "id": "fs.write", "scope": { "paths": ["${workspace}"] }, "reason": "Créer modules, packages et classes, et générer le code des diagrammes UML." },
+    { "id": "network", "scope": { "hosts": ["download.eclipse.org", "repo1.maven.org", "download.jetbrains.com", "api.adoptium.net", "github.com", "objects.githubusercontent.com"] }, "reason": "Télécharger les serveurs et un JDK au premier usage." },
+    { "id": "process.spawn", "scope": { "executables": ["java", "curl", "tar", "mvn", "gradle", "mvnw", "gradlew"] }, "reason": "Installer et lancer les serveurs, Maven et Gradle." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": ["onLanguage:java", "onLanguage:kotlin", "workspaceContains:pom.xml", "workspaceContains:build.gradle", "workspaceContains:build.gradle.kts", "workspaceContains:settings.gradle", "workspaceContains:settings.gradle.kts", "workspaceContains:**/pom.xml", "workspaceContains:**/*.java", "workspaceContains:**/*.kt"],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-java${exe}" }
+  },
+  "contributes": {
+    "languages": [
+      { "id": "java", "aliases": ["Java"], "extensions": [".java", ".jav"], "grammar": "resources/grammars/java.grammar.json" },
+      { "id": "kotlin", "aliases": ["Kotlin"], "extensions": [".kt", ".kts"], "grammar": "resources/grammars/kotlin.grammar.json" },
+      { "id": "groovy", "aliases": ["Groovy", "Gradle"], "extensions": [".gradle", ".groovy"], "grammar": "resources/grammars/groovy.grammar.json" },
+      { "id": "xml", "aliases": ["XML", "Maven POM"], "extensions": [".xml", ".pom", ".xsd", ".xsl"], "filenames": ["pom.xml"], "grammar": "resources/grammars/xml.grammar.json" },
+      { "id": "properties", "aliases": ["Properties"], "extensions": [".properties"] }
+    ],
+    "viewContainers": [
+      { "id": "java", "title": "Java et Kotlin", "icon": "code" }
+    ],
+    "views": [
+      { "id": "java.projects", "title": "Projets Maven et Gradle", "location": "sidebar", "container": "java" }
+    ],
+    "commands": [
+      { "id": "java.refreshProjects", "title": "Actualiser les projets Maven et Gradle", "category": "Java" },
+      { "id": "java.build", "title": "Construire le projet (Maven ou Gradle)", "category": "Java" },
+      { "id": "java.stopTask", "title": "Arrêter la tâche Maven ou Gradle", "category": "Java" },
+      { "id": "java.cleanWorkspace", "title": "Réinitialiser l'espace de travail du serveur Java", "category": "Java" },
+      { "id": "java.setup", "title": "Réinstaller ou relancer les serveurs Java et Kotlin", "category": "Java" },
+      { "id": "java.newType", "title": "Nouvelle classe", "category": "Java", "menu": false },
+      { "id": "java.newPackage", "title": "Nouveau package", "category": "Java", "menu": false },
+      { "id": "java.newModule", "title": "Nouveau module", "category": "Java", "menu": false },
+      { "id": "java.newProject", "title": "Nouveau projet", "category": "Java", "menu": false },
+      { "id": "java.runTask", "title": "Lancer une tâche Maven ou Gradle", "category": "Java", "menu": false },
+      { "id": "java.fileTemplate", "title": "Contenu initial d'un fichier Java ou Kotlin", "category": "Java", "menu": false },
+      { "id": "uml.openProject", "title": "Diagramme de classes UML du projet", "category": "UML" },
+      { "id": "uml.extract", "title": "Relire le diagramme depuis le code", "category": "UML", "menu": false },
+      { "id": "uml.generate", "title": "Générer le code depuis le diagramme", "category": "UML", "menu": false },
+      { "id": "uml.export", "title": "Exporter le diagramme en PlantUML", "category": "UML", "menu": false }
+    ],
+    "debuggers": [
+      { "type": "java", "label": "Java (java-debug)", "languages": ["java"], "buildCommand": "java.build" }
+    ],
+    "diagrams": [
+      { "id": "uml.class", "title": "Diagramme de classes UML", "filePattern": "*.uml.json", "extractCommand": "uml.extract", "generateCommand": "uml.generate", "exportCommand": "uml.export" }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}

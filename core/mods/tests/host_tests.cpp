@@ -147,3 +147,43 @@ TEST_CASE("desactiver arrete le Mod, un Mod desactive ne demarre pas", "[mods]")
     REQUIRE(r);
     CHECK(r->contains("error"));
 }
+
+TEST_CASE("session de debogage : resolution par le Mod, points d'arret, arret et fin", "[mods][debug]") {
+    const auto dir = make_mods("europa-host-dap", {"onStartup"});
+    // Debogueur declare par le Mod de test.
+    {
+        std::ifstream in(dir / "test" / "mod.json");
+        Json m = Json::parse(in);
+        m["contributes"]["debuggers"] = Json::array({{{"type", "test"}, {"languages", {"plaintext"}}}});
+        std::ofstream(dir / "test" / "mod.json") << m.dump(2);
+    }
+    Json settings{{"com.europaide.test", {{"dap", eu::path_to_utf8(EUROPA_TEST_DAP)}}}};
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, settings, "0.1.0", 3});
+    h.start();
+    REQUIRE(wait_for(h, mod_state("running")));
+    h.post(Json{{"type", "debug"}, {"action", "setBreakpoints"}, {"path", "/tmp/a.txt"}, {"breakpoints", {{{"line", 4}}}}});
+    h.post(Json{{"type", "debug"}, {"action", "start"}, {"path", "/tmp/a.txt"}, {"language", "plaintext"}, {"requestId", 7}});
+    auto debug_event = [](const char* name) {
+        return [name](const Json& e) { return e.value("type", "") == "debug" && e.value("event", "") == name; };
+    };
+    auto out = wait_for(h, debug_event("output"));
+    REQUIRE(out);
+    CHECK(out->at("body").value("output", "") == "programme /tmp/a.txt\n");
+    auto bps = wait_for(h, debug_event("breakpoints"));
+    REQUIRE(bps);
+    CHECK(bps->at("body")["breakpoints"][0]["verified"] == true);
+    auto stopped = wait_for(h, debug_event("stopped"));
+    REQUIRE(stopped);
+    h.post(Json{{"type", "dap"}, {"requestId", 8}, {"command", "stackTrace"}, {"arguments", {{"threadId", 1}}}});
+    auto trace = wait_for(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 8; });
+    REQUIRE(trace);
+    CHECK(trace->at("result")["stackFrames"][0]["line"] == 4);
+    h.post(Json{{"type", "dap"}, {"command", "continue"}, {"arguments", {{"threadId", 1}}}});
+    REQUIRE(wait_for(h, debug_event("terminated")));
+    REQUIRE(wait_for(h, debug_event("ended")));
+    // Sans debogueur pour le langage : erreur.
+    h.post(Json{{"type", "debug"}, {"action", "start"}, {"path", "/tmp/a.rs"}, {"language", "rust"}, {"requestId", 9}});
+    auto r = wait_for(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 9; });
+    REQUIRE(r);
+    CHECK(r->contains("error"));
+}

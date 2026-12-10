@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Java et Kotlin (com.europaide.java)",
+  "type": "object",
+  "properties": {
+    "javaHome": { "type": "string", "description": "JDK qui exécute les serveurs (21 ou plus ; 25 pour la dernière version de JDT LS). Par défaut : JAVA_HOME, puis java du PATH, puis un JDK Temurin téléchargé." },
+    "componentsDir": { "type": "string", "description": "Dossier des composants téléchargés (serveurs, JDK)." },
+    "autoInstall": { "type": "boolean", "default": true, "description": "Télécharger les serveurs et un JDK s'ils manquent." },
+    "kotlin": { "type": "boolean", "default": true, "description": "Activer le serveur Kotlin de JetBrains." },
+    "kotlinServerArgs": { "type": "array", "items": { "type": "string" }, "default": ["--stdio"], "description": "Arguments du serveur Kotlin." },
+    "vmArgs": { "type": "string", "default": "", "description": "Arguments de la JVM des programmes lancés ou débogués." },
+    "programArgs": { "type": "string", "default": "", "description": "Arguments des programmes lancés ou débogués." },
+    "defaultGroup": { "type": "string", "default": "com.example", "description": "groupId des nouveaux projets et modules." },
+    "javaRelease": { "type": "integer", "default": 21, "description": "Version de Java des nouveaux projets et modules." },
+    "jdtls": { "type": "object", "description": "Paramètres de JDT LS, fusionnés avec ceux d'EuropaIDE : { \"java\": { \"format\": { … } } }." }
+  }
+}

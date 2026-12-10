@@ -527,6 +527,70 @@
               }
             }
           }
+        },
+        "debuggers": {
+          "type": "array",
+          "description": "Débogueurs (Debug Adapter Protocol) : l'hôte envoie au Mod la requête debug/resolve, qui renvoie l'adaptateur à lancer et les arguments de launch/attach.",
+          "items": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "languages": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "buildCommand": {
+                "type": "string",
+                "description": "Commande du Mod lancée par « Construire » (Ctrl+Maj+B)."
+              }
+            }
+          }
+        },
+        "diagrams": {
+          "type": "array",
+          "description": "Diagrammes ouverts par l'éditeur de diagrammes de l'interface (fichiers *.uml.json…).",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "filePattern"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "filePattern": {
+                "type": "string",
+                "description": "Motif du nom de fichier, ex. *.uml.json."
+              },
+              "extractCommand": {
+                "type": "string",
+                "description": "Commande qui relit le modèle depuis le code : args [{file, dir}] → {model}."
+              },
+              "generateCommand": {
+                "type": "string",
+                "description": "Commande qui génère le code depuis le modèle : args [{file, model}] → {created, updated, skipped}."
+              },
+              "exportCommand": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },

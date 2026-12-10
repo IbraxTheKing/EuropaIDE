@@ -1,0 +1,73 @@
+#pragma once
+
+// Mod Java et Kotlin : ou trouver un JDK, quels serveurs telecharger
+// (Eclipse JDT LS, java-debug, Kotlin LSP de JetBrains) et comment les
+// lancer. Fonctions sans entree/sortie, testees a part.
+
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "europa/base/json.hpp"
+
+namespace eu::javamod {
+
+// Version de JDT LS selon le Java qui l'execute : la plus recente exige
+// Java 25, la precedente se contente de Java 21.
+struct JdtlsRelease {
+    int min_java = 0;
+    std::string version;
+    std::string stamp;  // horodatage du nom d'archive
+};
+[[nodiscard]] const std::vector<JdtlsRelease>& jdtls_releases();
+// Version a utiliser avec un Java de version majeure `java_major` (aucune
+// en dessous de Java 21).
+[[nodiscard]] std::optional<JdtlsRelease> jdtls_for(int java_major);
+[[nodiscard]] std::string jdtls_url(const JdtlsRelease& r);
+
+inline constexpr std::string_view kJavaDebugVersion = "0.53.1";
+[[nodiscard]] std::string java_debug_url();
+
+inline constexpr std::string_view kKotlinServerVersion = "263.4702.0";
+// Archive autonome du serveur Kotlin de JetBrains pour `platform`
+// (linux-x64, macos-arm64, windows-x64…).
+[[nodiscard]] std::string kotlin_server_url(std::string_view platform);
+
+// JDK Temurin telecharge quand aucun Java >= 21 n'est installe.
+inline constexpr int kTemurinMajor = 25;
+[[nodiscard]] std::string temurin_url(std::string_view platform, int major);
+
+// « openjdk version "21.0.3" 2024-04-16 » ou « java version "1.8.0_392" »
+// (sortie de java -version) -> 21, 8 ; 0 si illisible.
+[[nodiscard]] int java_major(std::string_view version_output);
+
+// bin/java(.exe) d'un JDK : `home` lui-meme ou Contents/Home (macOS).
+[[nodiscard]] std::filesystem::path java_in(const std::filesystem::path& home, bool windows);
+// Premier JDK sous `dir` (dossier extrait d'une archive), ou vide.
+[[nodiscard]] std::filesystem::path find_jdk_home(const std::filesystem::path& dir, bool windows);
+
+// Dossier de configuration de JDT LS pour la plateforme (config_linux…).
+[[nodiscard]] std::string jdtls_config_dir(std::string_view platform);
+// Ligne de commande de JDT LS (sans le programme java).
+[[nodiscard]] std::vector<std::string> jdtls_args(const std::filesystem::path& jdtls_dir, const std::filesystem::path& config_dir,
+                                                  const std::filesystem::path& data_dir, const std::filesystem::path& lombok = {});
+// Dossier de donnees de JDT LS propre a un espace de travail.
+[[nodiscard]] std::string workspace_hash(const std::filesystem::path& workspace);
+
+// Lanceur du serveur Kotlin dans son dossier extrait, ou vide.
+[[nodiscard]] std::filesystem::path find_kotlin_launcher(const std::filesystem::path& dir, bool windows);
+
+// URI file:// d'un chemin (encodage pour cent).
+[[nodiscard]] std::string file_uri(const std::filesystem::path& path);
+
+// Dossier des composants partages par utilisateur (meme que le Mod Web).
+[[nodiscard]] std::filesystem::path default_components_dir();
+
+// Options d'initialisation et parametres de JDT LS.
+[[nodiscard]] Json jdtls_settings(const Json& user);
+[[nodiscard]] Json jdtls_initialization_options(const std::filesystem::path& workspace, const std::vector<std::filesystem::path>& bundles,
+                                                const Json& settings);
+
+}  // namespace eu::javamod
