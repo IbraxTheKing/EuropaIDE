@@ -70,6 +70,11 @@ jobs:
 
       - name: Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # rustup réclame rust-src au premier appel de rustc ; plusieurs
+          # rustc lancés en parallèle par cargo test se battaient alors pour
+          # l'installer (« detected conflict »). On l'installe ici, une fois.
+          components: rust-src
 
       - name: Ninja
         run: pip install ninja
