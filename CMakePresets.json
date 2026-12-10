@@ -42,10 +42,10 @@
     },
     {
       "name": "windows-msvc",
-      "displayName": "Windows, MSVC 17.10+",
+      "displayName": "Windows, MSVC 17.10+ (RelWithDebInfo : Rust exige la CRT release /MD)",
       "inherits": "base",
       "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
-      "cacheVariables": { "CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl" }
+      "cacheVariables": { "CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl", "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
     }
   ],
   "buildPresets": [
