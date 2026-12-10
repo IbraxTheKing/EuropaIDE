@@ -4,11 +4,8 @@
 // tabulations, actions sur les conteneurs, images et volumes, Compose et
 // construction d'images depuis les fichiers de l'espace de travail.
 
-#include <atomic>
-#include <chrono>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 #include "docker_model.hpp"
 #include "europa/base/path.hpp"
@@ -234,7 +231,6 @@ std::string arg(const Json& args, std::size_t i) {
 int main() {
     eu::modsdk::Mod mod;
     DockerMod docker(mod);
-    std::atomic<bool> stopping{false};
 
     mod.on_initialized([&] { docker.start(); });
     mod.on_view_action([&](const eu::modsdk::ViewAction& a) { docker.on_action(a); });
@@ -243,7 +239,6 @@ int main() {
         const auto name = eu::path_to_utf8(p.filename());
         if (is_compose_file(name) || is_dockerfile(name)) docker.refresh();
     });
-    mod.on_shutdown([&] { stopping = true; });
 
     auto simple = [](auto f) {
         return [f](const Json& args) -> Json {
@@ -258,22 +253,15 @@ int main() {
     mod.command("docker.build", simple([&](const Json& a) { docker.build(arg(a, 0)); }));
     mod.command("docker.logs", simple([&](const Json& a) { docker.logs(arg(a, 0)); }));
 
-    std::jthread ticker([&](std::stop_token stop) {
-        int seconds = 0;
-        while (!stop.stop_requested() && !stopping) {
-            std::this_thread::sleep_for(std::chrono::seconds(1));
-            int every = 5;
+    // Actualisation periodique (modifications faites hors de l'IDE).
+    mod.every(
+        [&] {
             try {
-                every = std::stoi(mod.setting("autoRefreshSeconds", "5"));
+                return std::stoi(mod.setting("autoRefreshSeconds", "5"));
             } catch (...) {
+                return 5;
             }
-            if (every > 0 && ++seconds >= every) {
-                seconds = 0;
-                mod.post([&] { docker.refresh(); });
-            }
-        }
-    });
-    const int code = mod.run();
-    ticker.request_stop();
-    return code;
+        },
+        [&] { docker.refresh(); });
+    return mod.run();
 }

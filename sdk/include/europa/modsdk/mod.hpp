@@ -85,6 +85,11 @@ public:
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);
 
+    // Tache periodique (a declarer avant run()) : toutes les
+    // `interval_seconds()` secondes (relu a chaque tour ; 0 = en pause),
+    // `task` est postee sur le fil de travail.
+    void every(std::function<int()> interval_seconds, std::function<void()> task);
+
     struct Impl;
 
 private:
