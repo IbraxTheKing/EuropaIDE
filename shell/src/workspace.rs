@@ -1,0 +1,284 @@
+//! Dossier ouvert : arborescence de l'explorateur, recherche dans les
+//! fichiers, branche Git, langage d'un fichier.
+//!
+//! PROVISOIRE : ces lectures de disque appartiennent au Workspace du Core
+//! (ADR 0001 : le shell ne porte pas de logique métier). Elles vivent ici le
+//! temps que `core/workspace` et son API C existent ; l'interface n'appelle
+//! que les fonctions publiques de ce module, qui deviendront des appels au
+//! Core sans toucher aux vues.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Dossiers jamais affichés ni parcourus.
+const IGNORED: &[&str] = &[".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out"];
+
+/// Taille maximale d'un fichier ouvert ou fouillé (les gros fichiers
+/// attendront le moteur d'édition du Core).
+pub const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: u32,
+    pub is_dir: bool,
+    pub expanded: bool,
+}
+
+/// Arborescence du dossier ouvert, avec les dossiers dépliés.
+pub struct FileTree {
+    root: PathBuf,
+    expanded: BTreeSet<PathBuf>,
+}
+
+impl FileTree {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), expanded: BTreeSet::new() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn root_name(&self) -> String {
+        self.root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.root.display().to_string())
+    }
+
+    /// Déplie les dossiers qui mènent à `path` (fichier ouvert).
+    pub fn reveal(&mut self, path: &Path) {
+        let mut p = path.parent();
+        while let Some(dir) = p {
+            if !dir.starts_with(&self.root) || dir == self.root {
+                break;
+            }
+            self.expanded.insert(dir.to_path_buf());
+            p = dir.parent();
+        }
+    }
+
+    pub fn toggle(&mut self, dir: &Path) {
+        if !self.expanded.remove(dir) {
+            self.expanded.insert(dir.to_path_buf());
+        }
+    }
+
+    /// Lignes visibles : dossiers d'abord, puis fichiers, par ordre
+    /// alphabétique sans tenir compte de la casse.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut out = Vec::new();
+        self.walk(&self.root, 0, &mut out);
+        out
+    }
+
+    fn walk(&self, dir: &Path, depth: u32, out: &mut Vec<Row>) {
+        for (path, is_dir) in list_dir(dir) {
+            let expanded = is_dir && self.expanded.contains(&path);
+            out.push(Row {
+                name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                path: path.clone(),
+                depth,
+                is_dir,
+                expanded,
+            });
+            if expanded {
+                self.walk(&path, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn is_ignored(name: &str) -> bool {
+    IGNORED.contains(&name) || name.starts_with('.') && name != ".github"
+}
+
+/// Entrées d'un dossier (chemin, est un dossier), triées.
+fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<(PathBuf, bool)> = rd
+        .flatten()
+        .filter(|e| !is_ignored(&e.file_name().to_string_lossy()))
+        .map(|e| {
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            (e.path(), is_dir)
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| {
+            let n = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            n(&a.0).cmp(&n(&b.0))
+        })
+    });
+    v
+}
+
+/// Tous les fichiers du dossier (hors dossiers ignorés), au plus `limit`.
+pub fn all_files(root: &Path, limit: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for (p, is_dir) in list_dir(&dir) {
+            if is_dir {
+                stack.push(p);
+            } else {
+                out.push(p);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub path: PathBuf,
+    /// Numéro de ligne, à partir de 1.
+    pub line: usize,
+    pub text: String,
+}
+
+/// Recherche `needle` (sans tenir compte de la casse) dans les fichiers texte
+/// du dossier ; au plus `limit` résultats.
+pub fn search(root: &Path, needle: &str, limit: usize) -> Vec<SearchHit> {
+    let needle = needle.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for path in all_files(root, 5000) {
+        let Ok(text) = read_text(&path) else { continue };
+        for (i, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                hits.push(SearchHit { path: path.clone(), line: i + 1, text: line.trim().chars().take(120).collect() });
+                if hits.len() >= limit {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Lit un fichier texte UTF-8 de taille raisonnable.
+pub fn read_text(path: &Path) -> io::Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > MAX_FILE_SIZE {
+        return Err(io::Error::other(format!("fichier trop volumineux ({} Kio)", meta.len() / 1024)));
+    }
+    let bytes = fs::read(path)?;
+    if bytes.iter().take(8000).any(|b| *b == 0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "fichier binaire"));
+    }
+    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "fichier non UTF-8"))
+}
+
+pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text)
+}
+
+/// Branche Git courante (lecture de `.git/HEAD`, sans dépendance).
+pub fn git_branch(root: &Path) -> Option<String> {
+    let head = fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => Some(head.chars().take(7).collect()),
+    }
+}
+
+/// Nom du langage affiché dans la barre d'état.
+pub fn language(path: &Path) -> &'static str {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if name == "cmakelists.txt" {
+        return "CMake";
+    }
+    match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+        Some("c" | "h") => "C",
+        Some("cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp") => "C++",
+        Some("rs") => "Rust",
+        Some("cs") => "C#",
+        Some("py") => "Python",
+        Some("js" | "mjs" | "cjs") => "JavaScript",
+        Some("ts" | "tsx") => "TypeScript",
+        Some("json" | "jsonc") => "JSON",
+        Some("toml") => "TOML",
+        Some("yml" | "yaml") => "YAML",
+        Some("md") => "Markdown",
+        Some("cmake") => "CMake",
+        Some("sh" | "bash") => "Shell",
+        Some("html" | "htm") => "HTML",
+        Some("css") => "CSS",
+        Some("xml" | "xaml") => "XML",
+        _ => "Texte brut",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::testutil::TempDir;
+
+    fn sample() -> TempDir {
+        let d = TempDir::new();
+        fs::create_dir_all(d.0.join("src/ui")).unwrap();
+        fs::create_dir_all(d.0.join("target/debug")).unwrap();
+        fs::create_dir_all(d.0.join(".git")).unwrap();
+        fs::write(d.0.join(".git/HEAD"), "ref: refs/heads/phase1/shell\n").unwrap();
+        fs::write(d.0.join("README.md"), "# Titre\nBonjour Europa\n").unwrap();
+        fs::write(d.0.join("src/main.rs"), "fn main() {\n    println!(\"europa\");\n}\n").unwrap();
+        fs::write(d.0.join("src/ui/mod.rs"), "// vide\n").unwrap();
+        fs::write(d.0.join("target/debug/x"), "europa").unwrap();
+        d
+    }
+
+    #[test]
+    fn tree_lists_dirs_first_and_expands() {
+        let d = sample();
+        let mut t = FileTree::new(&d.0);
+        let names: Vec<_> = t.rows().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["src", "README.md"]);
+        t.toggle(&d.0.join("src"));
+        let rows = t.rows();
+        let names: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.depth)).collect();
+        assert_eq!(names, [("src", 0), ("ui", 1), ("main.rs", 1), ("README.md", 0)]);
+        assert!(rows[0].expanded);
+        t.toggle(&d.0.join("src"));
+        assert_eq!(t.rows().len(), 2);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_skips_ignored() {
+        let d = sample();
+        let hits = search(&d.0, "EUROPA", 10);
+        let files: Vec<_> = hits.iter().map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&"README.md".to_string()) && files.contains(&"main.rs".to_string()));
+        assert!(hits.iter().any(|h| h.line == 2));
+        assert!(search(&d.0, "  ", 10).is_empty());
+    }
+
+    #[test]
+    fn git_branch_and_language() {
+        let d = sample();
+        assert_eq!(git_branch(&d.0).as_deref(), Some("phase1/shell"));
+        assert_eq!(language(Path::new("a/CMakeLists.txt")), "CMake");
+        assert_eq!(language(Path::new("x.HPP")), "C++");
+    }
+
+    #[test]
+    fn binary_files_are_refused() {
+        let d = sample();
+        let p = d.0.join("bin");
+        fs::write(&p, [0u8, 1, 2]).unwrap();
+        assert!(read_text(&p).is_err());
+    }
+}
