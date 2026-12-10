@@ -1,0 +1,11 @@
+/build/
+/build-*/
+/vcpkg_installed/
+/out/
+target/
+.cache/
+compile_commands.json
+.vscode/
+.idea/
+*.swp
+.DS_Store
