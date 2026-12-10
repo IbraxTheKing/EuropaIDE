@@ -20,6 +20,17 @@ use crate::highlight::{Grammar, Highlighter, Span, Token};
 use crate::lsp::{self, CompletionItem, Severity};
 
 pub const TAB_WIDTH: usize = 4;
+
+/// Commandes d'édition des menus (barre de menus, menu contextuel).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditCommand {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
 const FONT_SIZE: f32 = 14.0;
 const SCROLLBAR: f32 = 12.0;
 const CARET_BLINK_MS: u64 = 530;
@@ -1038,6 +1049,21 @@ impl CodeEditor {
                 self.completion_requested.emit(&None);
             }
         }
+    }
+
+    /// Commande d'édition des menus (Couper, Copier, Coller, Tout
+    /// sélectionner, Annuler, Rétablir) : même effet que son raccourci.
+    pub fn run_edit_command(&self, c: EditCommand) {
+        let (key, shift) = match c {
+            EditCommand::Cut => ('x', false),
+            EditCommand::Copy => ('c', false),
+            EditCommand::Paste => ('v', false),
+            EditCommand::SelectAll => ('a', false),
+            EditCommand::Undo => ('z', false),
+            EditCommand::Redo => ('z', true),
+        };
+        self.focus();
+        self.on_key(KeyEvent { key: Key::Char(key), modifiers: Modifiers { primary: true, shift, ..Default::default() } });
     }
 
     fn on_key(&self, k: KeyEvent) {

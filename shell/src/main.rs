@@ -10,6 +10,7 @@ mod core_ffi;
 mod highlight;
 mod lsp;
 mod mods;
+mod recent;
 mod ui;
 mod workspace;
 
