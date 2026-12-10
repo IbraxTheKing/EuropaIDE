@@ -28,11 +28,15 @@ jobs:
           - { os: ubuntu-24.04, preset: linux-gcc-asan }
           - { os: macos-15, preset: macos-clang }
           - { os: windows-2022, preset: windows-msvc }
-    env:
-      VCPKG_ROOT: ${{ runner.temp }}/vcpkg
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-cache
     steps:
       - uses: actions/checkout@v4
+
+      # Le contexte runner n'existe pas au niveau du job : chemins fixes ici.
+      - name: Chemins vcpkg
+        shell: bash
+        run: |
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$RUNNER_TEMP/vcpkg-cache" >> "$GITHUB_ENV"
 
       - name: Rust stable
         uses: dtolnay/rust-toolchain@stable
