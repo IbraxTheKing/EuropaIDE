@@ -391,13 +391,12 @@ mod tests {
         let g = Rc::new(Grammar::load(&grammar_dir().join("css.grammar.json")).unwrap());
         let mut lines = vec!["a {".to_string(), "color: red;".to_string(), "}".to_string()];
         let mut h = Highlighter::new(g);
-        let get = |lines: &Vec<String>, i: usize| lines[i].clone();
-        let spans = h.line(1, |i| Box::leak(get(&lines, i).into_boxed_str()));
+        let spans = h.line(1, |i| lines[i].as_str());
         assert_eq!(spans[0].token, Token::Property);
         // La première ligne devient un commentaire ouvert : la suite change.
         lines[0] = "/* a {".into();
         h.invalidate_from(0);
-        let spans = h.line(1, |i| Box::leak(get(&lines, i).into_boxed_str()));
+        let spans = h.line(1, |i| lines[i].as_str());
         assert_eq!(spans, vec![Span { start: 0, end: 11, token: Token::Comment }]);
     }
 
