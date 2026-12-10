@@ -1,0 +1,49 @@
+{
+  "states": {
+    "root": [
+      { "match": "/\\*", "token": "comment", "push": "comment" },
+      { "match": "//.*", "token": "comment" },
+      { "match": "\"(?:[^\"\\\\]|\\\\.)*\"?|'(?:[^'\\\\]|\\\\.)*'?", "token": "string" },
+      { "match": "@[\\w-]+", "token": "keyword" },
+      { "match": "\\$[\\w-]+|@\\{[\\w-]+\\}", "token": "variable" },
+      { "match": "[.#][\\w-]+", "token": "type" },
+      { "match": "::?[\\w-]+", "token": "keyword" },
+      { "match": "&|[>+~*,]", "token": "operator" },
+      { "match": "[a-zA-Z][\\w-]*", "token": "tag" },
+      { "match": "\\{", "token": "punctuation", "push": "block" },
+      { "match": "[()\\[\\]=;]", "token": "punctuation" }
+    ],
+    "block": [
+      { "match": "/\\*", "token": "comment", "push": "comment" },
+      { "match": "//.*", "token": "comment" },
+      { "match": "\\}", "token": "punctuation", "pop": true },
+      { "match": "\\{", "token": "punctuation", "push": "block" },
+      { "match": "(--[\\w-]+|[\\w-]+)(\\s*)(:)(?:\\s|$)", "tokens": ["property", null, "punctuation"], "push": "value" },
+      { "match": "(--[\\w-]+|[a-zA-Z-][\\w-]*)(\\s*)(:)$", "tokens": ["property", null, "punctuation"], "push": "value" },
+      { "match": "@[\\w-]+", "token": "keyword" },
+      { "match": "\\$[\\w-]+", "token": "variable" },
+      { "match": "[.#][\\w-]+", "token": "type" },
+      { "match": "::?[\\w-]+", "token": "keyword" },
+      { "match": "&|[>+~*,]", "token": "operator" },
+      { "match": "[a-zA-Z][\\w-]*", "token": "tag" },
+      { "match": "\"(?:[^\"\\\\]|\\\\.)*\"?|'(?:[^'\\\\]|\\\\.)*'?", "token": "string" }
+    ],
+    "value": [
+      { "match": ";", "token": "punctuation", "pop": true },
+      { "match": "\\}", "token": "punctuation", "pop": true, "reprocess": true },
+      { "match": "/\\*", "token": "comment", "push": "comment" },
+      { "match": "\"(?:[^\"\\\\]|\\\\.)*\"?|'(?:[^'\\\\]|\\\\.)*'?", "token": "string" },
+      { "match": "#[0-9a-fA-F]{3,8}\\b", "token": "constant" },
+      { "match": "-?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:%|[a-zA-Z]+)?", "token": "number" },
+      { "match": "!important\\b", "token": "keyword" },
+      { "match": "(var|calc|rgba?|hsla?|url|min|max|clamp|[\\w-]+)(\\()", "tokens": ["function", "punctuation"] },
+      { "match": "--[\\w-]+|\\$[\\w-]+", "token": "variable" },
+      { "match": "[a-zA-Z-][\\w-]*", "token": "constant" },
+      { "match": "[(),/*+]", "token": "punctuation" }
+    ],
+    "comment": [
+      { "match": "\\*/", "token": "comment", "pop": true },
+      { "match": "[^*]+|\\*", "token": "comment" }
+    ]
+  }
+}

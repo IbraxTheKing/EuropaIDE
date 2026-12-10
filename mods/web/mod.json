@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.web",
+  "name": "HTML, CSS et JSON",
+  "version": "0.1.0",
+  "description": "Coloration, complétion, diagnostics et formatage pour HTML, CSS (SCSS, Less) et JSON, avec les serveurs de langage de VS Code (Node.js installé à la demande).",
+  "category": "language",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "nodejs.node": {
+        "version": ">=18.0.0",
+        "install": "on-demand",
+        "detect": ["node --version"],
+        "reason": "Exécute les serveurs de langage de VS Code ; téléchargé depuis nodejs.org s'il n'est pas installé."
+      },
+      "npm.vscode-langservers-extracted": {
+        "version": "4.10.0",
+        "install": "on-demand",
+        "reason": "Serveurs de langage HTML, CSS et JSON de VS Code (licence MIT)."
+      }
+    }
+  },
+  "provides": { "language.html": "0.1.0", "language.css": "0.1.0", "language.json": "0.1.0" },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Les serveurs de langage lisent les fichiers du projet." },
+    { "id": "network", "scope": { "hosts": ["nodejs.org", "registry.npmjs.org"] }, "reason": "Télécharger Node.js et les serveurs au premier usage." },
+    { "id": "process.spawn", "scope": { "executables": ["node", "curl", "tar", "npm"] }, "reason": "Installer et lancer les serveurs de langage." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": ["onLanguage:html", "onLanguage:css", "onLanguage:scss", "onLanguage:less", "onLanguage:json", "onLanguage:jsonc"],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-web${exe}" }
+  },
+  "contributes": {
+    "languages": [
+      { "id": "html", "aliases": ["HTML"], "extensions": [".html", ".htm", ".xhtml"], "grammar": "resources/grammars/html.grammar.json" },
+      { "id": "css", "aliases": ["CSS"], "extensions": [".css"], "grammar": "resources/grammars/css.grammar.json" },
+      { "id": "scss", "aliases": ["SCSS"], "extensions": [".scss"], "grammar": "resources/grammars/css.grammar.json" },
+      { "id": "less", "aliases": ["Less"], "extensions": [".less"], "grammar": "resources/grammars/css.grammar.json" },
+      { "id": "json", "aliases": ["JSON"], "extensions": [".json", ".webmanifest"], "grammar": "resources/grammars/json.grammar.json" },
+      { "id": "jsonc", "aliases": ["JSON avec commentaires"], "extensions": [".jsonc"], "filenames": ["tsconfig.json", "jsconfig.json", "settings.json", ".eslintrc.json"], "grammar": "resources/grammars/json.grammar.json" }
+    ],
+    "commands": [
+      { "id": "web.setup", "title": "Réinstaller ou relancer les serveurs HTML/CSS/JSON", "category": "Web" }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}
