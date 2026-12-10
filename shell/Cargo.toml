@@ -1,0 +1,14 @@
+[package]
+name = "europa-shell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Interface d'EuropaIDE (NativeUI), au-dessus du Core C++"
+publish = false
+
+[[bin]]
+name = "europa-shell"
+path = "src/main.rs"
+
+[dependencies]
+# nativeui = { path = "../external/nativeui/crates/nativeui" }  # branche quand le sous-module sera ajoute

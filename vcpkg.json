@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "europaide",
+  "version": "0.1.0",
+  "description": "IDE natif, multiplateforme et modulaire",
+  "license": "MIT",
+  "builtin-baseline": "ba0a3af9dbabc56fb515bf9d43f0ab12f95668f0",
+  "dependencies": [
+    "nlohmann-json",
+    "catch2"
+  ]
+}
