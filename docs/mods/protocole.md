@@ -74,7 +74,7 @@ Variables d'environnement du Mod : `EUROPA_MOD_ID`, `EUROPA_MOD_DIR`,
 | requête `command/execute` | `{command, args: []}` → résultat de la commande |
 | notification `view/opened` | `{view}` : la vue vient d'être affichée |
 | notification `view/action` | `{view, item, action, value}` : `item` vide = la vue elle-même ; `action` = `open` quand un élément est activé ; `value` = texte du champ de saisie |
-| notification `workspace/didOpen` | `{path, language}` |
+| notification `workspace/didOpen` | `{path, language}` ; aussi envoyée juste après `initialized` pour chaque document déjà ouvert |
 | notification `workspace/didSave` | `{path}` |
 | notification `window/focus` | — |
 

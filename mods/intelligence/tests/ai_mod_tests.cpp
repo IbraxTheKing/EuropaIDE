@@ -1,0 +1,124 @@
+// Le Mod Intelligence lance par l'hote, avec un faux curl (tests/fake_curl.cpp).
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <thread>
+
+#include "europa/base/path.hpp"
+#include "europa/mods/host.hpp"
+
+namespace fs = std::filesystem;
+using eu::Json;
+
+namespace {
+
+template <class Pred>
+std::optional<Json> wait_event(eu::mods::Host& h, Pred pred) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < deadline) {
+        while (auto e = h.poll()) {
+            if (pred(*e)) return e;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return std::nullopt;
+}
+
+void set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+std::string read(const fs::path& p) {
+    std::ifstream in(p);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+eu::mods::HostConfig config(const fs::path& ws, const std::string& endpoint) {
+    eu::mods::HostConfig c;
+    c.mod_dirs = {EUROPA_MODS_BUILD_DIR};
+    c.workspace = ws;
+    c.disabled = {"com.europaide.git", "com.europaide.docker", "com.europaide.web"};
+    c.settings = Json{{"com.europaide.intelligence",
+                       {{"enabled", true}, {"endpoint", endpoint}, {"apiKeyEnv", "EUROPA_TEST_AI_KEY"},
+                        {"curlPath", eu::path_to_utf8(EUROPA_FAKE_CURL)}}}};
+    return c;
+}
+
+bool is_chat(const Json& e) {
+    return e.value("type", "") == "view" && e.value("view", "") == "intelligence.chat";
+}
+
+}  // namespace
+
+TEST_CASE("le Mod Intelligence converse en flux avec le modele", "[ai][integration]") {
+    const auto ws = fs::temp_directory_path() / "europa-ai-mod-test";
+    fs::remove_all(ws);
+    fs::create_directories(ws);
+    std::ofstream(ws / "a.cpp") << "int main() { return 0; }\n";
+    const auto log = ws / "curl.log";
+    set_env("FAKE_CURL_LOG", eu::path_to_utf8(log));
+    set_env("EUROPA_TEST_AI_KEY", "sk-secret");
+
+    eu::mods::Host h(config(ws, "http://127.0.0.1:8080/v1"));
+    h.start();
+    h.post(Json{{"type", "viewOpened"}, {"view", "intelligence.chat"}});
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e.value("message", "") == "http://127.0.0.1:8080/v1"; }));
+
+    // Fichier ouvert dans l'IDE : proposé en pièce jointe.
+    h.post(Json{{"type", "didOpen"}, {"path", eu::path_to_utf8(ws / "a.cpp")}, {"language", "cpp"}});
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e.dump().find("Joindre a.cpp") != std::string::npos; }));
+    h.post(Json{{"type", "viewAction"}, {"view", "intelligence.chat"}, {"action", "attach"}});
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e.dump().find("Retirer a.cpp") != std::string::npos; }));
+
+    h.post(Json{{"type", "viewAction"}, {"view", "intelligence.chat"}, {"action", "ask"}, {"value", "Que fait ce programme ?"}});
+    auto done = wait_event(h, [](const Json& e) {
+        return is_chat(e) && e.value("message", "") != "Réponse en cours…" && e.dump().find("Bonjour !") != std::string::npos;
+    });
+    REQUIRE(done);
+    const auto& items = (*done)["sections"][0]["items"];
+    CHECK(items[1]["label"] == "Que fait ce programme ?");
+    CHECK(items[2]["label"] == "📎 a.cpp");
+    CHECK(items[3]["label"] == "Assistant");
+    CHECK(items[4]["label"] == "Bonjour !");
+
+    // La cle passe par la configuration sur stdin, jamais par les arguments.
+    const auto calls = read(log);
+    CHECK(calls.find("ARGS -sS -N --fail-with-body --connect-timeout 10 -K -") != std::string::npos);
+    CHECK(calls.find("Authorization: Bearer sk-secret") != std::string::npos);
+    CHECK(calls.find("int main() { return 0; }") != std::string::npos);
+
+    h.post(Json{{"type", "command"}, {"command", "intelligence.checkConnection"}, {"requestId", 1}});
+    auto r = wait_event(h, [](const Json& e) { return e.value("type", "") == "result"; });
+    REQUIRE(r);
+    CHECK((*r)["result"].get<std::string>().find("qwen2.5-coder-7b") != std::string::npos);
+
+    h.post(Json{{"type", "viewAction"}, {"view", "intelligence.chat"}, {"action", "new"}});
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e["sections"][0]["items"].empty(); }));
+}
+
+TEST_CASE("le Mod Intelligence explique les erreurs de connexion", "[ai][integration]") {
+    const auto ws = fs::temp_directory_path() / "europa-ai-mod-test-err";
+    fs::remove_all(ws);
+    fs::create_directories(ws);
+    std::ofstream(ws / "b.css") << "a {}\n";
+    eu::mods::Host h(config(ws, "http://refused:1/v1"));
+    h.start();
+    // Document ouvert avant le demarrage du Mod : l'hote le lui annonce.
+    h.post(Json{{"type", "didOpen"}, {"path", eu::path_to_utf8(ws / "b.css")}, {"language", "css"}, {"text", "a {}\n"}});
+    h.post(Json{{"type", "viewOpened"}, {"view", "intelligence.chat"}});
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e.dump().find("Joindre b.css") != std::string::npos; }));
+    h.post(Json{{"type", "viewAction"}, {"view", "intelligence.chat"}, {"action", "ask"}, {"value", "Bonjour"}});
+    auto m = wait_event(h, [](const Json& e) { return e.value("type", "") == "message" && e.value("level", "") == "error"; });
+    REQUIRE(m);
+    CHECK((*m)["text"].get<std::string>().find("Aucun serveur ne répond") != std::string::npos);
+    auto v = wait_event(h, [](const Json& e) { return is_chat(e) && e.value("message", "").find("Aucun serveur") != std::string::npos; });
+    REQUIRE(v);
+}
