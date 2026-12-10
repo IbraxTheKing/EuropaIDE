@@ -22,7 +22,11 @@ chacun une liste de règles essayées dans l'ordre à la position courante.
   lookahead), ancrée à la position courante ;
 - `token` : classe du texte reconnu, ou `tokens` : une classe par groupe ;
 - `push` : entre dans un état (jusqu'à `pop`) ; l'état se poursuit sur les
-  lignes suivantes (commentaires, chaînes, balises sur plusieurs lignes).
+  lignes suivantes (commentaires, chaînes, balises sur plusieurs lignes) ;
+- `pop` avec `reprocess: true` : sort de l'état sans consommer le texte, qui
+  est relu dans l'état parent (fin d'une valeur CSS sur `}`).
+
+Le texte qu'aucune règle ne reconnaît garde la couleur par défaut.
 
 Classes : `comment`, `string`, `number`, `keyword`, `constant`, `tag`,
 `attribute`, `property`, `type`, `function`, `variable`, `operator`,

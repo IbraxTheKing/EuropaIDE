@@ -4,7 +4,8 @@
 //! Elle gère curseur, sélection, défilement, gouttière des numéros de ligne,
 //! annuler/rétablir, presse-papiers et indentation. Les couleurs suivent le
 //! thème (sombre ou clair) et l'accent du système. La coloration syntaxique
-//! viendra des mods de langage.
+//! vient des grammaires des Mods de langage ([`crate::highlight`]) ; les
+//! diagnostics (soulignés) et la complétion, de leurs serveurs de langage.
 //!
 //! Le texte est supposé à chasse fixe : une colonne par caractère, tabulations
 //! sur des taquets de [`TAB_WIDTH`].
@@ -15,6 +16,8 @@ use std::rc::{Rc, Weak};
 use nativeui::prelude::*;
 
 use crate::core_ffi::{LineEnding, Pos, TextBuffer};
+use crate::highlight::{Grammar, Highlighter, Span, Token};
+use crate::lsp::{self, CompletionItem, Severity};
 
 pub const TAB_WIDTH: usize = 4;
 const FONT_SIZE: f32 = 14.0;
@@ -28,8 +31,10 @@ const CAPTURED: &[&str] = &[
     "Primary+A", "Primary+C", "Primary+X", "Primary+V", "Primary+Z", "Primary+Shift+Z", "Primary+Y",
     "Primary+Left", "Primary+Right", "Primary+Shift+Left", "Primary+Shift+Right", "Primary+Up", "Primary+Down",
     "Primary+Home", "Primary+End", "Primary+Shift+Home", "Primary+Shift+End", "Primary+Backspace", "Primary+Delete",
-    "Primary+Enter", "Primary+Shift+Enter",
+    "Primary+Enter", "Primary+Shift+Enter", "Primary+Space",
 ];
+/// Lignes visibles de la liste de complétion.
+const COMPLETION_ROWS: usize = 10;
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -43,6 +48,37 @@ struct Palette {
     caret: Color,
     scrollbar: Color,
     indent_guide: Color,
+    /// Couleurs des classes de la grammaire, dans l'ordre de [`token_index`].
+    tokens: [Color; 13],
+    error: Color,
+    warning: Color,
+    info: Color,
+    popup: Color,
+    popup_border: Color,
+    popup_selected: Color,
+    dim: Color,
+}
+
+fn token_index(t: Token) -> usize {
+    match t {
+        Token::Comment => 0,
+        Token::String => 1,
+        Token::Number => 2,
+        Token::Keyword => 3,
+        Token::Constant => 4,
+        Token::Tag => 5,
+        Token::Attribute => 6,
+        Token::Property => 7,
+        Token::Type => 8,
+        Token::Function => 9,
+        Token::Variable => 10,
+        Token::Operator => 11,
+        Token::Punctuation => 12,
+    }
+}
+
+fn hexes(h: [&str; 13]) -> [Color; 13] {
+    h.map(Color::hex)
 }
 
 impl Palette {
@@ -59,6 +95,17 @@ impl Palette {
                 caret: Color::hex("#e8e8e8"),
                 scrollbar: Color::rgba(255, 255, 255, 40),
                 indent_guide: Color::rgba(255, 255, 255, 18),
+                tokens: hexes([
+                    "#6a9955", "#ce9178", "#b5cea8", "#c586c0", "#569cd6", "#569cd6", "#9cdcfe", "#9cdcfe", "#d7ba7d",
+                    "#dcdcaa", "#9cdcfe", "#d4d4d4", "#808080",
+                ]),
+                error: Color::hex("#f14c4c"),
+                warning: Color::hex("#cca700"),
+                info: Color::hex("#3794ff"),
+                popup: Color::hex("#252526"),
+                popup_border: Color::hex("#454545"),
+                popup_selected: a.accent.with_alpha(110),
+                dim: Color::hex("#8b949e"),
             }
         } else {
             Self {
@@ -72,6 +119,17 @@ impl Palette {
                 caret: Color::hex("#1f1f1f"),
                 scrollbar: Color::rgba(0, 0, 0, 45),
                 indent_guide: Color::rgba(0, 0, 0, 20),
+                tokens: hexes([
+                    "#008000", "#a31515", "#098658", "#af00db", "#0000ff", "#800000", "#e50000", "#0451a5", "#267f99",
+                    "#795e26", "#001080", "#000000", "#6e7781",
+                ]),
+                error: Color::hex("#e51400"),
+                warning: Color::hex("#bf8803"),
+                info: Color::hex("#1a85ff"),
+                popup: Color::hex("#f8f8f8"),
+                popup_border: Color::hex("#c8c8c8"),
+                popup_selected: a.accent.with_alpha(70),
+                dim: Color::hex("#6e7781"),
             }
         }
     }
@@ -181,6 +239,32 @@ struct State {
     /// Largeur de la plus longue ligne (colonnes), recalculée par version.
     widest: (u64, usize),
     last_version: u64,
+    /// Première ligne modifiée depuis le dernier rendu (coloration).
+    dirty_from: usize,
+    /// Diagnostics du serveur de langage, triés.
+    marks: Vec<Mark>,
+    completion: Option<Completion>,
+}
+
+/// Diagnostic placé dans le texte (positions en octets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub start: Pos,
+    pub end: Pos,
+    pub severity: Severity,
+    pub message: String,
+}
+
+/// Liste de complétion ouverte.
+struct Completion {
+    items: Vec<CompletionItem>,
+    /// Indices des éléments retenus par le filtre, dans l'ordre affiché.
+    shown: Vec<usize>,
+    selected: usize,
+    /// Première ligne visible de la liste.
+    top: usize,
+    /// Début du mot complété.
+    start: Pos,
 }
 
 impl State {
@@ -385,7 +469,40 @@ impl State {
         }
     }
 
+    /// Refiltre la complétion avec le mot tapé ; la ferme si le curseur a
+    /// quitté le mot ou si plus rien ne correspond.
+    fn filter_completion(&mut self) {
+        let cur = self.cursor;
+        let Some(c) = self.completion.as_ref() else { return };
+        let start = c.start;
+        if cur.line != start.line || cur.column < start.column || self.has_selection() {
+            self.completion = None;
+            return;
+        }
+        let query = self.buf.line(cur.line)[start.column..cur.column].to_string();
+        if query.chars().any(|ch| !is_word_char(ch)) {
+            self.completion = None;
+            return;
+        }
+        let c = self.completion.as_mut().unwrap();
+        let mut scored: Vec<(u32, usize)> =
+            c.items.iter().enumerate().filter_map(|(i, it)| lsp::fuzzy_score(&query, &it.filter).map(|s| (s, i))).collect();
+        scored.sort_by_key(|&(s, i)| (s, i));
+        c.shown = scored.into_iter().map(|(_, i)| i).collect();
+        c.selected = 0;
+        c.top = 0;
+        if c.shown.is_empty() {
+            self.completion = None;
+        }
+    }
+
     // ── Modifications ──
+
+    /// Toute modification du tampon passe par ici (invalide la coloration).
+    fn edit(&mut self, a: Pos, b: Pos, text: &str) -> Pos {
+        self.dirty_from = self.dirty_from.min(a.line.min(b.line));
+        self.buf.replace(a, b, text)
+    }
 
     /// Remplace la sélection par `text`.
     fn insert(&mut self, text: &str, typing: bool) {
@@ -396,7 +513,7 @@ impl State {
             self.buf.undo_boundary();
         }
         let (a, b) = self.selection();
-        let end = self.buf.replace(a, b, text);
+        let end = self.edit(a, b, text);
         self.cursor = end;
         self.anchor = end;
         self.goal = None;
@@ -408,7 +525,7 @@ impl State {
             return;
         }
         self.buf.undo_boundary();
-        self.buf.replace(a, b, "");
+        self.edit(a, b, "");
         let p = a.min(b);
         self.cursor = p;
         self.anchor = p;
@@ -433,9 +550,9 @@ impl State {
         let closes = opens && after.starts_with(['}', ')', ']']);
         self.buf.undo_boundary();
         let (a, b) = self.selection();
-        let caret = self.buf.replace(a, b, &text);
+        let caret = self.edit(a, b, &text);
         if closes {
-            self.buf.replace(caret, caret, &format!("\n{indent}"));
+            self.edit(caret, caret, &format!("\n{indent}"));
         }
         self.cursor = caret;
         self.anchor = caret;
@@ -470,13 +587,13 @@ impl State {
                 if n == 0 {
                     continue;
                 }
-                self.buf.replace(Pos::new(l, 0), Pos::new(l, n), "");
+                self.edit(Pos::new(l, 0), Pos::new(l, n), "");
                 -(n as isize)
             } else {
                 if text.is_empty() {
                     continue;
                 }
-                self.buf.replace(Pos::new(l, 0), Pos::new(l, 0), &" ".repeat(TAB_WIDTH));
+                self.edit(Pos::new(l, 0), Pos::new(l, 0), &" ".repeat(TAB_WIDTH));
                 TAB_WIDTH as isize
             };
             for p in [&mut ca, &mut cc] {
@@ -493,6 +610,7 @@ impl State {
 
     fn undo(&mut self, redo: bool) {
         let p = if redo { self.buf.redo() } else { self.buf.undo() };
+        self.dirty_from = 0;
         if let Some(p) = p {
             self.cursor = p;
             self.anchor = p;
@@ -500,6 +618,45 @@ impl State {
             self.typing = false;
         }
     }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '$' | '@')
+}
+
+/// Ramène `i` sur une frontière de caractère.
+fn floor_char(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Morceaux d'affichage des colonnes `[from, to)` d'une ligne colorée :
+/// (colonne, texte, classe). Les tabulations sont développées.
+fn colored_runs(line: &str, spans: &[Span], from: usize, to: usize) -> Vec<(usize, String, Option<Token>)> {
+    let mut out: Vec<(usize, String, Option<Token>)> = Vec::new();
+    let mut col = 0;
+    let mut si = 0;
+    for (i, c) in line.char_indices() {
+        if col >= to {
+            break;
+        }
+        while si < spans.len() && spans[si].end <= i {
+            si += 1;
+        }
+        let token = spans.get(si).filter(|s| s.start <= i).map(|s| s.token);
+        let next = if c == '\t' { (col / TAB_WIDTH + 1) * TAB_WIDTH } else { col + 1 };
+        if next > from {
+            let piece: String = if c == '\t' { " ".repeat(next - col) } else { c.to_string() };
+            match out.last_mut() {
+                Some(last) if last.2 == token => last.1.push_str(&piece),
+                _ => out.push((col, piece, token)),
+            }
+        }
+        col = next;
+    }
+    out
 }
 
 fn prev_char(s: &str, i: usize) -> usize {
@@ -519,8 +676,13 @@ pub struct CodeEditor {
     pub edited: Signal<()>,
     /// Le curseur a bougé : ligne et colonne (à partir de 1).
     pub cursor_moved: Signal<(usize, usize)>,
+    /// Complétion demandée : caractère déclencheur, ou `None` (Ctrl+Espace,
+    /// frappe d'un mot).
+    pub completion_requested: Signal<Option<char>>,
     weak: RefCell<Weak<CodeEditor>>,
     redraw_pending: Cell<bool>,
+    hl: RefCell<Option<Highlighter>>,
+    trigger_chars: RefCell<Vec<char>>,
 }
 
 impl CodeEditor {
@@ -552,12 +714,18 @@ impl CodeEditor {
                 typing: false,
                 widest: (u64::MAX, 0),
                 last_version: version,
+                dirty_from: 0,
+                marks: Vec::new(),
+                completion: None,
             }),
             blink: Timer::with_interval(CARET_BLINK_MS),
             edited: Signal::new(),
             cursor_moved: Signal::new(),
+            completion_requested: Signal::new(),
             weak: RefCell::new(Weak::new()),
             redraw_pending: Cell::new(false),
+            hl: RefCell::new(None),
+            trigger_chars: RefCell::new(Vec::new()),
         });
         *me.weak.borrow_mut() = Rc::downgrade(&me);
         me.wire();
@@ -594,6 +762,9 @@ impl CodeEditor {
             if let Some(me) = w.upgrade() {
                 me.st.borrow_mut().focused = f;
                 me.st.borrow_mut().drag = Drag::None;
+                if !f {
+                    me.st.borrow_mut().completion = None;
+                }
                 if f {
                     me.restart_blink();
                 } else {
@@ -659,6 +830,11 @@ impl CodeEditor {
         st.typing = false;
     }
 
+    /// Version du texte (augmente à chaque modification).
+    pub fn version(&self) -> u64 {
+        self.st.borrow().buf.version()
+    }
+
     pub fn line_count(&self) -> usize {
         self.st.borrow().buf.line_count()
     }
@@ -685,6 +861,164 @@ impl CodeEditor {
         st.buf.range(a, b)
     }
 
+    // ── Langage : coloration, diagnostics, complétion ──
+
+    /// Grammaire de coloration (`None` : texte brut).
+    pub fn set_grammar(&self, g: Option<Rc<Grammar>>) {
+        *self.hl.borrow_mut() = g.map(Highlighter::new);
+        self.redraw();
+    }
+
+    /// Caractères qui ouvrent la complétion (fournis par le serveur).
+    pub fn set_trigger_chars(&self, chars: Vec<char>) {
+        *self.trigger_chars.borrow_mut() = chars;
+    }
+
+    /// Texte de la ligne `l` (`None` au-delà de la fin).
+    pub fn line_text(&self, l: usize) -> Option<String> {
+        let st = self.st.borrow();
+        (l < st.buf.line_count()).then(|| st.buf.line(l).to_string())
+    }
+
+    /// Position du curseur (octets).
+    pub fn cursor_pos(&self) -> Pos {
+        self.st.borrow().cursor
+    }
+
+    /// Début du mot sous le curseur (lettres, chiffres, `_`, `-`, `$`, `@`).
+    pub fn word_start(&self) -> Pos {
+        let st = self.st.borrow();
+        let c = st.cursor;
+        let line = st.buf.line(c.line);
+        let start = line[..c.column]
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| is_word_char(*ch))
+            .last()
+            .map_or(c.column, |(i, _)| i);
+        Pos::new(c.line, start)
+    }
+
+    pub fn set_marks(&self, marks: Vec<Mark>) {
+        let mut st = self.st.borrow_mut();
+        if st.marks == marks {
+            return;
+        }
+        st.marks = marks;
+        drop(st);
+        self.redraw();
+    }
+
+    /// Diagnostic le plus grave sous le curseur.
+    pub fn mark_at_cursor(&self) -> Option<Mark> {
+        let st = self.st.borrow();
+        let c = st.cursor;
+        st.marks.iter().filter(|m| m.start <= c && c <= m.end.max(m.start)).min_by_key(|m| m.severity).cloned()
+    }
+
+    /// Place le curseur en `p`, le rend visible et donne le focus.
+    pub fn goto(&self, p: Pos) {
+        {
+            let mut st = self.st.borrow_mut();
+            let l = p.line.min(st.buf.line_count().saturating_sub(1));
+            let col = p.column.min(st.line_len(l));
+            let col = floor_char(st.buf.line(l), col);
+            st.set_cursor(Pos::new(l, col), false);
+            st.goal = None;
+            // Centre la ligne si elle est hors de vue.
+            let lh = st.m().line_height;
+            let y = l as f32 * lh;
+            let h = if st.size.1 > 0.0 { st.size.1 } else { 600.0 };
+            if y < st.scroll_y || y + lh > st.scroll_y + h {
+                st.scroll_y = y - h / 2.0;
+            }
+        }
+        self.after_change(true);
+        self.focus();
+    }
+
+    /// Applique des modifications (formatage…) en un seul pas d'annulation.
+    /// Les plages ne doivent pas se chevaucher.
+    pub fn apply_edits(&self, mut edits: Vec<(Pos, Pos, String)>) {
+        if edits.is_empty() {
+            return;
+        }
+        edits.sort_by(|a, b| b.0.cmp(&a.0));
+        {
+            let mut st = self.st.borrow_mut();
+            let cursor = st.cursor;
+            st.buf.undo_boundary();
+            for (a, b, t) in &edits {
+                st.edit(*a, *b, t);
+            }
+            st.buf.undo_boundary();
+            let l = cursor.line.min(st.buf.line_count().saturating_sub(1));
+            let col = floor_char(st.buf.line(l), cursor.column.min(st.line_len(l)));
+            st.set_cursor(Pos::new(l, col), false);
+            st.typing = false;
+            st.completion = None;
+        }
+        self.after_change(true);
+    }
+
+    /// Ouvre la liste de complétion ; `start` : début du mot complété.
+    pub fn show_completion(&self, items: Vec<CompletionItem>, start: Pos) {
+        {
+            let mut st = self.st.borrow_mut();
+            let c = st.cursor;
+            if items.is_empty() || start.line != c.line || start.column > c.column {
+                st.completion = None;
+                return;
+            }
+            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start });
+            st.filter_completion();
+        }
+        self.redraw();
+    }
+
+    pub fn completion_open(&self) -> bool {
+        self.st.borrow().completion.is_some()
+    }
+
+    /// Libellés affichés par la complétion (tests).
+    #[cfg(test)]
+    pub fn completion_labels(&self) -> Vec<String> {
+        let st = self.st.borrow();
+        st.completion.as_ref().map(|c| c.shown.iter().map(|&i| c.items[i].label.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Insère l'élément choisi.
+    fn accept_completion(&self) {
+        let mut st = self.st.borrow_mut();
+        let Some(c) = st.completion.take() else { return };
+        let Some(&i) = c.shown.get(c.selected) else { return };
+        let item = &c.items[i];
+        let cursor = st.cursor;
+        let line = st.buf.line(cursor.line).to_string();
+        let (mut a, mut b) = (c.start, cursor);
+        if let Some(e) = &item.edit {
+            if e.start.0 == cursor.line && e.end.0 == cursor.line {
+                a = Pos::new(cursor.line, lsp::utf16_to_byte(&line, e.start.1).min(cursor.column));
+                b = Pos::new(cursor.line, lsp::utf16_to_byte(&line, e.end.1).max(cursor.column));
+            }
+        }
+        let (text, caret) = if item.snippet { lsp::expand_snippet(&item.insert) } else { (item.insert.clone(), item.insert.len()) };
+        st.buf.undo_boundary();
+        st.edit(a, b, &text);
+        st.buf.undo_boundary();
+        // Curseur à l'emplacement du premier champ du snippet.
+        let before = &text[..caret];
+        let p = match before.rfind('\n') {
+            Some(nl) => Pos::new(a.line + before.matches('\n').count(), before.len() - nl - 1),
+            None => Pos::new(a.line, a.column + before.len()),
+        };
+        st.set_cursor(p, false);
+        st.typing = false;
+        st.goal = None;
+        drop(st);
+        self.after_change(true);
+    }
+
     // ── Entrées ──
 
     fn on_text(&self, text: &str) {
@@ -694,9 +1028,60 @@ impl CodeEditor {
         }
         self.st.borrow_mut().insert(&text, true);
         self.after_change(true);
+        // Complétion : caractère déclencheur, ou début d'un mot.
+        let last = text.chars().last().unwrap();
+        if self.trigger_chars.borrow().contains(&last) {
+            self.completion_requested.emit(&Some(last));
+        } else if !self.completion_open() && text.chars().count() == 1 && is_word_char(last) {
+            let start = self.word_start();
+            if self.cursor_pos().column - start.column == last.len_utf8() {
+                self.completion_requested.emit(&None);
+            }
+        }
     }
 
     fn on_key(&self, k: KeyEvent) {
+        let Modifiers { primary, shift: _, alt: _ } = k.modifiers;
+        if k.key == Key::Space && primary {
+            self.completion_requested.emit(&None);
+            return;
+        }
+        if self.completion_open() && !primary {
+            let mut st = self.st.borrow_mut();
+            let c = st.completion.as_mut().unwrap();
+            let n = c.shown.len();
+            let page = COMPLETION_ROWS - 1;
+            match k.key {
+                Key::Up => c.selected = if c.selected == 0 { n - 1 } else { c.selected - 1 },
+                Key::Down => c.selected = (c.selected + 1) % n,
+                Key::PageUp => c.selected = c.selected.saturating_sub(page),
+                Key::PageDown => c.selected = (c.selected + page).min(n - 1),
+                Key::Escape => st.completion = None,
+                Key::Enter | Key::Tab => {
+                    drop(st);
+                    self.accept_completion();
+                    return;
+                }
+                _ => {
+                    drop(st);
+                    return self.on_key_inner(k);
+                }
+            }
+            if let Some(c) = st.completion.as_mut() {
+                if c.selected < c.top {
+                    c.top = c.selected;
+                } else if c.selected >= c.top + COMPLETION_ROWS {
+                    c.top = c.selected + 1 - COMPLETION_ROWS;
+                }
+            }
+            drop(st);
+            self.redraw();
+            return;
+        }
+        self.on_key_inner(k);
+    }
+
+    fn on_key_inner(&self, k: KeyEvent) {
         let Modifiers { primary, shift, alt: _ } = k.modifiers;
         let mut st = self.st.borrow_mut();
         let mut reveal = true;
@@ -830,6 +1215,9 @@ impl CodeEditor {
 
     fn on_pointer(&self, p: PointerEvent) {
         let mut st = self.st.borrow_mut();
+        if p.phase == PointerPhase::Down {
+            st.completion = None;
+        }
         let in_gutter = p.x < st.gutter_width();
         let in_scrollbar = p.x >= st.size.0 - SCROLLBAR && st.max_scroll_y() > 0.0;
         match p.phase {
@@ -921,6 +1309,9 @@ impl CodeEditor {
     fn after_change(&self, reveal: bool) {
         let changed = {
             let mut st = self.st.borrow_mut();
+            if st.completion.is_some() {
+                st.filter_completion();
+            }
             if reveal {
                 st.reveal_cursor();
             }
@@ -943,6 +1334,12 @@ impl CodeEditor {
     pub fn redraw(&self) {
         if self.redraw_pending.replace(true) {
             return;
+        }
+        let dirty = std::mem::replace(&mut self.st.borrow_mut().dirty_from, usize::MAX);
+        if dirty != usize::MAX {
+            if let Some(h) = self.hl.borrow_mut().as_mut() {
+                h.invalidate_from(dirty);
+            }
         }
         let ops = self.render();
         self.redraw_pending.set(false);
@@ -973,6 +1370,7 @@ impl CodeEditor {
         let col_to = col_from + ((w - text_x) / m.char_width).ceil() as usize + 2;
         let (sa, sb) = st.selection();
         let has_sel = st.has_selection();
+        let mut hl = self.hl.borrow_mut();
 
         for l in first..last {
             let y = l as f32 * lh - st.scroll_y;
@@ -1009,11 +1407,51 @@ impl CodeEditor {
                 g += TAB_WIDTH;
             }
 
-            // Texte visible.
-            let (slice, start) = visible_slice(text, col_from, col_to);
-            if !slice.trim_end().is_empty() {
-                let x = text_x + start as f32 * m.char_width - st.scroll_x;
-                ops.push(DrawOp::Text { x, y, text: slice, color: pal.text, bold: false, italic: false });
+            // Texte visible, coloré par la grammaire du langage.
+            match hl.as_mut() {
+                Some(h) => {
+                    let spans = h.line(l, |i| st.buf.line(i));
+                    for (col, piece, token) in colored_runs(text, &spans, col_from, col_to) {
+                        if piece.trim_end().is_empty() {
+                            continue;
+                        }
+                        let x = text_x + col as f32 * m.char_width - st.scroll_x;
+                        let color = token.map_or(pal.text, |t| pal.tokens[token_index(t)]);
+                        ops.push(DrawOp::Text { x, y, text: piece, color, bold: false, italic: false });
+                    }
+                }
+                None => {
+                    let (slice, start) = visible_slice(text, col_from, col_to);
+                    if !slice.trim_end().is_empty() {
+                        let x = text_x + start as f32 * m.char_width - st.scroll_x;
+                        ops.push(DrawOp::Text { x, y, text: slice, color: pal.text, bold: false, italic: false });
+                    }
+                }
+            }
+
+            // Diagnostics : soulignés ondulés.
+            for mk in st.marks.iter().filter(|mk| mk.start.line <= l && l <= mk.end.line && mk.severity != Severity::Hint) {
+                let c0 = if l == mk.start.line { display_col(text, mk.start.column) } else { 0 };
+                let mut c1 = if l == mk.end.line { display_col(text, mk.end.column) } else { display_col(text, usize::MAX) };
+                if c1 <= c0 {
+                    c1 = c0 + 1;
+                }
+                let color = match mk.severity {
+                    Severity::Error => pal.error,
+                    Severity::Warning => pal.warning,
+                    _ => pal.info,
+                };
+                let x0 = (text_x + c0 as f32 * m.char_width - st.scroll_x).max(gutter);
+                let x1 = text_x + c1 as f32 * m.char_width - st.scroll_x;
+                let base = y + lh - 3.0;
+                let mut x = x0;
+                let mut k = 0;
+                while x < x1 {
+                    let dy = [0.0, 1.0, 2.0, 1.0][k % 4];
+                    ops.push(DrawOp::Rect { x, y: base - dy, width: 2.0, height: 1.0, color });
+                    x += 2.0;
+                    k += 1;
+                }
             }
         }
 
@@ -1041,6 +1479,38 @@ impl CodeEditor {
         if st.max_scroll_y() > 0.0 {
             let (top, height) = thumb(&st);
             ops.push(DrawOp::Rect { x: w - SCROLLBAR + 3.0, y: top, width: SCROLLBAR - 6.0, height, color: pal.scrollbar });
+        }
+
+        // Liste de complétion, sous le mot (au-dessus s'il n'y a pas la place).
+        if let Some(c) = &st.completion {
+            let rows = c.shown.len().min(COMPLETION_ROWS);
+            let labels = c.shown.iter().map(|&i| &c.items[i]);
+            let label_w = labels.clone().map(|it| it.label.chars().count()).max().unwrap_or(0).clamp(12, 48);
+            let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
+            let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
+            let pw = cols as f32 * m.char_width;
+            let ph = rows as f32 * lh + 4.0;
+            let line_text = st.buf.line(c.start.line);
+            let mut px = text_x + display_col(line_text, c.start.column) as f32 * m.char_width - st.scroll_x - m.char_width;
+            px = px.min(w - pw - SCROLLBAR).max(gutter);
+            let below = (c.start.line + 1) as f32 * lh - st.scroll_y;
+            let py = if below + ph > h && below - lh - ph >= 0.0 { below - lh - ph } else { below };
+            ops.push(DrawOp::Rect { x: px - 1.0, y: py - 1.0, width: pw + 2.0, height: ph + 2.0, color: pal.popup_border });
+            ops.push(DrawOp::Rect { x: px, y: py, width: pw, height: ph, color: pal.popup });
+            for (r, &i) in c.shown.iter().skip(c.top).take(rows).enumerate() {
+                let it = &c.items[i];
+                let ry = py + 2.0 + r as f32 * lh;
+                if c.top + r == c.selected {
+                    ops.push(DrawOp::Rect { x: px, y: ry, width: pw, height: lh, color: pal.popup_selected });
+                }
+                let label: String = it.label.chars().take(label_w).collect();
+                ops.push(DrawOp::Text { x: px + m.char_width * 0.5, y: ry, text: label, color: pal.text, bold: false, italic: false });
+                if detail_w > 0 && !it.detail.is_empty() {
+                    let d: String = it.detail.chars().take(detail_w).collect();
+                    let dx = px + pw - (d.chars().count() as f32 + 0.5) * m.char_width;
+                    ops.push(DrawOp::Text { x: dx, y: ry, text: d, color: pal.dim, bold: false, italic: false });
+                }
+            }
         }
         ops
     }
@@ -1076,6 +1546,119 @@ mod tests {
     }
     fn shift(k: Key) -> K {
         K { key: k, modifiers: Modifiers { shift: true, ..Default::default() } }
+    }
+
+    fn texts(ops: &[DrawOp]) -> Vec<(String, Color)> {
+        ops.iter()
+            .filter_map(|o| match o {
+                DrawOp::Text { text, color, .. } => Some((text.clone(), *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn item(label: &str) -> CompletionItem {
+        lsp::parse_completion(&serde_json::json!([{ "label": label }])).remove(0)
+    }
+
+    #[test]
+    fn grammar_colors_text_and_follows_edits() {
+        let (_app, b) = headless_app();
+        let g = Grammar::parse(r#"{"states":{"root":[{"match":"/\\*","token":"comment","push":"c"},{"match":"[a-z]+","token":"keyword"}],"c":[{"match":"\\*/","token":"comment","pop":true},{"match":"[^*]+|\\*","token":"comment"}]}}"#).unwrap();
+        let ed = CodeEditor::new("abc 1\nxyz\n");
+        ed.set_grammar(Some(Rc::new(g)));
+        let pal = ed.st.borrow().palette;
+        let kw = pal.tokens[token_index(Token::Keyword)];
+        let comment = pal.tokens[token_index(Token::Comment)];
+        let t = texts(&ed.render());
+        assert!(t.contains(&("abc".to_string(), kw)), "{t:?}");
+        assert!(t.contains(&(" 1".to_string(), pal.text)), "{t:?}");
+
+        // Un commentaire ouvert sur la ligne 1 recolore la ligne 2.
+        let id = ed.canvas.widget_id();
+        b.fire(UiEvent::TextInput(id, "/* ".into()));
+        ed.redraw();
+        let t = texts(&ed.render());
+        assert!(t.contains(&("xyz".to_string(), comment)), "{t:?}");
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Char('z'))));
+        ed.redraw();
+        let t = texts(&ed.render());
+        assert!(t.contains(&("xyz".to_string(), kw)), "{t:?}");
+    }
+
+    #[test]
+    fn diagnostics_draw_squiggles_and_reach_the_cursor() {
+        let (_app, _b) = headless_app();
+        let ed = CodeEditor::new("{ \"a\": 1, }\n");
+        let before = ed.render().len();
+        ed.set_marks(vec![Mark { start: Pos::new(0, 9), end: Pos::new(0, 10), severity: Severity::Error, message: "Virgule en trop".into() }]);
+        let err = ed.st.borrow().palette.error;
+        let ops = ed.render();
+        assert!(ops.len() > before);
+        assert!(ops.iter().any(|o| matches!(o, DrawOp::Rect { color, height, .. } if *color == err && *height == 1.0)));
+        assert!(ed.mark_at_cursor().is_none());
+        ed.goto(Pos::new(0, 9));
+        assert_eq!(ed.mark_at_cursor().unwrap().message, "Virgule en trop");
+    }
+
+    #[test]
+    fn completion_filters_navigates_and_inserts() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("a { co }\n");
+        let id = ed.canvas.widget_id();
+        ed.set_trigger_chars(vec![':']);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let a2 = asked.clone();
+        ed.completion_requested.connect(move |c| a2.borrow_mut().push(*c));
+
+        ed.goto(Pos::new(0, 6)); // après « co »
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Space)));
+        assert_eq!(*asked.borrow(), vec![None]);
+        let mut snippet = item("color");
+        snippet.insert = "color: $1;".into();
+        snippet.snippet = true;
+        ed.show_completion(vec![item("content"), snippet, item("cursor"), item("align-content")], ed.word_start());
+        assert_eq!(ed.completion_labels(), vec!["content", "color", "align-content", "cursor"]);
+
+        // La frappe filtre la liste.
+        b.fire(UiEvent::TextInput(id, "l".into()));
+        assert_eq!(ed.completion_labels(), vec!["color"]);
+        b.fire(UiEvent::KeyPressed(id, key(Key::Backspace)));
+        assert_eq!(ed.completion_labels().len(), 4);
+        b.fire(UiEvent::KeyPressed(id, key(Key::Down)));
+        assert!(texts(&ed.render()).iter().any(|(t, _)| t == "color"));
+        b.fire(UiEvent::KeyPressed(id, key(Key::Enter)));
+        assert!(!ed.completion_open());
+        assert_eq!(ed.contents(), "a { color: ; }\n");
+        assert_eq!(ed.cursor_pos(), Pos::new(0, 11), "curseur sur le champ du snippet");
+
+        // Échap ferme ; un caractère déclencheur redemande.
+        ed.show_completion(vec![item("x")], ed.word_start());
+        b.fire(UiEvent::KeyPressed(id, key(Key::Escape)));
+        assert!(!ed.completion_open());
+        b.fire(UiEvent::TextInput(id, ":".into()));
+        assert_eq!(asked.borrow().last(), Some(&Some(':')));
+        // Quitter la ligne ferme la liste.
+        ed.show_completion(vec![item("x")], ed.word_start());
+        b.fire(UiEvent::KeyPressed(id, key(Key::Up)));
+        assert!(ed.completion_open(), "↑ navigue dans la liste");
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Home)));
+        assert!(!ed.completion_open());
+    }
+
+    #[test]
+    fn edits_apply_as_one_undo_step() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("{\"a\":1,\n\"b\":2}\n");
+        let id = ed.canvas.widget_id();
+        ed.apply_edits(vec![
+            (Pos::new(0, 1), Pos::new(0, 1), "\n    ".into()),
+            (Pos::new(0, 5), Pos::new(0, 5), " ".into()),
+            (Pos::new(1, 0), Pos::new(1, 0), "    ".into()),
+        ]);
+        assert_eq!(ed.contents(), "{\n    \"a\": 1,\n    \"b\":2}\n");
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Char('z'))));
+        assert_eq!(ed.contents(), "{\"a\":1,\n\"b\":2}\n");
     }
 
     #[test]

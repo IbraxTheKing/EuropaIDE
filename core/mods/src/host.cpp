@@ -456,12 +456,19 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
 
     void emit_servers() {
         Json list = Json::array();
+        std::vector<std::shared_ptr<LspSession>> sessions;
         {
             std::lock_guard lock(mutex);
             for (const auto& s : servers) {
                 std::string state = s.failed ? "failed" : s.ready ? "running" : s.session ? "starting" : "idle";
                 list.push_back({{"id", s.spec.id}, {"mod", mods[s.mod].manifest.id}, {"languages", s.spec.languages}, {"state", state}});
+                sessions.push_back(s.ready ? s.session : nullptr);
             }
+        }
+        // Capacites annoncees par le serveur (caracteres de completion, formatage...),
+        // lues hors du verrou de l'hote.
+        for (std::size_t i = 0; i < sessions.size(); ++i) {
+            if (sessions[i]) list[i]["capabilities"] = sessions[i]->capabilities();
         }
         emit(Json{{"type", "languageServers"}, {"servers", std::move(list)}});
     }
