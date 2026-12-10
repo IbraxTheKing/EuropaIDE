@@ -27,7 +27,7 @@ TEST_CASE("corps de requete et configuration curl", "[ai]") {
     CHECK(body["messages"][1]["content"] == "Bonjour \"toi\"\nsuite");
     CHECK(body["model"] == "m");
 
-    const auto c = curl_config("http://h/v1/chat/completions", "sk-1", body);
+    const auto c = curl_config("http://h/v1/chat/completions", "sk-1", std::make_optional<Json>(body));
     CHECK(c.find("url = \"http://h/v1/chat/completions\"") != std::string::npos);
     CHECK(c.find("Authorization: Bearer sk-1") != std::string::npos);
     CHECK(c.find('\\') != std::string::npos);  // guillemets du JSON echappes
