@@ -24,6 +24,13 @@ int main() {
         if (cmd == "test.crash") std::exit(3);
         throw eu::rpc::RpcException(1, "commande non geree : " + cmd);
     });
+    // Debogueur de test : l'adaptateur est donne par les parametres du Mod.
+    p.on_request("debug/resolve", [&](const eu::Json& params) -> eu::rpc::Result {
+        return eu::Json{{"adapter", {{"command", init["settings"].value("dap", std::string())}}},
+                        {"request", "launch"},
+                        {"name", "test"},
+                        {"arguments", {{"program", params.value("path", std::string())}}}};
+    });
     p.on_notification("view/action", [&](const eu::Json& params) { p.notify("output/append", {{"text", params.dump()}}); });
     p.on_notification("workspace/didSave", [&](const eu::Json& params) {
         p.notify("status/set", {{"id", "saved"}, {"text", params.value("path", std::string())}});

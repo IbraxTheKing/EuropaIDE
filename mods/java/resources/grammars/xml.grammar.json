@@ -1,0 +1,23 @@
+{
+  "states": {
+    "root": [
+      { "match": "<!--", "token": "comment", "push": "comment" },
+      { "match": "<!\\[CDATA\\[", "token": "string", "push": "cdata" },
+      { "match": "(<\\??/?)([\\w:.-]+)", "tokens": ["punctuation", "tag"], "push": "tag" },
+      { "match": "&[\\w#]+;", "token": "constant" }
+    ],
+    "tag": [
+      { "match": "\\??/?>", "token": "punctuation", "pop": true },
+      { "match": "([\\w:.-]+)(\\s*)(=)", "tokens": ["attribute", null, "operator"] },
+      { "match": "\"[^\"]*\"?|'[^']*'?", "token": "string" }
+    ],
+    "comment": [
+      { "match": "-->", "token": "comment", "pop": true },
+      { "match": "[^-]+|-", "token": "comment" }
+    ],
+    "cdata": [
+      { "match": "\\]\\]>", "token": "string", "pop": true },
+      { "match": "[^\\]]+|\\]", "token": "string" }
+    ]
+  }
+}
