@@ -31,7 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Le contexte runner n'existe pas au niveau du job : chemins fixes ici.
+      - name: Environnement MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      # Apres l'environnement MSVC, qui impose son propre VCPKG_ROOT (celui de
+      # Visual Studio). Le contexte runner n'existe pas au niveau du job.
       - name: Chemins vcpkg
         shell: bash
         run: |
@@ -47,10 +52,6 @@ jobs:
       - name: Clang 19 (Linux)
         if: matrix.preset == 'linux-clang'
         run: sudo apt-get update && sudo apt-get install -y clang-19
-
-      - name: Environnement MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
 
       - name: vcpkg
         shell: bash
