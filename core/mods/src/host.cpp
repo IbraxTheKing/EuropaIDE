@@ -824,7 +824,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         spec.program = path_from_utf8(adapter.value("command", std::string()));
         for (const auto& a : adapter.value("args", Json::array())) spec.args.push_back(a.get<std::string>());
         spec.cwd = adapter.contains("cwd") ? path_from_utf8(adapter.value("cwd", std::string())) : config.workspace;
-        for (const auto& [k, v] : adapter.value("env", Json::object()).items()) spec.env.emplace_back(k, v.get<std::string>());
+        const Json env = adapter.value("env", Json::object());
+        for (const auto& [k, v] : env.items()) spec.env.emplace_back(k, v.get<std::string>());
         if (spec.program.empty()) return fail("le Mod n'a pas donné d'adaptateur de débogage");
 
         std::uint64_t generation;

@@ -313,9 +313,12 @@ TEST_CASE("extraction d'un projet et generation sur disque") {
     CHECK(report.created == std::vector<std::string>{"src/main/java/com/acme/boutique/compta/Facture.java"});
     CHECK(report.updated == std::vector<std::string>{"src/main/java/com/acme/boutique/Commande.java"});
     CHECK(report.skipped.size() == 1);  // Commande.Ligne : imbriquee
-    std::ifstream in(d / "src/main/java/com/acme/boutique/compta/Facture.java");
     std::stringstream s;
-    s << in.rdbuf();
+    {
+        // Ferme avant remove_all (Windows refuse de supprimer un fichier ouvert).
+        std::ifstream in(d / "src/main/java/com/acme/boutique/compta/Facture.java");
+        s << in.rdbuf();
+    }
     CHECK(s.str().find("import com.acme.boutique.Commande;") != std::string::npos);
     CHECK(s.str().find("private Commande commande;") != std::string::npos);
     // Deuxieme generation : plus rien a changer.
