@@ -26,6 +26,7 @@
 #include "build_tools.hpp"
 #include "codegen.hpp"
 #include "dap_bridge.hpp"
+#include "generate.hpp"
 #include "europa/base/path.hpp"
 #include "europa/modsdk/mod.hpp"
 #include "europa/process/process.hpp"
@@ -78,6 +79,10 @@ bool same_path(const fs::path& a, const fs::path& b) {
         return s;
     };
     return norm(a) == norm(b);
+}
+
+Language language_of_path(const std::string& path) {
+    return path.ends_with(".kt") || path.ends_with(".kts") ? Language::Kotlin : Language::Java;
 }
 
 class JavaMod {
@@ -526,6 +531,42 @@ public:
         if (fs::exists(file)) throw std::runtime_error(eu::path_to_utf8(file.filename()) + " existe déjà");
         write_file(file, type_source(lang, q->package, q->name, kind));
         return file;
+    }
+
+    // Test d'une classe (cree avec JUnit 5 au besoin) ou classe d'un test.
+    std::pair<fs::path, bool> test_for(const fs::path& file, std::string text) {
+        namespace gen = eu::javamod::gen;
+        const Language lang = language_of_path(eu::path_to_utf8(file));
+        if (gen::is_test_file(file)) {
+            // Classe testee : src/test/x/a/BTest.java -> src/main/x/a/B.java.
+            const auto root = source_root_of(file);
+            auto stem = eu::path_to_utf8(file.stem());
+            if (stem.ends_with("Tests")) stem.resize(stem.size() - 5);
+            else if (stem.ends_with("Test")) stem.resize(stem.size() - 4);
+            fs::path main_root = root.parent_path().filename() == "test" ? root.parent_path().parent_path() / "main" / root.filename() : root;
+            const auto candidate = main_root / file.lexically_relative(root).parent_path() / (stem + eu::path_to_utf8(file.extension()));
+            if (!fs::exists(candidate)) throw std::runtime_error("classe testée introuvable : " + eu::path_to_utf8(candidate.filename()));
+            return {candidate, false};
+        }
+        const auto test = gen::test_path_for(file);
+        if (test.empty()) throw std::runtime_error("le fichier n'est pas dans un dossier de sources (src/main/java…)");
+        if (fs::exists(test)) return {test, false};
+        if (text.empty()) text = read_file(file);
+        write_file(test, gen::test_source(lang, package_for(test), eu::path_to_utf8(file.stem()), gen::testable_methods(text, lang)));
+        // JUnit 5 dans le module (dossier qui contient src/).
+        for (fs::path dir = source_root_of(file); !dir.empty() && dir != dir.parent_path(); dir = dir.parent_path()) {
+            if (fs::exists(dir / "pom.xml")) {
+                if (auto pom = gen::add_junit_to_pom(read_file(dir / "pom.xml"))) write_file(dir / "pom.xml", *pom);
+                break;
+            }
+            const bool kts = fs::exists(dir / "build.gradle.kts");
+            if (kts || fs::exists(dir / "build.gradle")) {
+                const auto build = dir / (kts ? "build.gradle.kts" : "build.gradle");
+                if (auto g = gen::add_junit_to_gradle(read_file(build), kts)) write_file(build, *g);
+                break;
+            }
+        }
+        return {test, true};
     }
 
     // Package le plus court qui contient des sources dans le module.
@@ -995,6 +1036,44 @@ int main(int argc, char** argv) {
     // [path] -> {content} : contenu initial d'un nouveau fichier .java/.kt.
     mod.command("java.fileTemplate", [&](const Json& args) {
         return Json{{"content", new_file_template(eu::path_from_utf8(arg_string(args, 0, "path")))}};
+    });
+    // [{path, text, line}] -> {name, qualified, language, kinds: [{id, label, fields: [{name, label, checked}]}]} ou null.
+    mod.command("java.classInfo", [&](const Json& args) {
+        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        const auto lang = language_of_path(a.value("path", std::string()));
+        const auto info = eu::javamod::gen::class_info(a.value("text", std::string()), lang, a.value("line", 0));
+        if (!info) return Json();
+        Json kinds = Json::array();
+        for (const auto& k : info->kinds) {
+            Json fields = Json::array();
+            for (const auto& f : k.fields) fields.push_back({{"name", f.name}, {"label", f.label}, {"checked", f.checked}});
+            kinds.push_back({{"id", k.id}, {"label", k.label}, {"fields", fields}});
+        }
+        return Json{{"name", info->name}, {"qualified", info->qualified}, {"language", lang == Language::Kotlin ? "kotlin" : "java"}, {"kinds", kinds}};
+    });
+    // [{path, text, line, kind, fields}] -> {edits: [{line, column, remove, text}], cursorLine, error}
+    mod.command("java.generate", [&](const Json& args) {
+        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        std::vector<std::string> fields;
+        if (a.contains("fields") && a["fields"].is_array()) {
+            for (const auto& f : a["fields"]) {
+                if (f.is_string()) fields.push_back(f.get<std::string>());
+            }
+        }
+        const auto r = eu::javamod::gen::generate(a.value("text", std::string()), language_of_path(a.value("path", std::string())), a.value("line", 0),
+                                                  a.value("kind", std::string()), fields);
+        Json edits = Json::array();
+        for (const auto& i : r.insertions) edits.push_back({{"line", i.line}, {"column", i.column}, {"remove", i.remove}, {"text", i.text}});
+        return Json{{"edits", edits}, {"cursorLine", r.cursor_line}, {"error", r.error}};
+    });
+    // [{path, text}] -> {path, created} : ouvre (ou cree) le test de la classe,
+    // ou la classe testee depuis un test.
+    mod.command("java.createTest", [&](const Json& args) {
+        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        const auto file = eu::path_from_utf8(a.value("path", arg_string(args, 0)));
+        auto [target, created] = java.test_for(file, a.value("text", std::string()));
+        mod.open_file(target, created ? 1 : 0);
+        return Json{{"path", eu::path_to_utf8(target)}, {"created", created}};
     });
     mod.command("uml.openProject", [&](const Json& args) {
         const auto dir = arg_string(args, 0, "dir");

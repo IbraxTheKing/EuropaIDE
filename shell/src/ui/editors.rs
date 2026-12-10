@@ -80,6 +80,12 @@ pub struct Editors {
     pub editor_key: Signal<KeyEvent>,
     /// Commande du menu contextuel de l'éditeur (id d'action du workbench).
     pub context_command: Signal<String>,
+    /// Pointeur immobile sur un mot (documentation au survol).
+    pub hover_requested: Signal<(PathBuf, Pos)>,
+    /// Ctrl+Espace : menu « Générer ».
+    pub generate_requested: Signal<PathBuf>,
+    /// Éléments cochés dans une liste de `CodeEditor::show_checklist`.
+    pub choices_checked: Signal<(PathBuf, Vec<usize>)>,
 }
 
 impl Editors {
@@ -105,6 +111,9 @@ impl Editors {
             choice_made: Signal::new(),
             editor_key: Signal::new(),
             context_command: Signal::new(),
+            hover_requested: Signal::new(),
+            generate_requested: Signal::new(),
+            choices_checked: Signal::new(),
         });
 
         let w = Rc::downgrade(&me);
@@ -242,6 +251,30 @@ impl Editors {
             let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
             if let Some(p) = me.path_of_editor(&e) {
                 me.choice_made.emit(&(p, *i));
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.choices_checked.connect(move |v| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.choices_checked.emit(&(p, v.clone()));
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.hover_requested.connect(move |pos| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.hover_requested.emit(&(p, *pos));
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.generate_requested.connect(move |_| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.generate_requested.emit(&p);
             }
         });
         let w = Rc::downgrade(self);

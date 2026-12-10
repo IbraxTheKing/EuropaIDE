@@ -394,11 +394,13 @@ struct JavaParser {
         if (k >= t.size() || t[k].kind != K::Ident) return k;
         c.name = outer.empty() ? t[k].text : outer + "." + t[k].text;
         ++k;
+        c.decl_offset = t[i].off;
         if (is(t, k, "<")) k = match(t, k) + 1;
         if (kw == "record" && is(t, k, "(")) {
+            c.primary_constructor = true;
             const std::size_t close = match(t, k);
             for (auto [b, e] : split_commas(t, k + 1, close)) {
-                if (e > b && t[e - 1].kind == K::Ident) c.attributes.push_back({t[e - 1].text, join(t, b, e - 1), '-', false, true});
+                if (e > b && t[e - 1].kind == K::Ident) c.attributes.push_back({t[e - 1].text, join(t, b, e - 1), '-', false, true, true});
             }
             k = close + 1;
         }
@@ -428,6 +430,8 @@ struct JavaParser {
         flush(k);
         if (k >= t.size() || !is(t, k, "{")) return k;
         const std::size_t close = match(t, k);
+        c.body_open = t[k].off;
+        c.body_close = close < t.size() ? t[close].off : std::string::npos;
         parse_members(c, k + 1, close);
         out.push_back(std::move(c));
         return close + 1;
@@ -659,8 +663,8 @@ struct KotlinParser {
             return k;  // expression object : ignoree
         }
         c.name = outer.empty() ? name : outer + "." + name;
+        c.decl_offset = t[i].off;
         if (is(t, k, "<")) k = match(t, k) + 1;
-        // Modificateurs du constructeur principal.
         // Modificateurs du constructeur principal, sur la ligne de la declaration.
         const int decl_line = t[i].line;
         while (k < t.size() && t[k].line == decl_line &&
@@ -669,6 +673,7 @@ struct KotlinParser {
         }
         if (is(t, k, "constructor")) ++k;
         if (is(t, k, "(") && t[k].line == t[i].line) {
+            c.primary_constructor = true;
             const std::size_t close = match(t, k);
             for (auto [pb, pe] : split_commas(t, k + 1, close)) {
                 std::vector<std::string> pmods;
@@ -681,7 +686,7 @@ struct KotlinParser {
                 const bool is_val = t[j].text == "val";
                 ++j;
                 if (j >= pe || t[j].kind != K::Ident) continue;
-                Attribute a{t[j].text, "", visibility(pmods), false, is_val};
+                Attribute a{t[j].text, "", visibility(pmods), false, is_val, true};
                 if (is(t, j + 1, ":")) a.type = join(t, j + 2, type_end(j + 2, pe));
                 c.attributes.push_back(std::move(a));
             }
@@ -728,8 +733,11 @@ struct KotlinParser {
         }
         while (is(t, k, "where")) k = skip_line(k, t.size());
         std::size_t next = k;
+        if (k > 0 && k - 1 < t.size()) c.header_end = t[k - 1].off + t[k - 1].text.size();
         if (is(t, k, "{")) {
             const std::size_t close = match(t, k);
+            c.body_open = t[k].off;
+            c.body_close = close < t.size() ? t[close].off : std::string::npos;
             if (companion && owner) {
                 parse_members(*owner, k + 1, close, true);
                 return close + 1;

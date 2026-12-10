@@ -28,6 +28,7 @@ struct Attribute {
     char visibility = '+';  // + public, - private, # protected, ~ package
     bool is_static = false;
     bool is_final = false;
+    bool in_constructor = false;  // composant de record ou propriete du constructeur principal Kotlin
 };
 
 struct Operation {
@@ -52,6 +53,13 @@ struct Class {
     std::vector<std::string> literals;    // valeurs d'un enum
     std::string file;                     // chemin relatif a l'espace de travail
     double x = 0, y = 0;                  // position dans le diagramme
+    // Position dans la source lue (generation de membres) : debut de la
+    // declaration, accolades du corps (npos si absent), fin de l'en-tete.
+    std::size_t decl_offset = std::string::npos;
+    std::size_t body_open = std::string::npos;
+    std::size_t body_close = std::string::npos;
+    std::size_t header_end = std::string::npos;
+    bool primary_constructor = false;  // Kotlin : class A(val x: Int)
 
     [[nodiscard]] std::string qualified() const { return package.empty() ? name : package + "." + name; }
 };
