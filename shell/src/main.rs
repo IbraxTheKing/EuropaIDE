@@ -43,7 +43,7 @@ fn main() -> ExitCode {
 
     let mut paths = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from);
     let root = paths.next().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let root = root.canonicalize().unwrap_or(root);
+    let root = workspace::canonical(&root);
     if !root.is_dir() {
         eprintln!("{} n'est pas un dossier", root.display());
         return ExitCode::from(2);

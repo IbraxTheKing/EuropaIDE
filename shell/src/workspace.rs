@@ -316,3 +316,31 @@ mod tests {
         assert!(read_text(&p).is_err());
     }
 }
+
+/// Chemin canonique sans le préfixe `\\?\` que Windows ajoute
+/// (`C:\x` plutôt que `\\?\C:\x`) : plus lisible, et accepté par tous les
+/// programmes. Les chemins réseau `\\?\UNC\…` sont gardés tels quels.
+pub fn canonical(p: &Path) -> PathBuf {
+    let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    strip_verbatim(c)
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let stripped = match p.to_string_lossy().strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") && rest.as_bytes().get(1) == Some(&b':') => Some(PathBuf::from(rest)),
+        _ => None,
+    };
+    stripped.unwrap_or(p)
+}
+
+#[cfg(test)]
+mod canonical_tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\C:\Users\ib\x")), PathBuf::from(r"C:\Users\ib\x"));
+        assert_eq!(strip_verbatim(PathBuf::from(r"\\?\UNC\srv\x")), PathBuf::from(r"\\?\UNC\srv\x"));
+        assert_eq!(strip_verbatim(PathBuf::from("/home/x")), PathBuf::from("/home/x"));
+    }
+}
