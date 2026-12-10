@@ -25,7 +25,7 @@ corrosion_import_crate(MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml CRAT
 # Corrosion ne suit pas les dependances transitives des bibliotheques
 # statiques : on les liste dans l'ordre de liaison (du haut vers le bas).
 corrosion_link_libraries(europa-shell
-  europa::capi europa::events europa::async europa::base)
+  europa::capi europa::text europa::events europa::async europa::base)
 
 # Windows : la DLL d'amorcage du Windows App Runtime doit etre a cote de l'exe
 # (europa-shell est une cible importee : la commande s'accroche a la cible cargo).
@@ -46,8 +46,22 @@ endif()
 if(EUROPA_BUILD_TESTS)
   add_test(NAME shell.selftest COMMAND $<TARGET_FILE:europa-shell> --selftest)
   # Tests Rust du shell (sans affichage : backend NativeUI enregistreur).
+  # build.rs lie le Core quand EUROPA_CORE_LINK est defini (dossiers des
+  # bibliotheques statiques, dans l'ordre de liaison).
+  # Core instrumente : runtimes des sanitizers, et bibliotheques par defaut
+  # de l'editeur de liens (comme Corrosion) sans quoi gcc ne les ajoute pas.
+  set(_europa_link_args "")
+  set(_europa_rustflags "")
+  if(EUROPA_SANITIZERS AND NOT MSVC)
+    set(_europa_link_args "-fsanitize=${_europa_san}")
+    set(_europa_rustflags "-Cdefault-linker-libraries=yes")
+  endif()
   add_test(NAME shell.unit
-    COMMAND ${Rust_CARGO_CACHED} test --quiet
+    COMMAND ${CMAKE_COMMAND} -E env
+            "EUROPA_CORE_LINK_ARGS=${_europa_link_args}"
+            "RUSTFLAGS=${_europa_rustflags}"
+            "EUROPA_CORE_LINK=$<TARGET_FILE:europa_capi>|$<TARGET_FILE:europa_text>|$<TARGET_FILE:europa_events>|$<TARGET_FILE:europa_async>|$<TARGET_FILE:europa_base>"
+            ${Rust_CARGO_CACHED} test --quiet
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml
             --target-dir ${CMAKE_CURRENT_BINARY_DIR}/cargo-test)
 endif()

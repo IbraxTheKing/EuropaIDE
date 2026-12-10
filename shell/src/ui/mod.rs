@@ -18,6 +18,7 @@
 //! `GtkPaned`/`NSSplitView`/grille WinUI, onglets `AdwTabBar`/`TabView`,
 //! menus selon la convention de la plateforme.
 
+mod code_editor;
 mod editors;
 mod panel;
 mod sidebar;
@@ -125,6 +126,12 @@ impl Workbench {
         self.editors.changed.connect(move |_| {
             if let Some(me) = me.upgrade() {
                 me.refresh_status();
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.editors.cursor_moved.connect(move |pos| {
+            if let Some(me) = me.upgrade() {
+                me.status.set_position(*pos);
             }
         });
         let me = Rc::downgrade(self);
@@ -276,6 +283,7 @@ pub struct StatusBar {
     root: HBoxLayout,
     branch: Label,
     message: Label,
+    position: Label,
     language: Label,
     encoding: Label,
     eol: Label,
@@ -297,6 +305,7 @@ impl StatusBar {
         let branch = Label::styled("", TextStyle::Caption);
         let message = Label::styled("", TextStyle::Caption);
         message.set_tone(Tone::Dim);
+        let position = Label::styled("", TextStyle::Caption);
         let language = Label::styled("", TextStyle::Caption);
         let encoding = Label::styled("UTF-8", TextStyle::Caption);
         let eol = Label::styled("", TextStyle::Caption);
@@ -308,10 +317,10 @@ impl StatusBar {
         root.add_widget(&left);
         root.add_widget(&message);
         root.add_stretch();
-        for l in [&language, &encoding, &eol, &core] {
+        for l in [&position, &language, &encoding, &eol, &core] {
             root.add_widget(l);
         }
-        Self { root, branch, message, language, encoding, eol, core }
+        Self { root, branch, message, position, language, encoding, eol, core }
     }
 
     fn update(&self, branch: Option<&str>, doc: Option<&DocInfo>, core: &str) {
@@ -330,6 +339,14 @@ impl StatusBar {
             }
         }
         self.core.set_text(format!("Core {core}"));
+    }
+
+    /// Position du curseur (ligne, colonne), masquée sans éditeur.
+    pub fn set_position(&self, pos: Option<(usize, usize)>) {
+        match pos {
+            Some((l, c)) => self.position.set_text(format!("Ligne {l}, colonne {c}")),
+            None => self.position.set_text(""),
+        }
     }
 
     pub fn set_message(&self, m: &str) {
