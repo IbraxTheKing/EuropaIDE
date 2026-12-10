@@ -27,6 +27,16 @@ corrosion_import_crate(MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml CRAT
 corrosion_link_libraries(europa-shell
   europa::capi europa::events europa::async europa::base)
 
+# Windows : la DLL d'amorcage du Windows App Runtime doit etre a cote de l'exe
+# (europa-shell est une cible importee : la commande s'accroche a la cible cargo).
+if(WIN32)
+  add_custom_command(TARGET _cargo-build_europa-shell POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -DSEARCH_DIR=${CMAKE_BINARY_DIR}/cargo
+            -DDEST_DIR=$<TARGET_FILE_DIR:europa-shell>
+            -P ${PROJECT_SOURCE_DIR}/cmake/EuropaCopyWinAppSdkBootstrap.cmake
+    VERBATIM)
+endif()
+
 # Le Core instrumente par les sanitizers doit etre lie avec leurs runtimes.
 if(EUROPA_SANITIZERS AND NOT MSVC)
   list(JOIN EUROPA_SANITIZERS "," _europa_san)
