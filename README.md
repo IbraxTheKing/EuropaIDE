@@ -15,7 +15,8 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `core/base` | `Error`, `Expected<T>`, `Json`, `Version` (semver), journal | testé |
 | `core/async` | pool de threads, `Strand`, `Task<T>` (coroutines), exécuteur UI | testé |
 | `core/events` | Event System : bus typé + événements JSON nommés | testé |
-| `core/capi` | API C du Core, appelée par le shell Rust | minimale |
+| `core/text` | tampon de texte des éditeurs : lignes UTF-8, annuler/rétablir, état enregistré | testé |
+| `core/capi` | API C du Core, appelée par le shell Rust (version, tampon de texte) | testé |
 | `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 
@@ -25,10 +26,17 @@ L'interface suit les conventions de chaque OS : explorateur et vues dans une
 barre latérale, éditeurs en onglets (`AdwTabBar`, `TabView` WinUI, barre
 d'onglets AppKit), panneau du bas (Problèmes, Sortie, Terminal), barre d'état,
 menus (menu principal GNOME, `MenuBar` WinUI, barre de menus macOS) et
-raccourcis (Ctrl, ⌘ sous macOS). L'éditeur est pour l'instant le champ de
-texte natif en chasse fixe ; la surface de dessin de NativeUI et le moteur de
-texte du Core le remplaceront (coloration, numéros de ligne, grands fichiers).
-Construire, exécuter et déboguer arriveront avec les Mods de langage.
+raccourcis (Ctrl, ⌘ sous macOS).
+
+L'éditeur de code est dessiné par EuropaIDE sur le `Canvas` de NativeUI
+(Pango sous GNOME, DirectWrite sous Windows, Core Text sous macOS), au-dessus
+du tampon de texte du Core : numéros de ligne, ligne courante, sélection à la
+souris (double et triple clic, gouttière) et au clavier, déplacements par mot,
+début de ligne « intelligent », indentation automatique, Tab/Maj+Tab sur
+plusieurs lignes, couper/copier/coller (ligne entière sans sélection),
+annuler/rétablir par mots, guides d'indentation, thème sombre/clair et accent
+du système. La coloration syntaxique viendra des Mods de langage, comme
+construire, exécuter et déboguer.
 
 Le document d'architecture du Core décrit la suite (Command System, Settings,
 Workspace, Mod Manager, intégration de NativeUI).
@@ -53,6 +61,12 @@ Prérequis :
 - Linux : GTK 4.14+ et libadwaita 1.5+ (`libgtk-4-dev libadwaita-1-dev`)
 - Windows : le [Windows App Runtime 2.7](https://aka.ms/windowsappsdk/2.7/latest/windowsappruntimeinstall-x64.exe)
   pour lancer l'interface (Windows propose de l'installer au premier lancement)
+
+Sous Windows, le plus simple est Visual Studio 2022 (charge de travail
+« Développement Desktop en C++ » avec « Outils CMake C++ pour Windows » et
+« Gestionnaire de package vcpkg ») : **Fichier > Ouvrir > Dossier**, choisir
+la configuration « Windows, MSVC », **Générer > Générer tout**, puis lancer
+`europa-shell.exe`.
 
 ```sh
 cmake --preset linux-gcc          # ou linux-clang, macos-clang, windows-msvc

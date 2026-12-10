@@ -221,15 +221,6 @@ pub fn language(path: &Path) -> &'static str {
     }
 }
 
-/// Fin de ligne dominante.
-pub fn line_ending(text: &str) -> &'static str {
-    if text.contains("\r\n") {
-        "CRLF"
-    } else {
-        "LF"
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +272,6 @@ mod tests {
         assert_eq!(git_branch(&d.0).as_deref(), Some("phase1/shell"));
         assert_eq!(language(Path::new("a/CMakeLists.txt")), "CMake");
         assert_eq!(language(Path::new("x.HPP")), "C++");
-        assert_eq!(line_ending("a\r\nb"), "CRLF");
     }
 
     #[test]

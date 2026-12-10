@@ -1,10 +1,7 @@
 //! Zone d'édition : un onglet par document, plus la page d'accueil.
 //!
-//! L'éditeur est pour l'instant le champ de texte multiligne natif
-//! (`GtkTextView`, `NSTextView`, `TextBox`) en police à chasse fixe. Il sera
-//! remplacé par la surface de dessin de NativeUI et le moteur de texte du
-//! Core (coloration, numéros de ligne, grands fichiers), sans changer cette
-//! gestion des onglets.
+//! Chaque document est un [`CodeEditor`] : vue dessinée sur le `Canvas` de
+//! NativeUI, texte dans le tampon du Core (`eu::text::TextBuffer`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -12,19 +9,19 @@ use std::rc::Rc;
 
 use nativeui::prelude::*;
 
+use super::code_editor::CodeEditor;
 use super::DocInfo;
+use crate::core_ffi::LineEnding;
 use crate::workspace;
 
 enum Page {
     Welcome(VBoxLayout),
-    Editor(TextEdit),
+    Editor(Rc<CodeEditor>),
 }
 
 struct Doc {
     page: Page,
     path: Option<PathBuf>,
-    /// Contenu sur le disque, pour savoir si le document est modifié.
-    saved: String,
     modified: bool,
     /// Une première demande de fermeture d'un document modifié l'arme ; la
     /// seconde ferme sans enregistrer (en attendant les boîtes de dialogue).
@@ -38,6 +35,8 @@ pub struct Editors {
     pub changed: Signal<()>,
     /// Message pour la barre d'état et la sortie.
     pub message: Signal<String>,
+    /// Position du curseur du document courant (ligne, colonne).
+    pub cursor_moved: Signal<Option<(usize, usize)>>,
 }
 
 impl Editors {
@@ -45,12 +44,17 @@ impl Editors {
         let tabs = TabWidget::new();
         tabs.set_hexpand(true);
         tabs.set_vexpand(true);
-        let me = Rc::new(Self { tabs, docs: RefCell::new(Vec::new()), changed: Signal::new(), message: Signal::new() });
+        let me = Rc::new(Self { tabs, docs: RefCell::new(Vec::new()), changed: Signal::new(), message: Signal::new(), cursor_moved: Signal::new() });
 
         let w = Rc::downgrade(&me);
         me.tabs.current_changed().connect(move |_| {
             if let Some(me) = w.upgrade() {
                 me.changed.emit(&());
+                let ed = me.current_editor();
+                me.cursor_moved.emit(&ed.as_ref().map(|e| e.cursor()));
+                if let Some(e) = ed {
+                    e.focus();
+                }
             }
         });
         let w = Rc::downgrade(&me);
@@ -93,7 +97,7 @@ impl Editors {
             &page,
             TabItem { title: "Bienvenue".into(), icon: Some(StandardIcon::Info), closable: true, ..Default::default() },
         );
-        self.docs.borrow_mut().push(Doc { page: Page::Welcome(page), path: None, saved: String::new(), modified: false, close_armed: false });
+        self.docs.borrow_mut().push(Doc { page: Page::Welcome(page), path: None, modified: false, close_armed: false });
     }
 
     /// Ouvre `path` dans un onglet, ou active l'onglet qui l'affiche déjà.
@@ -109,18 +113,20 @@ impl Editors {
                 return;
             }
         };
-        let editor = TextEdit::code();
-        editor.set_wrap(false);
-        editor.set_framed(false);
-        editor.set_hexpand(true);
-        editor.set_vexpand(true);
-        editor.set_plain_text(text.clone());
-
+        let editor = CodeEditor::new(&text);
         let w = Rc::downgrade(self);
         let p = path.to_path_buf();
-        editor.text_changed().connect(move |t| {
+        editor.edited.connect(move |_| {
             if let Some(me) = w.upgrade() {
-                me.on_edited(&p, t);
+                me.on_edited(&p);
+            }
+        });
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.cursor_moved.connect(move |c| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if me.current_editor().is_some_and(|cur| Rc::ptr_eq(&cur, &e)) {
+                me.cursor_moved.emit(&Some(*c));
             }
         });
 
@@ -133,18 +139,31 @@ impl Editors {
         };
         // Ouvert à droite de l'onglet courant, comme les éditeurs de l'OS.
         let at = self.tabs.current_index().map(|i| i + 1).unwrap_or(self.tabs.count());
-        self.docs.borrow_mut().insert(at, Doc { page: Page::Editor(editor.clone()), path: Some(path.to_path_buf()), saved: text, modified: false, close_armed: false });
-        self.tabs.insert_tab(at, &editor, item);
+        self.docs.borrow_mut().insert(at, Doc { page: Page::Editor(editor.clone()), path: Some(path.to_path_buf()), modified: false, close_armed: false });
+        self.tabs.insert_tab(at, &editor.canvas, item);
         self.tabs.set_current_index(at);
+        editor.focus();
         self.changed.emit(&());
     }
 
-    fn on_edited(&self, path: &Path, text: &str) {
+    /// Éditeur du document courant.
+    pub fn current_editor(&self) -> Option<Rc<CodeEditor>> {
+        let i = self.tabs.current_index()?;
+        match &self.docs.borrow().get(i)?.page {
+            Page::Editor(e) => Some(e.clone()),
+            Page::Welcome(_) => None,
+        }
+    }
+
+    fn on_edited(&self, path: &Path) {
         let (i, modified) = {
             let mut docs = self.docs.borrow_mut();
             let Some(i) = docs.iter().position(|d| d.path.as_deref() == Some(path)) else { return };
             let d = &mut docs[i];
-            let m = d.saved != text;
+            let m = match &d.page {
+                Page::Editor(e) => e.modified(),
+                Page::Welcome(_) => false,
+            };
             if m == d.modified {
                 return;
             }
@@ -173,16 +192,16 @@ impl Editors {
     }
 
     fn save(&self, i: usize) -> bool {
-        let (path, text) = {
+        let (path, text, editor) = {
             let docs = self.docs.borrow();
             let Some(d) = docs.get(i) else { return false };
             let (Some(path), Page::Editor(e)) = (&d.path, &d.page) else { return false };
-            (path.clone(), e.to_plain_text())
+            (path.clone(), e.contents(), e.clone())
         };
         match workspace::write_text(&path, &text) {
             Ok(()) => {
+                editor.mark_saved();
                 if let Some(d) = self.docs.borrow_mut().get_mut(i) {
-                    d.saved = text;
                     d.modified = false;
                     d.close_armed = false;
                 }
@@ -230,15 +249,18 @@ impl Editors {
         let docs = self.docs.borrow();
         let d = docs.get(i)?;
         let (Some(path), Page::Editor(e)) = (&d.path, &d.page) else { return None };
-        let text = e.to_plain_text();
-        Some(DocInfo { language: workspace::language(path), line_ending: workspace::line_ending(&text), lines: text.lines().count() })
+        let line_ending = match e.line_ending() {
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+        };
+        Some(DocInfo { language: workspace::language(path), line_ending, lines: e.line_count() })
     }
 }
 
 fn doc_widget(d: &Doc) -> &dyn Widget {
     match &d.page {
         Page::Welcome(w) => w,
-        Page::Editor(e) => e,
+        Page::Editor(e) => &e.canvas,
     }
 }
 
@@ -263,9 +285,13 @@ mod tests {
 
     fn editor_id(e: &Editors, i: usize) -> nativeui_platform::WidgetId {
         match &e.docs.borrow()[i].page {
-            Page::Editor(t) => t.widget_id(),
+            Page::Editor(t) => t.canvas.widget_id(),
             Page::Welcome(_) => panic!("page d'accueil"),
         }
+    }
+
+    fn key(id: nativeui_platform::WidgetId, k: Key, primary: bool) -> UiEvent {
+        UiEvent::KeyPressed(id, KeyEvent { key: k, modifiers: Modifiers { primary, ..Default::default() } })
     }
 
     #[test]
@@ -283,7 +309,14 @@ mod tests {
         assert_eq!(ed.tabs.current_index(), Some(1));
         assert_eq!(ed.current_info().unwrap().language, "C++");
 
-        b.fire(UiEvent::TextChanged(editor_id(&ed, 1), "int main() { return 0; }\n".into()));
+        let id = editor_id(&ed, 1);
+        b.fire(key(id, Key::Right, true)); // après « int »
+        b.fire(key(id, Key::Right, true)); // après « main »
+        b.fire(key(id, Key::Right, false));
+        b.fire(key(id, Key::Right, false));
+        b.fire(key(id, Key::Right, false));
+        b.fire(key(id, Key::Right, false)); // après « { »
+        b.fire(UiEvent::TextInput(id, " return 0; ".into()));
         assert!(ed.tabs.tab(1).unwrap().modified);
 
         // Fermer un document modifié demande confirmation.
@@ -294,10 +327,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "int main() { return 0; }\n");
         assert!(!ed.tabs.tab(1).unwrap().modified);
 
-        // Revenir au texte enregistré efface l'indicateur.
-        b.fire(UiEvent::TextChanged(editor_id(&ed, 1), "x".into()));
-        b.fire(UiEvent::TextChanged(editor_id(&ed, 1), "int main() { return 0; }\n".into()));
+        // Revenir au texte enregistré (annuler) efface l'indicateur.
+        b.fire(UiEvent::TextInput(id, "x".into()));
+        assert!(ed.tabs.tab(1).unwrap().modified);
+        b.fire(key(id, Key::Char('z'), true));
         assert!(!ed.tabs.tab(1).unwrap().modified);
+        assert_eq!(ed.current_info().unwrap().lines, 2);
 
         b.fire(UiEvent::TabCloseRequested(ed.tabs.widget_id(), 1));
         assert_eq!(ed.tabs.count(), 1);
