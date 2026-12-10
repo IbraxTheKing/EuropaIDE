@@ -6,6 +6,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <chrono>
 #include <thread>
 #include <vector>
@@ -252,6 +253,14 @@ void Mod::log(std::string_view text) {
 }
 
 void Mod::post(std::function<void()> task) { impl_->post(std::move(task)); }
+
+Json Mod::request(std::string_view method, Json params) {
+    auto r = impl_->peer->call(method, std::move(params));
+    if (!r) throw std::runtime_error(std::string(method) + " : " + r.error().message);
+    return *r;
+}
+
+void Mod::register_language_server(Json server) { request("languageServers/register", std::move(server)); }
 
 void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});

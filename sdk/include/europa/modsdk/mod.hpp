@@ -81,6 +81,13 @@ public:
     // Tache longue : visible dans la barre d'etat tant que `done` est faux.
     void progress(std::string_view id, std::string_view title, bool done);
     void log(std::string_view text);
+    // Requete a l'hote (bloquante ; pas depuis le fil de lecture). Leve
+    // std::runtime_error en cas d'erreur.
+    Json request(std::string_view method, Json params);
+    // Declare un serveur de langage que l'hote lancera a l'ouverture d'un
+    // document de ses langages : {id, languages, command, args,
+    // initializationOptions, settings}.
+    void register_language_server(Json server);
 
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);

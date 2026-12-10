@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paramètres du Mod HTML/CSS/JSON (clé « com.europaide.web » de settings.json)",
+  "type": "object",
+  "properties": {
+    "nodePath": { "type": "string", "description": "Node.js à utiliser (sinon : celui installé par le Mod, puis celui du PATH, version 18 ou plus)." },
+    "autoInstall": { "type": "boolean", "default": true, "description": "Télécharger Node.js et les serveurs s'ils manquent." },
+    "componentsDir": { "type": "string", "description": "Dossier des composants téléchargés (défaut : %LOCALAPPDATA%\\EuropaIDE\\components, ~/.local/share/europaide/components…)." }
+  }
+}
