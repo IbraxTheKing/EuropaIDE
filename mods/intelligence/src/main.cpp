@@ -209,7 +209,7 @@ private:
                 request_ = child;
             }
             if (cancel_) child->kill();
-            (void)child->write(curl_config(settings_.base_url() + "/chat/completions", api_key(), body));
+            (void)child->write(curl_config(settings_.base_url() + "/chat/completions", api_key(), std::make_optional<Json>(body)));
             child->close_stdin();
             // stderr lu a part pour ne pas bloquer curl.
             std::string err;
