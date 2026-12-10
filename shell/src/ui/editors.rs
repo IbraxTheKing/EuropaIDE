@@ -9,28 +9,41 @@ use std::rc::Rc;
 
 use nativeui::prelude::*;
 
-use super::code_editor::CodeEditor;
+use nativeui::system::{self, ButtonRole, Dialog, DialogButton, DialogKind};
+
+use super::code_editor::{CodeEditor, EditCommand};
+use super::sidebar::file_icon;
+use super::welcome::Welcome;
 use super::DocInfo;
 use crate::core_ffi::LineEnding;
 use crate::workspace;
 
 enum Page {
-    Welcome(VBoxLayout),
-    Editor(Rc<CodeEditor>),
+    Welcome(Rc<Welcome>),
+    /// Éditeur, sous son fil d'Ariane (dossiers › fichier).
+    Editor(Rc<CodeEditor>, EditorPage),
+}
+
+/// Contenu d'un onglet de document : fil d'Ariane au-dessus de l'éditeur.
+struct EditorPage {
+    root: VBoxLayout,
+    crumbs: HBoxLayout,
 }
 
 struct Doc {
     page: Page,
     path: Option<PathBuf>,
     modified: bool,
-    /// Une première demande de fermeture d'un document modifié l'arme ; la
-    /// seconde ferme sans enregistrer (en attendant les boîtes de dialogue).
-    close_armed: bool,
 }
 
 pub struct Editors {
     pub tabs: TabWidget,
     docs: RefCell<Vec<Doc>>,
+    /// Dossier ouvert (début du fil d'Ariane).
+    root: RefCell<PathBuf>,
+    /// Commande de la page d'accueil (id d'action du workbench, ou
+    /// « recent:<dossier> »).
+    pub welcome_command: Signal<String>,
     /// Document courant ou état d'un document changé (barre d'état).
     pub changed: Signal<()>,
     /// Message pour la barre d'état et la sortie.
@@ -57,6 +70,8 @@ impl Editors {
         let me = Rc::new(Self {
             tabs,
             docs: RefCell::new(Vec::new()),
+            root: RefCell::new(PathBuf::new()),
+            welcome_command: Signal::new(),
             changed: Signal::new(),
             message: Signal::new(),
             cursor_moved: Signal::new(),
@@ -88,37 +103,67 @@ impl Editors {
         me
     }
 
-    fn add_welcome(&self) {
-        let page = VBoxLayout::with_spacing(10);
-        page.set_alignment(Align::Center, Align::Center);
-        page.add_widget(&Icon::sized(StandardIcon::Code, 64));
-        page.add_widget(&Label::styled("EuropaIDE", TextStyle::LargeTitle));
-        let sub = Label::new("IDE natif, modulaire et open source");
-        sub.set_tone(Tone::Dim);
-        page.add_widget(&sub);
-        page.add_spacing(12);
-        for (keys, what) in [
-            ("Ctrl+Maj+E", "Explorateur"),
-            ("Ctrl+Maj+F", "Rechercher dans les fichiers"),
-            ("Ctrl+S", "Enregistrer"),
-            ("Ctrl+W", "Fermer l'éditeur"),
-            ("Ctrl+B", "Barre latérale"),
-            ("Ctrl+J", "Panneau du bas"),
-        ] {
-            let row = HBoxLayout::with_spacing(12);
-            let k = Label::styled(&keys_for_os(keys), TextStyle::Monospace);
-            k.set_fixed_width(120);
-            row.add_widget(&k);
-            row.add_widget(&Label::new(what));
-            page.add_widget(&row);
-        }
+    fn add_welcome(self: &Rc<Self>) {
+        let welcome = Welcome::new();
+        let w = Rc::downgrade(self);
+        welcome.command.connect(move |c| {
+            if let Some(me) = w.upgrade() {
+                me.welcome_command.emit(c);
+            }
+        });
         let i = self.tabs.count();
         self.tabs.insert_tab(
             i,
-            &page,
+            &welcome.root,
             TabItem { title: "Bienvenue".into(), icon: Some(StandardIcon::Info), closable: true, ..Default::default() },
         );
-        self.docs.borrow_mut().push(Doc { page: Page::Welcome(page), path: None, modified: false, close_armed: false });
+        self.docs.borrow_mut().push(Doc { page: Page::Welcome(welcome), path: None, modified: false });
+    }
+
+    /// Affiche (ou crée) la page d'accueil.
+    pub fn show_welcome(self: &Rc<Self>) {
+        let i = self.docs.borrow().iter().position(|d| matches!(d.page, Page::Welcome(_)));
+        match i {
+            Some(i) => self.tabs.set_current_index(i),
+            None => {
+                self.add_welcome();
+                self.tabs.set_current_index(self.tabs.count() - 1);
+            }
+        }
+    }
+
+    /// Dossier ouvert et dossiers récents (page d'accueil, fil d'Ariane).
+    pub fn set_root(&self, root: &Path, recent: &[PathBuf]) {
+        *self.root.borrow_mut() = root.to_path_buf();
+        for d in self.docs.borrow().iter() {
+            if let Page::Welcome(w) = &d.page {
+                w.set_recent(recent);
+            }
+        }
+    }
+
+    /// Fil d'Ariane d'un document : dossiers depuis la racine, puis le
+    /// fichier avec son icône.
+    fn fill_crumbs(&self, crumbs: &HBoxLayout, path: &Path) {
+        crumbs.clear();
+        let root = self.root.borrow().clone();
+        let rel = path.strip_prefix(&root).unwrap_or(path);
+        let mut parts: Vec<String> = rel.parent().into_iter().flat_map(|p| p.iter()).map(|c| c.to_string_lossy().into_owned()).collect();
+        if let Some(name) = root.file_name() {
+            if path.starts_with(&root) {
+                parts.insert(0, name.to_string_lossy().into_owned());
+            }
+        }
+        for part in parts {
+            let l = Label::styled(&part, TextStyle::Caption);
+            l.set_tone(Tone::Dim);
+            crumbs.add_widget(&l);
+            let sep = Icon::sized(StandardIcon::ChevronRight, 10);
+            crumbs.add_widget(&sep);
+        }
+        crumbs.add_widget(&Icon::sized(file_icon(path), 14));
+        crumbs.add_widget(&Label::styled(&display_name(path), TextStyle::Caption));
+        crumbs.add_stretch();
     }
 
     /// Ouvre `path` dans un onglet, ou active l'onglet qui l'affiche déjà.
@@ -159,17 +204,52 @@ impl Editors {
             }
         });
 
+        // Menu contextuel de l'éditeur : commandes d'édition natives.
+        let ew = Rc::downgrade(&editor);
+        editor.canvas.context_menu_requested().connect(move |&(x, y)| {
+            let Some(e) = ew.upgrade() else { return };
+            let item = |id: &str, title: &str, c: EditCommand| {
+                let a = Action::new(id, title);
+                let ew = Rc::downgrade(&e);
+                a.triggered().connect(move |_| {
+                    if let Some(e) = ew.upgrade() {
+                        e.run_edit_command(c);
+                    }
+                });
+                a
+            };
+            let menu = Menu::new("")
+                .action(&item("ed.undo", "Annuler", EditCommand::Undo))
+                .action(&item("ed.redo", "Rétablir", EditCommand::Redo))
+                .separator()
+                .action(&item("ed.cut", "Couper", EditCommand::Cut))
+                .action(&item("ed.copy", "Copier", EditCommand::Copy))
+                .action(&item("ed.paste", "Coller", EditCommand::Paste))
+                .separator()
+                .action(&item("ed.select_all", "Tout sélectionner", EditCommand::SelectAll));
+            e.canvas.popup_menu(&menu, x, y);
+        });
+
         let item = TabItem {
             title: display_name(path),
             tooltip: Some(path.display().to_string()),
-            icon: None,
+            icon: Some(file_icon(path)),
             closable: true,
             modified: false,
         };
+        let root = VBoxLayout::with_spacing(0);
+        let crumbs = HBoxLayout::with_spacing(6);
+        crumbs.set_contents_margins(14, 5, 14, 5);
+        self.fill_crumbs(&crumbs, path);
+        root.add_widget(&crumbs);
+        root.add_widget(&editor.canvas);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        let page = EditorPage { root, crumbs };
         // Ouvert à droite de l'onglet courant, comme les éditeurs de l'OS.
         let at = self.tabs.current_index().map(|i| i + 1).unwrap_or(self.tabs.count());
-        self.docs.borrow_mut().insert(at, Doc { page: Page::Editor(editor.clone()), path: Some(path.to_path_buf()), modified: false, close_armed: false });
-        self.tabs.insert_tab(at, &editor.canvas, item);
+        self.tabs.insert_tab(at, &page.root, item);
+        self.docs.borrow_mut().insert(at, Doc { page: Page::Editor(editor.clone(), page), path: Some(path.to_path_buf()), modified: false });
         self.tabs.set_current_index(at);
         editor.focus();
         self.changed.emit(&());
@@ -179,7 +259,7 @@ impl Editors {
     /// Éditeur qui affiche `path`.
     pub fn editor_for(&self, path: &Path) -> Option<Rc<CodeEditor>> {
         self.docs.borrow().iter().find_map(|d| match (&d.page, &d.path) {
-            (Page::Editor(e), Some(p)) if p == path => Some(e.clone()),
+            (Page::Editor(e, _), Some(p)) if p == path => Some(e.clone()),
             _ => None,
         })
     }
@@ -190,7 +270,7 @@ impl Editors {
             .borrow()
             .iter()
             .filter_map(|d| match (&d.page, &d.path) {
-                (Page::Editor(e), Some(p)) => Some((p.clone(), e.clone())),
+                (Page::Editor(e, _), Some(p)) => Some((p.clone(), e.clone())),
                 _ => None,
             })
             .collect()
@@ -206,7 +286,7 @@ impl Editors {
     pub fn current_editor(&self) -> Option<Rc<CodeEditor>> {
         let i = self.tabs.current_index()?;
         match &self.docs.borrow().get(i)?.page {
-            Page::Editor(e) => Some(e.clone()),
+            Page::Editor(e, _) => Some(e.clone()),
             Page::Welcome(_) => None,
         }
     }
@@ -217,14 +297,13 @@ impl Editors {
             let Some(i) = docs.iter().position(|d| d.path.as_deref() == Some(path)) else { return };
             let d = &mut docs[i];
             let m = match &d.page {
-                Page::Editor(e) => e.modified(),
+                Page::Editor(e, _) => e.modified(),
                 Page::Welcome(_) => false,
             };
             if m == d.modified {
                 return;
             }
             d.modified = m;
-            d.close_armed = false;
             (i, m)
         };
         self.tabs.set_tab_modified(i, modified);
@@ -251,7 +330,7 @@ impl Editors {
         let (path, text, editor) = {
             let docs = self.docs.borrow();
             let Some(d) = docs.get(i) else { return false };
-            let (Some(path), Page::Editor(e)) = (&d.path, &d.page) else { return false };
+            let (Some(path), Page::Editor(e, _)) = (&d.path, &d.page) else { return false };
             (path.clone(), e.contents(), e.clone())
         };
         match workspace::write_text(&path, &text) {
@@ -259,7 +338,6 @@ impl Editors {
                 editor.mark_saved();
                 if let Some(d) = self.docs.borrow_mut().get_mut(i) {
                     d.modified = false;
-                    d.close_armed = false;
                 }
                 self.tabs.set_tab_modified(i, false);
                 self.message.emit(&format!("{} enregistré", display_name(&path)));
@@ -273,25 +351,48 @@ impl Editors {
         }
     }
 
-    pub fn close_current(&self) {
+    pub fn close_current(self: &Rc<Self>) {
         if let Some(i) = self.tabs.current_index() {
             self.request_close(i);
         }
     }
 
-    fn request_close(&self, i: usize) {
-        let name = {
-            let mut docs = self.docs.borrow_mut();
-            let Some(d) = docs.get_mut(i) else { return };
-            if d.modified && !d.close_armed {
-                d.close_armed = true;
-                Some(d.path.as_deref().map(display_name).unwrap_or_default())
-            } else {
-                None
-            }
+    /// Fermeture d'un onglet : un document modifié demande d'abord s'il
+    /// faut l'enregistrer (dialogue natif).
+    fn request_close(self: &Rc<Self>, i: usize) {
+        let (modified, path) = {
+            let docs = self.docs.borrow();
+            let Some(d) = docs.get(i) else { return };
+            (d.modified, d.path.clone())
         };
-        if let Some(name) = name {
-            self.message.emit(&format!("{name} a des modifications non enregistrées : Ctrl+S pour enregistrer, fermez de nouveau pour les abandonner"));
+        let Some(path) = path.filter(|_| modified) else {
+            self.force_close(i);
+            return;
+        };
+        let w = Rc::downgrade(self);
+        system::show_dialog(None, save_dialog(&format!("Enregistrer les modifications de « {} » ?", display_name(&path))), move |r| {
+            let Some(me) = w.upgrade() else { return };
+            // L'onglet a pu bouger pendant que le dialogue était ouvert.
+            let Some(i) = me.index_of(&path) else { return };
+            match r.button {
+                Some(0) => {
+                    if me.save(i) {
+                        me.force_close(i);
+                    }
+                }
+                Some(1) => me.force_close(i),
+                _ => {}
+            }
+        });
+    }
+
+    fn index_of(&self, path: &Path) -> Option<usize> {
+        self.docs.borrow().iter().position(|d| d.path.as_deref() == Some(path))
+    }
+
+    /// Ferme l'onglet `i` sans rien demander.
+    fn force_close(&self, i: usize) {
+        if i >= self.docs.borrow().len() {
             return;
         }
         let doc = self.docs.borrow_mut().remove(i);
@@ -303,12 +404,96 @@ impl Editors {
         }
     }
 
+    /// Documents modifiés non enregistrés.
+    pub fn unsaved(&self) -> Vec<PathBuf> {
+        self.docs.borrow().iter().filter(|d| d.modified).filter_map(|d| d.path.clone()).collect()
+    }
+
+    /// Avant de quitter ou de changer de dossier : propose d'enregistrer les
+    /// documents modifiés. `done(true)` si l'on peut continuer.
+    pub fn confirm_discard_all(self: &Rc<Self>, done: impl FnOnce(bool) + 'static) {
+        let unsaved = self.unsaved();
+        if unsaved.is_empty() {
+            done(true);
+            return;
+        }
+        let title = match unsaved.as_slice() {
+            [one] => format!("Enregistrer les modifications de « {} » ?", display_name(one)),
+            many => format!("Enregistrer les modifications de {} fichiers ?", many.len()),
+        };
+        let mut d = save_dialog(&title);
+        if unsaved.len() > 1 {
+            d.buttons[0].label = "Tout enregistrer".into();
+            d.message = format!(
+                "{}\n\n{}",
+                unsaved.iter().map(|p| display_name(p)).collect::<Vec<_>>().join(", "),
+                d.message
+            );
+        }
+        let w = Rc::downgrade(self);
+        system::show_dialog(None, d, move |r| {
+            let Some(me) = w.upgrade() else { return };
+            match r.button {
+                Some(0) => {
+                    me.save_all();
+                    done(me.unsaved().is_empty());
+                }
+                Some(1) => done(true),
+                _ => done(false),
+            }
+        });
+    }
+
+    /// Suit le renommage (ou le déplacement) d'un fichier ou d'un dossier :
+    /// les onglets concernés changent de chemin, de titre et de fil d'Ariane.
+    pub fn path_renamed(&self, from: &Path, to: &Path) {
+        let mut moved = Vec::new();
+        {
+            let mut docs = self.docs.borrow_mut();
+            for (i, d) in docs.iter_mut().enumerate() {
+                let Some(old) = d.path.clone() else { continue };
+                let Ok(rest) = old.strip_prefix(from) else { continue };
+                let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                d.path = Some(new.clone());
+                moved.push((i, old, new));
+            }
+        }
+        for (i, old, new) in moved {
+            self.tabs.update_tab(i, |t| {
+                t.title = display_name(&new);
+                t.tooltip = Some(new.display().to_string());
+                t.icon = Some(file_icon(&new));
+            });
+            if let Some(Page::Editor(e, page)) = self.docs.borrow().get(i).map(|d| &d.page) {
+                self.fill_crumbs(&page.crumbs, &new);
+                // Les serveurs de langage voient la fermeture de l'ancien
+                // document et l'ouverture du nouveau (langage éventuellement changé).
+                self.closed.emit(&old);
+                let _ = e;
+            }
+            self.opened.emit(&new);
+        }
+        self.changed.emit(&());
+    }
+
+    /// Fichier ou dossier supprimé : ferme ses onglets non modifiés ; un
+    /// document modifié reste ouvert (on peut encore l'enregistrer).
+    pub fn path_deleted(&self, path: &Path) {
+        loop {
+            let i = self.docs.borrow().iter().position(|d| !d.modified && d.path.as_deref().is_some_and(|p| p.starts_with(path)));
+            match i {
+                Some(i) => self.force_close(i),
+                None => break,
+            }
+        }
+    }
+
     /// Langage, fin de ligne et taille du document courant.
     pub fn current_info(&self) -> Option<DocInfo> {
         let i = self.tabs.current_index()?;
         let docs = self.docs.borrow();
         let d = docs.get(i)?;
-        let (Some(path), Page::Editor(e)) = (&d.path, &d.page) else { return None };
+        let (Some(path), Page::Editor(e, _)) = (&d.path, &d.page) else { return None };
         let line_ending = match e.line_ending() {
             LineEnding::Lf => "LF",
             LineEnding::CrLf => "CRLF",
@@ -319,8 +504,24 @@ impl Editors {
 
 fn doc_widget(d: &Doc) -> &dyn Widget {
     match &d.page {
-        Page::Welcome(w) => w,
-        Page::Editor(e) => &e.canvas,
+        Page::Welcome(w) => &w.root,
+        Page::Editor(_, p) => &p.root,
+    }
+}
+
+/// « Enregistrer les modifications ? » : Enregistrer, Ne pas enregistrer,
+/// Annuler (rangés par chaque OS selon sa convention).
+fn save_dialog(title: &str) -> Dialog {
+    Dialog {
+        kind: DialogKind::Warning,
+        title: title.into(),
+        message: "Vos modifications seront perdues si vous ne les enregistrez pas.".into(),
+        buttons: vec![
+            DialogButton { label: "Enregistrer".into(), role: ButtonRole::Default },
+            DialogButton { label: "Ne pas enregistrer".into(), role: ButtonRole::Destructive },
+            DialogButton { label: system::cancel_label().into(), role: ButtonRole::Cancel },
+        ],
+        input: None,
     }
 }
 
@@ -329,7 +530,7 @@ fn display_name(p: &Path) -> String {
 }
 
 /// « Ctrl » devient « ⌘ » sous macOS.
-fn keys_for_os(keys: &str) -> String {
+pub(super) fn keys_for_os(keys: &str) -> String {
     if cfg!(target_os = "macos") {
         keys.replace("Ctrl+", "⌘").replace("Maj+", "⇧")
     } else {
@@ -345,7 +546,7 @@ mod tests {
 
     fn editor_id(e: &Editors, i: usize) -> nativeui_platform::WidgetId {
         match &e.docs.borrow()[i].page {
-            Page::Editor(t) => t.canvas.widget_id(),
+            Page::Editor(t, _) => t.canvas.widget_id(),
             Page::Welcome(_) => panic!("page d'accueil"),
         }
     }
