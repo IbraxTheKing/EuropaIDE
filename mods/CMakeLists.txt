@@ -20,6 +20,8 @@ function(europa_add_mod exe)
   add_custom_command(TARGET ${exe} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/mod.json ${out}/mod.json
     VERBATIM)
+  # Un mod.json modifie refait l'edition de liens, donc la copie (Ninja, Make).
+  set_property(TARGET ${exe} APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/mod.json)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/resources)
     add_custom_command(TARGET ${exe} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/resources ${out}/resources
