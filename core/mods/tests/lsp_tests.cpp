@@ -14,7 +14,7 @@ namespace fs = std::filesystem;
 
 TEST_CASE("URI de fichiers", "[lsp]") {
 #ifdef _WIN32
-    CHECK(path_to_uri("C:\\Users\\é t\\a.css") == "file:///C:/Users/%C3%A9%20t/a.css");
+    CHECK(path_to_uri(fs::path(L"C:\\Users\\\u00e9 t\\a.css")) == "file:///C:/Users/%C3%A9%20t/a.css");
     CHECK(uri_to_path("file:///C:/Users/%C3%A9%20t/a.css") == fs::path(L"C:\\Users\\\u00e9 t\\a.css"));
 #else
     CHECK(path_to_uri("/home/é t/a.css") == "file:///home/%C3%A9%20t/a.css");
