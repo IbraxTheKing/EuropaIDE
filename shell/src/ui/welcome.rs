@@ -28,7 +28,8 @@ pub struct Welcome {
     pub command: Signal<String>,
 }
 
-const START: [(StandardIcon, &str, &str); 3] = [
+const START: [(StandardIcon, &str, &str); 4] = [
+    (StandardIcon::Add, "Nouveau projet…", "project.new"),
     (StandardIcon::Page, "Nouveau fichier…", "file.new"),
     (StandardIcon::Document, "Ouvrir un fichier…", "file.open"),
     (StandardIcon::FolderOpen, "Ouvrir un dossier…", "file.open_folder"),

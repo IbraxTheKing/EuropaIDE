@@ -499,6 +499,25 @@ public:
 
     // Classe, interface… dans le module courant (ou `module`). `name` :
     // com.acme.Facture, avec .kt pour Kotlin, .java pour Java.
+    // Type dans le dossier `dir` (sous une racine de sources) : « a.B »
+    // cree le sous-package a ; package deduit du dossier.
+    fs::path new_type_in(const fs::path& dir, const std::string& raw, const std::string& kind, std::string language) {
+        std::string name = trim(raw);
+        if (name.ends_with(".kt")) language = "kotlin";
+        if (name.ends_with(".java")) language = "java";
+        if (name.ends_with(".kt")) name.resize(name.size() - 3);
+        if (name.ends_with(".java")) name.resize(name.size() - 5);
+        const auto q = parse_qualified_name(name);
+        if (!q) throw std::runtime_error("nom invalide : « " + name + " » (exemple : Facture ou modele.Facture)");
+        const Language lang = language == "kotlin" ? Language::Kotlin : Language::Java;
+        std::string sub = q->package;
+        std::replace(sub.begin(), sub.end(), '.', '/');
+        const fs::path file = dir / eu::path_from_utf8(sub) / (q->name + (lang == Language::Kotlin ? ".kt" : ".java"));
+        if (fs::exists(file)) throw std::runtime_error(eu::path_to_utf8(file.filename()) + " existe déjà");
+        write_file(file, type_source(lang, package_for(file), q->name, kind));
+        return file;
+    }
+
     fs::path new_type(const std::string& raw, const std::string& kind, const std::string& module_dir, std::string language) {
         std::string name = trim(raw);
         if (name.ends_with(".kt")) language = "kotlin";
@@ -661,6 +680,16 @@ public:
         current_ = eu::path_to_utf8(root->dir / m.name);
         publish();
         return main_file;
+    }
+
+    // Projet dans le dossier `target` (vide ou absent), hors de l'espace de
+    // travail : formulaire « Nouveau projet » avant de l'ouvrir.
+    fs::path new_project_at(const fs::path& target, const std::string& raw, BuildTool tool, bool kotlin) {
+        NewModule m = module_spec(trim(raw).empty() ? eu::path_to_utf8(target.filename()) : trim(raw), kotlin);
+        std::error_code ec;
+        if (fs::exists(target) && !fs::is_empty(target, ec)) throw std::runtime_error(eu::path_to_utf8(target) + " n'est pas vide");
+        const auto files = write_files(target, new_project_files(tool, m));
+        return files[tool == BuildTool::Maven ? 1 : 2];
     }
 
     fs::path new_project(const std::string& raw, BuildTool tool, bool kotlin) {
@@ -1001,8 +1030,11 @@ int main(int argc, char** argv) {
     // [{name, kind, module, language}] -> {path}
     mod.command("java.newType", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
-        const auto file = java.new_type(a.value("name", arg_string(args, 0)), a.value("kind", std::string("class")), a.value("module", std::string()),
-                                        a.value("language", std::string()));
+        const auto dir = a.value("dir", std::string());
+        const auto file = !dir.empty() ? java.new_type_in(eu::path_from_utf8(dir), a.value("name", arg_string(args, 0)), a.value("kind", std::string("class")),
+                                                          a.value("language", std::string("java")))
+                                       : java.new_type(a.value("name", arg_string(args, 0)), a.value("kind", std::string("class")), a.value("module", std::string()),
+                                                       a.value("language", std::string()));
         mod.open_file(file, 1);
         return Json{{"path", eu::path_to_utf8(file)}};
     });
@@ -1020,8 +1052,12 @@ int main(int argc, char** argv) {
     });
     mod.command("java.newProject", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
-        const auto file = java.new_project(a.value("name", arg_string(args, 0)), a.value("tool", std::string("maven")) == "gradle" ? BuildTool::Gradle : BuildTool::Maven,
-                                           a.value("kotlin", false));
+        const BuildTool tool = a.value("tool", std::string("maven")) == "gradle" ? BuildTool::Gradle : BuildTool::Maven;
+        if (const auto dir = a.value("dir", std::string()); !dir.empty()) {
+            const auto file = java.new_project_at(eu::path_from_utf8(dir), a.value("name", std::string()), tool, a.value("kotlin", false));
+            return Json{{"path", eu::path_to_utf8(file)}};
+        }
+        const auto file = java.new_project(a.value("name", arg_string(args, 0)), tool, a.value("kotlin", false));
         mod.open_file(file, 1);
         return Json{{"path", eu::path_to_utf8(file)}};
     });

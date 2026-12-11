@@ -178,6 +178,7 @@ impl Panel {
                         }),
                         icon: Some(StandardIcon::Code),
                         indent: 0,
+                        tint: None,
                     }
                 })
                 .collect(),
@@ -214,6 +215,7 @@ impl Panel {
                         _ => StandardIcon::Info,
                     }),
                     indent: 0,
+                    tint: None,
                 }
             })
             .collect();
