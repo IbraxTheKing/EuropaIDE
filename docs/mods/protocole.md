@@ -91,6 +91,35 @@ Variables d'environnement du Mod : `EUROPA_MOD_ID`, `EUROPA_MOD_DIR`,
 
 Requête `host/info` : renvoie `{modApi, core, workspace}`.
 
+Requête `languageServers/request` : `{server, method, params}` → résultat de
+la requête envoyée à un serveur de langage déclaré par ce Mod (par exemple
+`workspace/executeCommand` vers JDT LS). Le serveur est démarré si besoin.
+
+Les notifications propres à un serveur (`language/status` de JDT LS…, hors
+`$/…`, `textDocument/…`, `window/…`) sont transmises au Mod qui l'a déclaré :
+notification `languageServers/notification` `{server, method, params}`.
+
+## Débogage
+
+Un Mod déclare ses débogueurs dans `contributes.debuggers` :
+`[{type, label, languages, buildCommand}]`. Quand l'interface demande une
+session, l'hôte envoie au Mod la requête `debug/resolve`
+`{type, path, language, noDebug, workspace}` ; le Mod renvoie :
+
+```json
+{
+  "adapter": { "command": "/chemin/adaptateur", "args": [], "cwd": "…", "env": {} },
+  "request": "launch",
+  "name": "Débogage : App",
+  "arguments": { "mainClass": "com.acme.App", "noDebug": false }
+}
+```
+
+L'hôte lance l'adaptateur (Debug Adapter Protocol sur stdin/stdout), envoie
+`initialize`, puis `launch` (ou `attach`) avec `arguments` ; à l'évènement
+`initialized`, il envoie les points d'arrêt connus puis `configurationDone`.
+Une seule session à la fois.
+
 ### Vues
 
 ```json
@@ -136,15 +165,28 @@ messages JSON. Elle envoie :
   courte pause de frappe), `{"type": "didSave", "path"}`,
   `{"type": "didClose", "path"}` ;
 - requêtes aux serveurs de langage : `{"type": "lsp", "requestId", "path",
-  "method", "params"}` (l'hôte ajoute `textDocument`), par exemple
-  `textDocument/completion` ou `textDocument/formatting` ;
+  "method", "params"}` (l'hôte ajoute `textDocument` sauf si `params` le
+  contient ou si `"document": false`), par exemple `textDocument/completion`,
+  `textDocument/definition`, `textDocument/rename`, `textDocument/codeAction` ;
+  sans document, `language` ou `server` choisit le serveur
+  (`workspace/executeCommand`, `codeAction/resolve`) ;
+- débogage : `{"type": "debug", "action": "start", "path", "language",
+  "noDebug", "requestId"}`, `{"type": "debug", "action": "stop"}`,
+  `{"type": "debug", "action": "setBreakpoints", "path", "breakpoints":
+  [{line, condition}]}` (gardés entre les sessions) et requêtes DAP
+  `{"type": "dap", "requestId", "command", "arguments"}` (`continue`, `next`,
+  `stackTrace`, `scopes`, `variables`, `evaluate`…) ;
 - `{"type": "enable" | "disable", "id"}`.
 
 Elle reçoit : `mods` (liste et état des Mods, avec leurs contributions),
 `view`, `status`, `output`, `log` (stderr d'un Mod), `message`, `open`,
 `progress`, `result` (`{requestId, result}` ou `{requestId, error}`),
-`diagnostics` (`{server, path, diagnostics}`, positions LSP) et
-`languageServers` (`{servers: [{id, mod, languages, state, capabilities}]}`).
+`diagnostics` (`{server, path, diagnostics}`, positions LSP),
+`languageServers` (`{servers: [{id, mod, languages, state, capabilities}]}`),
+`applyEdit` (`{server, label, edit}` : `WorkspaceEdit` demandé par un serveur,
+à appliquer aux documents ouverts et aux fichiers) et `debug`
+(`{event, body}` : évènements DAP de la session, plus `resolving`, `started`,
+`capabilities`, `breakpoints` (`{path, breakpoints}` vérifiés) et `ended`).
 
 L'interface colore le texte avec les grammaires de `contributes.languages`
 (format décrit dans `mods/web/resources/grammars/README.md`), affiche les

@@ -19,12 +19,20 @@
 //! menus selon la convention de la plateforme.
 
 mod code_editor;
+mod debug;
 mod editors;
 mod files;
+mod generate;
+mod jdk;
+mod jvm;
 mod language;
 mod mod_views;
+mod navigation;
 mod panel;
 mod sidebar;
+mod terminal;
+mod templates;
+mod uml;
 mod welcome;
 
 use std::cell::{Cell, RefCell};
@@ -65,6 +73,8 @@ pub struct Workbench {
     /// Hôte des Mods du Core (absent si le Core n'a pas pu le créer).
     mod_host: RefCell<Option<ModHost>>,
     mod_timer: Timer,
+    /// Terminal intégré, créé au premier affichage de sa page.
+    terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
     mod_commands: RefCell<Vec<(String, String, String)>>,
     next_request: Cell<u64>,
@@ -75,6 +85,20 @@ pub struct Workbench {
     /// Contenu initial des nouveaux fichiers, par extension (voir
     /// [`Workbench::register_file_template`]).
     file_templates: RefCell<HashMap<String, FileTemplate>>,
+    nav: RefCell<navigation::NavState>,
+    debug: RefCell<debug::DebugState>,
+    /// Raccourcis des actions, pour les touches gardées par l'éditeur.
+    shortcuts: RefCell<Vec<(Shortcut, String)>>,
+    weak_self: RefCell<Weak<Workbench>>,
+    /// Dernière action déclenchée (dédoublonnage éditeur / menu).
+    last_trigger: RefCell<Option<(String, std::time::Instant)>>,
+    key_forwarding: Cell<KeySource>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeySource {
+    None,
+    Editor,
 }
 
 impl Workbench {
@@ -85,6 +109,8 @@ impl Workbench {
         window.set_subtitle(&tree.root_name());
         window.resize(1280, 820);
         window.set_minimum_window_size(640, 420);
+        // Densité compacte, comme les IDE (barres, onglets, listes serrés).
+        window.set_compact(true);
 
         let sidebar = Rc::new(Sidebar::new(tree));
         sidebar::wire(&sidebar);
@@ -111,8 +137,13 @@ impl Workbench {
         side_split.set_vexpand(true);
         side_split.set_hexpand(true);
 
+        // Barre d'activité verticale à gauche, toujours visible.
+        let main_row = HBoxLayout::with_spacing(0);
+        main_row.add_widget(&sidebar.bar);
+        main_row.add_widget(&side_split);
+        main_row.set_vexpand(true);
         let root = VBoxLayout::with_spacing(0);
-        root.add_widget(&side_split);
+        root.add_widget(&main_row);
         root.add_widget(&Separator::new());
         root.add_widget(&status.root);
         window.set_central_widget(&root);
@@ -132,20 +163,44 @@ impl Workbench {
             core_version,
             mod_host: RefCell::new(None),
             mod_timer: Timer::with_interval(40),
+            terminal: RefCell::new(None),
             mod_commands: RefCell::new(Vec::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
             sync_timer: Timer::with_interval(language::SYNC_DELAY_MS),
             file_templates: RefCell::new(HashMap::new()),
+            nav: RefCell::new(navigation::NavState::default()),
+            debug: RefCell::new(debug::DebugState::default()),
+            shortcuts: RefCell::new(Vec::new()),
+            weak_self: RefCell::new(Weak::new()),
+            last_trigger: RefCell::new(None),
+            key_forwarding: Cell::new(KeySource::None),
         });
+        *wb.weak_self.borrow_mut() = Rc::downgrade(&wb);
         if !cfg!(test) {
             recent::add_folder(&wb.sidebar.root());
         }
         wb.editors.set_root(&wb.sidebar.root(), &recent_others(&wb.sidebar.root()));
         wb.connect();
         wb.wire_files();
+        wb.register_language_templates();
         wb.install_actions();
+        wb.wire_navigation();
+        wb.wire_generate();
+        let me = Rc::downgrade(&wb);
+        wb.sidebar.toggle_requested.connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.toggle_sidebar();
+            }
+        });
+        let me = Rc::downgrade(&wb);
+        wb.panel.page_changed.connect(move |i| {
+            if let (Some(me), true) = (me.upgrade(), *i == panel::TERMINAL) {
+                me.open_terminal();
+            }
+        });
+        wb.wire_debug();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("CARGO_PKG_VERSION"), wb.core_version));
@@ -226,6 +281,7 @@ impl Workbench {
                 self.sidebar.set_mods(&list);
                 self.install_mod_commands(&list);
                 self.on_languages_changed(&list);
+                self.on_debuggers_changed(&list);
             }
             "view" => {
                 self.sidebar.update_view(&text("view"), e);
@@ -255,8 +311,14 @@ impl Workbench {
                 let path = PathBuf::from(text("path"));
                 if path.is_file() {
                     self.open(&path);
+                    let line = e.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let (true, Some(ed)) = (line > 0, self.editors.editor_for(&path)) {
+                        ed.goto(crate::core_ffi::Pos::new(line - 1, 0));
+                    }
                 }
             }
+            "applyEdit" => self.on_apply_edit(e),
+            "debug" => self.on_debug_event(e),
             "result" => {
                 let id = e.get("requestId").and_then(Value::as_u64).unwrap_or(0);
                 let Some(done) = self.pending.borrow_mut().remove(&id) else { return };
@@ -368,6 +430,12 @@ impl Workbench {
             }
         });
         self.wire_language();
+        let me = Rc::downgrade(self);
+        self.editors.editor_key.connect(move |k| {
+            if let Some(me) = me.upgrade() {
+                me.on_editor_key(k);
+            }
+        });
         let w = self.clone_weak();
         self.side_split.moved().connect(move |px| {
             if let (Some(me), true) = (w.upgrade(), *px > 0) {
@@ -382,11 +450,21 @@ impl Workbench {
         });
     }
 
+    /// Référence faible vers soi, depuis `&self`.
+    fn self_weak(&self) -> Weak<Self> {
+        self.weak_self.borrow().clone()
+    }
+
     fn clone_weak(self: &Rc<Self>) -> Weak<Self> {
         Rc::downgrade(self)
     }
 
     pub fn open(&self, path: &Path) {
+        if uml::is_diagram(path) && self.editors.editor_for(path).is_none() && self.open_diagram(path) {
+            self.sidebar.reveal(path);
+            self.refresh_status();
+            return;
+        }
         self.editors.open(path);
         self.sidebar.reveal(path);
         self.refresh_status();
@@ -424,14 +502,152 @@ impl Workbench {
         if let Some(s) = shortcut {
             a = a.with_shortcut(s);
         }
+        if let Some(sc) = shortcut.and_then(Shortcut::parse) {
+            self.shortcuts.borrow_mut().push((sc, id.to_string()));
+        }
         let me = Rc::downgrade(self);
+        let action_id = id.to_string();
         a.triggered().connect(move |_| {
             if let Some(me) = me.upgrade() {
+                // Une touche passée par l'éditeur peut aussi arriver par le
+                // raccourci du menu (selon l'OS) : une seule exécution.
+                let now = std::time::Instant::now();
+                let mut last = me.last_trigger.borrow_mut();
+                if let Some((src, t)) = last.as_ref() {
+                    if *src == action_id && now.duration_since(*t).as_millis() < 40 && me.key_forwarding.get() != KeySource::None {
+                        me.key_forwarding.set(KeySource::None);
+                        return;
+                    }
+                }
+                *last = Some((action_id.clone(), now));
+                drop(last);
                 f(&me);
             }
         });
         self.actions.borrow_mut().push(a.clone());
         a
+    }
+
+    /// Touche gardée par un éditeur (F2, F5, F9, F12…) : l'action qui a ce
+    /// raccourci. F2 dans un éditeur renomme le symbole, pas le fichier.
+    fn on_editor_key(self: &Rc<Self>, k: &KeyEvent) {
+        let m = k.modifiers;
+        if k.key == Key::F(2) && !m.primary && !m.shift && !m.alt {
+            return self.rename_symbol();
+        }
+        let id = self
+            .shortcuts
+            .borrow()
+            .iter()
+            .find(|(s, _)| s.key == k.key && s.primary == m.primary && s.shift == m.shift && s.alt == m.alt)
+            .map(|(_, id)| id.clone());
+        if let Some(id) = id {
+            // Déjà déclenchée à l'instant par le raccourci du menu ?
+            let recent = self.last_trigger.borrow().as_ref().is_some_and(|(src, t)| *src == id && t.elapsed().as_millis() < 40);
+            if recent {
+                return;
+            }
+            self.trigger_action(&id);
+            self.key_forwarding.set(KeySource::Editor);
+        }
+    }
+
+    /// Ouvre un diagramme UML dans son éditeur ; `false` si le fichier n'en
+    /// est pas un (il s'ouvre alors en texte).
+    fn open_diagram(&self, path: &Path) -> bool {
+        let view = match uml::DiagramView::open(path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.panel.log(&format!("{} n'est pas un diagramme lisible ({e}) : ouverture en texte.", path.display()));
+                return false;
+            }
+        };
+        let editors = Rc::downgrade(&self.editors);
+        let p = path.to_path_buf();
+        view.modified_changed.connect(move |_| {
+            if let Some(ed) = editors.upgrade() {
+                ed.custom_changed(&p);
+            }
+        });
+        let root = self.sidebar.root();
+        view.open_source.connect({
+            let editors = Rc::downgrade(&self.editors);
+            move |rel| {
+                let f = root.join(rel);
+                if let (Some(ed), true) = (editors.upgrade(), f.is_file()) {
+                    ed.open(&f);
+                }
+            }
+        });
+        let weak_view = Rc::downgrade(&view);
+        let me = self.self_weak();
+        let file = path.to_path_buf();
+        view.command.connect(move |(cmd, model)| {
+            let Some(me) = me.upgrade() else { return };
+            let wv = weak_view.clone();
+            let label = cmd.clone();
+            me.status.set_message(&format!("{}…", uml_label(cmd)));
+            me.run_mod_command(cmd, json!([{"model": model, "file": file.to_string_lossy()}]), move |wb, r| match r {
+                Err(e) => wb.show_error(&format!("{} impossible", uml_label(&label)), &e),
+                Ok(v) => match label.as_str() {
+                    "uml.extract" => {
+                        if let (Some(view), Some(m)) = (wv.upgrade(), v.get("model")) {
+                            view.set_model(m.clone());
+                        }
+                        wb.status.set_message("Diagramme mis à jour depuis le code (Ctrl+S pour l'enregistrer).");
+                    }
+                    "uml.generate" => {
+                        let n = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+                        wb.sidebar.refresh_tree();
+                        wb.status.set_message(&format!("Code généré : {} fichier(s) créé(s), {} complété(s), {} ignoré(s).", n("created"), n("updated"), n("skipped")));
+                        if n("skipped") > 0 {
+                            wb.panel.show_output();
+                        }
+                    }
+                    _ => {
+                        wb.sidebar.refresh_tree();
+                        wb.status.set_message("Diagramme exporté en PlantUML.");
+                    }
+                },
+            });
+        });
+        self.editors.open_custom(path, view, StandardIcon::Dashboard);
+        true
+    }
+}
+
+fn uml_label(cmd: &str) -> &'static str {
+    match cmd {
+        "uml.extract" => "Relecture du code",
+        "uml.generate" => "Génération du code",
+        _ => "Export PlantUML",
+    }
+}
+
+impl Workbench {
+
+    /// Affiche le terminal (créé et démarré au premier appel).
+    pub fn open_terminal(&self) {
+        if !self.panel.is_visible() {
+            self.toggle_panel();
+        }
+        // Assez de lignes pour travailler dans le terminal.
+        if self.panel_height.get() < 240 {
+            self.panel_height.set(240);
+        }
+        self.panel_split.set_position(self.panel_height.get());
+        let term = self.terminal.borrow().clone();
+        let term = match term {
+            Some(t) => t,
+            None => {
+                let t = terminal::Terminal::new(self.sidebar.root());
+                self.panel.terminal_page.add_widget(&t.root);
+                *self.terminal.borrow_mut() = Some(t.clone());
+                self.panel.show_terminal();
+                t
+            }
+        };
+        term.activate();
     }
 
     /// Déclenche l'action d'id `id` (page d'accueil, palette…).
@@ -455,6 +671,18 @@ impl Workbench {
         let new_file = self.action("file.new", "Nouveau fichier…", Some("Primary+N"), move |w| {
             if let Some(me) = w2() {
                 me.prompt_new_file(&w.new_item_dir());
+            }
+        });
+        let w2 = weak.clone();
+        let new_project = self.action("project.new", "Nouveau projet Java ou Kotlin…", None, move |_| {
+            if let Some(me) = w2() {
+                me.show_new_project();
+            }
+        });
+        let w2 = weak.clone();
+        let project_jdk = self.action("project.jdk", "JDK du projet…", None, move |_| {
+            if let Some(me) = w2() {
+                me.show_jdk_page();
             }
         });
         let w2 = weak.clone();
@@ -548,12 +776,39 @@ impl Workbench {
             }
             w.panel.show_problems();
         });
+        let terminal = self.action("view.terminal", "Terminal", Some("Alt+F12"), |w| w.open_terminal()).with_icon(StandardIcon::Terminal);
         let refresh = self.action("view.refresh", "Actualiser l'explorateur", None, |w| w.sidebar.refresh_tree());
 
-        // Construire et exécuter : fournis par les Mods de langage (phase 2).
-        let build = self.action("run.build", "Construire", Some("Primary+Shift+B"), |_| {}).with_icon(StandardIcon::Build);
-        let start = self.action("run.start", "Démarrer le débogage", Some("F5"), |_| {}).with_icon(StandardIcon::Play);
-        let start_nodebug = self.action("run.start_nodebug", "Exécuter sans débogage", Some("Primary+F5"), |_| {});
+        // Navigation et refactorisation (serveurs de langage).
+        let definition = self.action("nav.definition", "Aller à la définition", Some("F12"), |w| w.go_to_definition());
+        let references = self.action("nav.references", "Rechercher toutes les références", Some("Shift+F12"), |w| w.find_references());
+        let symbols = self.action("nav.symbols", "Symboles du fichier", Some("Primary+Shift+O"), |w| w.document_symbols());
+        let hover = self.action("nav.hover", "Afficher la documentation", Some("Primary+Shift+I"), |w| w.show_hover());
+        let w2 = weak.clone();
+        let rename_symbol = self.action("nav.rename", "Renommer le symbole (F2 dans l'éditeur)", None, move |_| {
+            if let Some(me) = w2() {
+                me.rename_symbol();
+            }
+        });
+        let quick_fix = self.action("nav.quick_fix", "Actions rapides et correctifs", Some("Primary+."), |w| w.quick_fix());
+        let organize = self.action("nav.organize_imports", "Organiser les imports", Some("Shift+Alt+O"), |w| w.organize_imports());
+        let generate = self.action("code.generate", "Générer… (Ctrl+Espace dans l'éditeur)", None, |w| {
+            if let Some(p) = w.editors.current_path() {
+                w.generate_menu(&p);
+            }
+        });
+        let test = self.action("nav.test", "Aller au test ou le créer", Some("Primary+Shift+T"), |w| w.go_to_test());
+
+        // Construire, exécuter, déboguer : débogueurs déclarés par les Mods.
+        let build = self.action("run.build", "Construire", Some("Primary+Shift+B"), |w| w.run_build()).with_icon(StandardIcon::Build);
+        let start = self.action("run.start", "Démarrer ou continuer le débogage", Some("F5"), |w| w.debug_start_or_continue()).with_icon(StandardIcon::Play);
+        let start_nodebug = self.action("run.start_nodebug", "Exécuter sans débogage", Some("Primary+F5"), |w| w.debug_start(true));
+        let stop = self.action("run.stop", "Arrêter", Some("Shift+F5"), |w| w.debug_stop()).with_icon(StandardIcon::Stop);
+        let pause = self.action("run.pause", "Suspendre", Some("F6"), |w| w.debug_step("pause"));
+        let step_over = self.action("run.step_over", "Pas à pas principal", Some("F8"), |w| w.debug_step("next"));
+        let step_into = self.action("run.step_into", "Pas à pas détaillé", Some("F7"), |w| w.debug_step("stepIn"));
+        let step_out = self.action("run.step_out", "Pas à pas sortant", Some("Shift+F8"), |w| w.debug_step("stepOut"));
+        let breakpoint = self.action("run.toggle_breakpoint", "Basculer le point d'arrêt", Some("F9"), |w| w.toggle_breakpoint());
 
         let about = self.action("help.about", "À propos d'EuropaIDE", None, |w| {
             let m = format!("EuropaIDE {} — Core {} — licence MIT", env!("CARGO_PKG_VERSION"), w.core_version);
@@ -566,6 +821,8 @@ impl Workbench {
             Menu::new("Fichier")
                 .action(&new_file)
                 .action(&new_folder)
+                .action(&new_project)
+                .action(&project_jdk)
                 .separator()
                 .action(&open_file)
                 .action(&open_folder)
@@ -591,6 +848,10 @@ impl Workbench {
                 .action(&select_all)
                 .separator()
                 .action(&format)
+                .action(&organize)
+                .action(&quick_fix)
+                .action(&generate)
+                .action(&rename_symbol)
                 .separator()
                 .action(&find),
             Menu::new("Affichage")
@@ -603,18 +864,30 @@ impl Workbench {
                 .action(&sidebar)
                 .action(&panel)
                 .action(&problems)
+                .action(&terminal)
                 .separator()
                 .action(&refresh),
-            Menu::new("Exécuter").action(&start).action(&start_nodebug).separator().action(&build),
+            Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
+            Menu::new("Exécuter")
+                .action(&start)
+                .action(&start_nodebug)
+                .action(&stop)
+                .separator()
+                .action(&pause)
+                .action(&step_over)
+                .action(&step_into)
+                .action(&step_out)
+                .separator()
+                .action(&breakpoint)
+                .separator()
+                .action(&build),
             Menu::new("Aide").action(&welcome).action(&about),
         ];
         self.window.set_menu_bar(&menus);
         *self.base_menus.borrow_mut() = menus;
         self.window.add_action(&build);
         self.window.add_action(&start);
-        for id in ["run.build", "run.start", "run.start_nodebug"] {
-            self.window.set_action_enabled(id, false);
-        }
+        self.window.add_action(&stop);
         self.window.enable_search("Aller au fichier…");
         let me = Rc::downgrade(self);
         self.window.search_changed().connect(move |q| {
@@ -665,8 +938,8 @@ pub struct DocInfo {
 
 impl StatusBar {
     fn new() -> Self {
-        let root = HBoxLayout::with_spacing(16);
-        root.set_contents_margins(10, 3, 10, 3);
+        let root = HBoxLayout::with_spacing(12);
+        root.set_contents_margins(8, 0, 8, 0);
         let branch_icon = Icon::sized(StandardIcon::Branch, 14);
         let branch = Label::styled("", TextStyle::Caption);
         let message = Label::styled("", TextStyle::Caption);
@@ -681,6 +954,12 @@ impl StatusBar {
         left.add_widget(&branch_icon);
         left.add_widget(&branch);
         let mod_box = HBoxLayout::with_spacing(4);
+        // Tout est centré verticalement sur une même ligne de base.
+        for w in [&branch_icon as &dyn Widget, &branch, &message, &position, &language, &encoding, &eol, &core] {
+            w.set_alignment(Align::Start, Align::Center);
+        }
+        left.set_alignment(Align::Start, Align::Center);
+        mod_box.set_alignment(Align::Start, Align::Center);
         root.add_widget(&left);
         root.add_widget(&mod_box);
         root.add_widget(&message);
@@ -731,13 +1010,18 @@ impl StatusBar {
             None => {
                 let b = PushButton::new("");
                 b.set_style(ButtonStyle::Flat);
+                b.set_compact(true);
+                b.set_alignment(Align::Start, Align::Center);
                 self.mod_box.add_widget(&b);
                 let me = Rc::downgrade(wb);
                 let item_id = id.clone();
                 b.clicked().connect(move |_| {
                     let Some(me) = me.upgrade() else { return };
                     let command = me.status.mod_commands.borrow().get(&item_id).cloned();
-                    if let Some(c) = command {
+                    if let Some(action) = command.as_deref().and_then(|c| c.strip_prefix("workbench:")) {
+                        // Élément de Mod qui ouvre une action de l'interface.
+                        me.trigger_action(action);
+                    } else if let Some(c) = command {
                         me.run_mod_command(&c, json!([]), |w, r| {
                             if let Err(e) = r {
                                 w.status.set_message(&e);
@@ -814,7 +1098,7 @@ mod tests {
             Mutation::Set { prop: Prop::MenuBar(m), .. } => Some(m.clone()),
             _ => None,
         });
-        assert_eq!(menus.expect("menus").len(), 5);
+        assert_eq!(menus.expect("menus").len(), 6);
 
         wb.open(&file);
         assert_eq!(wb.editors.tabs.count(), 2);

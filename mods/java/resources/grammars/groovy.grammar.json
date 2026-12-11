@@ -1,0 +1,23 @@
+{
+  "states": {
+    "root": [
+      { "match": "/\\*", "token": "comment", "push": "comment" },
+      { "match": "//.*", "token": "comment" },
+      { "match": "\"\"\"|'''", "token": "string", "push": "multiline" },
+      { "match": "\"(?:[^\"\\\\]|\\\\.)*\"?|'(?:[^'\\\\]|\\\\.)*'?", "token": "string" },
+      { "match": "\\b[0-9][0-9_.]*\\b", "token": "number" },
+      { "match": "\\b(?:true|false|null|this)\\b", "token": "constant" },
+      { "match": "\\b(?:as|def|else|for|if|import|in|new|return|val|var|apply|plugins|dependencies|repositories|implementation|api|testImplementation|compileOnly|runtimeOnly|kotlin|java|application|tasks|include|rootProject|group|version)\\b", "token": "keyword" },
+      { "match": "([a-zA-Z_][\\w]*)(\\s*)(\\(|\\{)", "tokens": ["function", null, "punctuation"] },
+      { "match": "[{}()\\[\\];,.=]", "token": "punctuation" }
+    ],
+    "comment": [
+      { "match": "\\*/", "token": "comment", "pop": true },
+      { "match": "[^*]+|\\*", "token": "comment" }
+    ],
+    "multiline": [
+      { "match": "\"\"\"|'''", "token": "string", "pop": true },
+      { "match": "[^\"']+|[\"']", "token": "string" }
+    ]
+  }
+}

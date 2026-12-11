@@ -58,20 +58,51 @@ Json configuration_section(const Json& settings, std::string_view section) {
 namespace {
 
 Json client_capabilities() {
+    const Json symbol_kinds = [] {
+        Json k = Json::array();
+        for (int i = 1; i <= 26; ++i) k.push_back(i);
+        return k;
+    }();
     return Json{
         {"general", {{"positionEncodings", {"utf-16"}}}},
-        {"workspace", {{"configuration", true}, {"workspaceFolders", true}, {"didChangeConfiguration", {{"dynamicRegistration", false}}}}},
-        {"window", {{"workDoneProgress", true}}},
+        {"workspace",
+         {{"configuration", true},
+          {"workspaceFolders", true},
+          {"applyEdit", true},
+          {"workspaceEdit", {{"documentChanges", true}, {"resourceOperations", {"create", "rename", "delete"}}}},
+          {"fileOperations", {{"willRename", true}, {"didRename", true}}},
+          {"executeCommand", {{"dynamicRegistration", false}}},
+          {"symbol", {{"symbolKind", {{"valueSet", symbol_kinds}}}}},
+          {"didChangeConfiguration", {{"dynamicRegistration", false}}}}},
+        {"window", {{"workDoneProgress", true}, {"showDocument", {{"support", true}}}}},
         {"textDocument",
          {{"synchronization", {{"didSave", true}, {"dynamicRegistration", false}}},
           {"completion",
            {{"completionItem", {{"snippetSupport", true}, {"documentationFormat", {"plaintext", "markdown"}}, {"insertReplaceSupport", false}}},
             {"contextSupport", true}}},
           {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
+          {"signatureHelp", {{"signatureInformation", {{"documentationFormat", {"plaintext"}}}}}},
+          {"definition", {{"linkSupport", false}}},
+          {"declaration", {{"linkSupport", false}}},
+          {"typeDefinition", {{"linkSupport", false}}},
+          {"implementation", {{"linkSupport", false}}},
+          {"references", {{"dynamicRegistration", false}}},
+          {"documentHighlight", {{"dynamicRegistration", false}}},
+          {"rename", {{"prepareSupport", true}}},
+          {"codeAction",
+           {{"codeActionLiteralSupport",
+             {{"codeActionKind",
+               {{"valueSet", {"", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source",
+                              "source.organizeImports", "source.generate"}}}}}},
+            {"isPreferredSupport", true},
+            {"resolveSupport", {{"properties", {"edit"}}}},
+            {"dataSupport", true}}},
           {"formatting", {{"dynamicRegistration", false}}},
           {"rangeFormatting", {{"dynamicRegistration", false}}},
           {"publishDiagnostics", {{"relatedInformation", false}}},
-          {"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}}},
+          {"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}, {"symbolKind", {{"valueSet", symbol_kinds}}}}},
+          {"typeHierarchy", {{"dynamicRegistration", false}}},
+          {"callHierarchy", {{"dynamicRegistration", false}}},
           {"colorProvider", {{"dynamicRegistration", false}}}}}};
 }
 
@@ -81,7 +112,7 @@ Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, cons
     auto conn = rpc::ChildConnection::spawn(spec.process);
     if (!conn) return std::unexpected(conn.error());
     std::shared_ptr<LspSession> s(new LspSession(std::move(spec), std::move(*conn)));
-    s->install_handlers();
+    s->install_handlers(callbacks);
     std::weak_ptr<LspSession> weak = s;
     auto on_notification = callbacks.on_notification;
     s->conn_->peer().on_other_notification([on_notification](std::string_view method, const Json& params) {
@@ -130,7 +161,7 @@ LspSession::LspSession(LspServerSpec spec, std::unique_ptr<rpc::ChildConnection>
 
 LspSession::~LspSession() { conn_.reset(); }
 
-void LspSession::install_handlers() {
+void LspSession::install_handlers(const Callbacks& callbacks) {
     auto& p = conn_->peer();
     const Json settings = spec_.settings;
     p.on_request("workspace/configuration", [settings](const Json& params) -> rpc::Result {
@@ -144,7 +175,18 @@ void LspSession::install_handlers() {
     p.on_request("client/unregisterCapability", [](const Json&) -> rpc::Result { return nullptr; });
     p.on_request("window/workDoneProgress/create", [](const Json&) -> rpc::Result { return nullptr; });
     p.on_request("window/showMessageRequest", [](const Json&) -> rpc::Result { return nullptr; });
-    p.on_request("workspace/applyEdit", [](const Json&) -> rpc::Result { return Json{{"applied", false}}; });
+    auto apply_edit = callbacks.on_apply_edit;
+    p.on_request("workspace/applyEdit", [apply_edit](const Json& params) -> rpc::Result {
+        if (!apply_edit) return Json{{"applied", false}};
+        apply_edit(params);
+        return Json{{"applied", true}};
+    });
+    auto show_document = callbacks.on_show_document;
+    p.on_request("window/showDocument", [show_document](const Json& params) -> rpc::Result {
+        if (!show_document) return Json{{"success", false}};
+        show_document(params);
+        return Json{{"success", true}};
+    });
     p.on_request("workspace/workspaceFolders", [](const Json&) -> rpc::Result { return nullptr; });
 }
 

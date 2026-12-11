@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schemas.europaide.org/edition/v1.json",
+  "manifestVersion": 1,
+  "edition": {
+    "id": "com.europaide.edition.cafe",
+    "name": "EuropaIDE Café",
+    "version": "0.1.0",
+    "description": "Java et Kotlin : complétion, navigation, imports automatiques et refactorisations, Maven et Gradle, débogage, modules et packages, diagrammes de classes UML dans les deux sens. Reprend les Mods de l'édition EuropaIDE Core (Git, Docker/Podman, HTML/CSS/JSON, Intelligence).",
+    "extends": "com.europaide.edition.core"
+  },
+  "core": { "version": "0.1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "mods": [
+    { "id": "com.europaide.java", "version": "0.1.0", "presence": "required" }
+  ],
+  "components": [
+    { "id": "java.jdk", "version": ">=21", "presence": "recommended", "install": "on-demand" },
+    { "id": "eclipse.jdtls", "version": "1.64.0", "presence": "required", "install": "on-demand" },
+    { "id": "microsoft.java-debug", "version": "0.53.1", "presence": "required", "install": "on-demand" },
+    { "id": "jetbrains.kotlin-lsp", "version": "263.4702.0", "presence": "recommended", "install": "on-demand" }
+  ],
+  "defaults": {
+    "settings": {
+      "com.europaide.java": { "javaRelease": 21, "defaultGroup": "com.example" }
+    },
+    "layout": "project-explorer-left",
+    "aiEnabled": false
+  }
+}
