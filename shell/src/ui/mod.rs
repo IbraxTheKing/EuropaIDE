@@ -23,6 +23,7 @@ mod debug;
 mod editors;
 mod files;
 mod generate;
+mod jdk;
 mod jvm;
 mod language;
 mod mod_views;
@@ -679,6 +680,12 @@ impl Workbench {
             }
         });
         let w2 = weak.clone();
+        let project_jdk = self.action("project.jdk", "JDK du projet…", None, move |_| {
+            if let Some(me) = w2() {
+                me.show_jdk_page();
+            }
+        });
+        let w2 = weak.clone();
         let new_folder = self.action("file.new_folder", "Nouveau dossier…", None, move |w| {
             if let Some(me) = w2() {
                 me.prompt_new_folder(&w.new_item_dir());
@@ -815,6 +822,7 @@ impl Workbench {
                 .action(&new_file)
                 .action(&new_folder)
                 .action(&new_project)
+                .action(&project_jdk)
                 .separator()
                 .action(&open_file)
                 .action(&open_folder)
@@ -1010,7 +1018,10 @@ impl StatusBar {
                 b.clicked().connect(move |_| {
                     let Some(me) = me.upgrade() else { return };
                     let command = me.status.mod_commands.borrow().get(&item_id).cloned();
-                    if let Some(c) = command {
+                    if let Some(action) = command.as_deref().and_then(|c| c.strip_prefix("workbench:")) {
+                        // Élément de Mod qui ouvre une action de l'interface.
+                        me.trigger_action(action);
+                    } else if let Some(c) = command {
                         me.run_mod_command(&c, json!([]), |w, r| {
                             if let Err(e) = r {
                                 w.status.set_message(&e);

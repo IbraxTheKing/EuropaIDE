@@ -48,6 +48,29 @@ inline constexpr int kTemurinMajor = 25;
 // Premier JDK sous `dir` (dossier extrait d'une archive), ou vide.
 [[nodiscard]] std::filesystem::path find_jdk_home(const std::filesystem::path& dir, bool windows);
 
+// JDK installe : dossier, version lue dans son fichier `release`.
+struct JdkInfo {
+    std::filesystem::path home;
+    std::string version;  // « 21.0.3 »
+    int major = 0;
+    std::string vendor;   // « Eclipse Adoptium », « Oracle Corporation »…
+};
+// Contenu d'un fichier `release` de JDK (JAVA_VERSION, IMPLEMENTOR).
+[[nodiscard]] std::optional<JdkInfo> parse_jdk_release(std::string_view text);
+// JDK dont `home` est le dossier (ou Contents/Home sous macOS) : lu dans
+// son fichier `release`, sans lancer java.
+[[nodiscard]] std::optional<JdkInfo> read_jdk(const std::filesystem::path& home, bool windows);
+// Dossiers ou les JDK s'installent d'habitude (leurs sous-dossiers sont des
+// JDK) : /usr/lib/jvm, /Library/Java/JavaVirtualMachines, C:\Program
+// Files\Eclipse Adoptium, ~/.jdks (IntelliJ), ~/.sdkman…
+[[nodiscard]] std::vector<std::filesystem::path> jdk_search_dirs(std::string_view platform, const std::filesystem::path& home,
+                                                                 const std::vector<std::filesystem::path>& program_files);
+// Nom d'environnement d'execution d'Eclipse : JavaSE-1.8, JavaSE-21…
+[[nodiscard]] std::string execution_environment(int major);
+// Applique le JDK du projet aux parametres de JDT LS : runtime par defaut
+// (compilation, execution) et JDK de Gradle.
+void apply_project_jdk(Json& settings, const JdkInfo& jdk);
+
 // Dossier de configuration de JDT LS pour la plateforme (config_linux…).
 [[nodiscard]] std::string jdtls_config_dir(std::string_view platform);
 // Ligne de commande de JDT LS (sans le programme java).

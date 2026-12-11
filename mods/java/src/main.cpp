@@ -143,14 +143,15 @@ public:
         return best;
     }
 
-    fs::path install_jdk() {
+    fs::path install_jdk(int major = kTemurinMajor) {
         const auto platform = mod_.init().value("platform", std::string("linux-x64"));
         const fs::path dir = components() / "jdk";
+        fs::create_directories(dir);
         const fs::path archive = dir / (kWindows ? "temurin.zip" : "temurin.tar.gz");
-        const std::string url = temurin_url(platform, kTemurinMajor);
-        mod_.output("Téléchargement d'un JDK Temurin " + std::to_string(kTemurinMajor) + " : " + url);
+        const std::string url = temurin_url(platform, major);
+        mod_.output("Téléchargement d'un JDK Temurin " + std::to_string(major) + " : " + url);
         run_checked({"curl", {"-fsSL", "-L", "--retry", "3", "-o", eu::path_to_utf8(archive), url}, dir, {}}, "téléchargement du JDK");
-        const fs::path target = dir / std::to_string(kTemurinMajor);
+        const fs::path target = dir / std::to_string(major);
         std::error_code ec;
         fs::remove_all(target, ec);
         extract(archive, target, "JDK");
@@ -197,7 +198,11 @@ public:
             const auto platform = mod_.init().value("platform", std::string("linux-x64"));
             const fs::path data = components() / "jdtls-data" / workspace_hash(mod_.workspace());
             fs::create_directories(data);
-            const Json settings = jdtls_settings(mod_.settings().value("jdtls", Json::object()));
+            Json settings = jdtls_settings(mod_.settings().value("jdtls", Json::object()));
+            if (const auto jdk = project_jdk()) {
+                apply_project_jdk(settings, *jdk);
+                mod_.log("JDK du projet : Java " + jdk->version + " (" + eu::path_to_utf8(jdk->home) + ")");
+            }
             std::vector<fs::path> bundles;
             if (fs::exists(debug_jar)) bundles.push_back(debug_jar);
             Json server{{"id", "jdtls"},
@@ -211,6 +216,7 @@ public:
             debug_available_ = !bundles.empty();
             mod_.log("JDT LS " + release->version + " prêt (Java " + std::to_string(major) + " : " + eu::path_to_utf8(java) + ").");
             mod_.set_status(Json{{"id", "java.status"}, {"text", "Java : démarrage…"}, {"icon", "code"}, {"command", "java.refreshProjects"}});
+            update_jdk_status();
         } catch (const std::exception& e) {
             java_failed_ = true;
             mod_.show_message("error", std::string("Java : ") + e.what());
@@ -270,6 +276,142 @@ public:
     void on_document(const fs::path& path, const std::string& language) {
         if (language == "java") ensure_java();
         if (language == "kotlin" && path.extension() == ".kt") ensure_kotlin();
+    }
+
+    // ── JDK du projet ──
+
+    // JDK choisi pour ce projet (.europaide/settings.json, « projectJdk »).
+    std::optional<JdkInfo> project_jdk() const {
+        const std::string home = project_jdk_override_ ? *project_jdk_override_ : mod_.setting("projectJdk");
+        if (home.empty()) return std::nullopt;
+        return read_jdk(eu::path_from_utf8(home), kWindows);
+    }
+
+    // JDK installes sur la machine, du plus recent au plus ancien.
+    Json list_jdks() {
+        std::vector<fs::path> homes;
+        auto add_dir_children = [&](const fs::path& dir) {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) return;
+            for (const auto& e : fs::directory_iterator(dir, ec)) {
+                if (e.is_directory(ec)) homes.push_back(e.path());
+            }
+        };
+        if (auto h = mod_.setting("javaHome"); !h.empty()) homes.push_back(eu::path_from_utf8(h));
+        if (auto h = eu::process::get_env("JAVA_HOME"); h && !h->empty()) homes.push_back(eu::path_from_utf8(*h));
+        if (auto j = eu::process::find_executable("java")) {
+            std::error_code ec;
+            const auto real = fs::canonical(*j, ec);
+            homes.push_back((ec ? *j : real).parent_path().parent_path());
+        }
+        add_dir_children(components() / "jdk");
+        const auto user_home = eu::process::get_env(kWindows ? "USERPROFILE" : "HOME").value_or("");
+        std::vector<fs::path> program_files;
+        for (const char* var : {"ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"}) {
+            if (auto v = eu::process::get_env(var); v && !v->empty()) program_files.push_back(eu::path_from_utf8(*v));
+        }
+        const auto platform = mod_.init().value("platform", std::string("linux-x64"));
+        for (const auto& d : jdk_search_dirs(platform, eu::path_from_utf8(user_home), program_files)) {
+            if (platform.starts_with("macos") && d == fs::path("/opt/homebrew/opt")) {
+                std::error_code ec;
+                for (const auto& e : fs::directory_iterator(d, ec)) {
+                    if (e.path().filename().string().starts_with("openjdk")) homes.push_back(e.path() / "libexec" / "openjdk.jdk");
+                }
+                continue;
+            }
+            add_dir_children(d);
+        }
+        std::vector<JdkInfo> found;
+        std::vector<fs::path> seen;
+        for (const auto& h : homes) {
+            auto info = read_jdk(h, kWindows);
+            if (!info) {
+                // Archive extraite dans un sous-dossier (components/jdk/21/jdk-21…).
+                const auto inner = find_jdk_home(h, kWindows);
+                if (!inner.empty() && inner != h) info = read_jdk(inner, kWindows);
+            }
+            if (!info) continue;
+            std::error_code ec;
+            auto key = fs::weakly_canonical(info->home, ec);
+            if (ec) key = info->home;
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            found.push_back(*info);
+        }
+        std::stable_sort(found.begin(), found.end(), [](const JdkInfo& a, const JdkInfo& b) { return a.major > b.major; });
+        Json list = Json::array();
+        for (const auto& j : found) {
+            list.push_back(Json{{"home", eu::path_to_utf8(j.home)}, {"version", j.version}, {"major", j.major}, {"vendor", j.vendor}});
+        }
+        const auto current = project_jdk();
+        return Json{{"jdks", list}, {"current", current ? eu::path_to_utf8(current->home) : std::string()}};
+    }
+
+    // Retient le JDK du projet dans .europaide/settings.json puis relance
+    // JDT LS avec ce JDK (compilation, execution, Gradle).
+    Json set_project_jdk(const std::string& home) {
+        std::optional<JdkInfo> jdk;
+        if (!home.empty()) {
+            jdk = read_jdk(eu::path_from_utf8(home), kWindows);
+            if (!jdk) throw std::runtime_error("aucun JDK dans " + home);
+        }
+        const fs::path file = mod_.workspace() / ".europaide" / "settings.json";
+        Json root = Json::object();
+        {
+            std::ifstream in(file, std::ios::binary);
+            if (in) {
+                root = Json::parse(in, nullptr, false, true);
+                if (!root.is_object()) throw std::runtime_error(eu::path_to_utf8(file) + " n'est pas un JSON valide");
+            }
+        }
+        Json& mine = root["com.europaide.java"];
+        if (!mine.is_object()) mine = Json::object();
+        if (jdk) {
+            mine["projectJdk"] = eu::path_to_utf8(jdk->home);
+        } else {
+            mine.erase("projectJdk");
+        }
+        fs::create_directories(file.parent_path());
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << root.dump(2) << "\n";
+            if (!out) throw std::runtime_error("écriture impossible : " + eu::path_to_utf8(file));
+        }
+        project_jdk_override_ = jdk ? eu::path_to_utf8(jdk->home) : std::string();
+        update_jdk_status();
+        if (java_ready_ || java_failed_) {
+            mod_.output(jdk ? "JDK du projet : Java " + jdk->version + ", redémarrage du serveur Java…" : "JDK du projet : par défaut, redémarrage du serveur Java…");
+            java_ready_ = java_failed_ = false;
+            projects_refreshed_after_ready_ = false;
+            ensure_java();
+        }
+        return Json{{"home", jdk ? eu::path_to_utf8(jdk->home) : std::string()}, {"version", jdk ? jdk->version : std::string()}};
+    }
+
+    Json download_jdk(int major) {
+        if (major < 8 || major > 40) throw std::runtime_error("version de Java inconnue : " + std::to_string(major));
+        mod_.progress("jdk", "Téléchargement du JDK " + std::to_string(major), false);
+        fs::path java;
+        try {
+            java = install_jdk(major);
+        } catch (...) {
+            mod_.progress("jdk", "Téléchargement du JDK " + std::to_string(major), true);
+            throw;
+        }
+        mod_.progress("jdk", "Téléchargement du JDK " + std::to_string(major), true);
+        const auto info = read_jdk(java.parent_path().parent_path(), kWindows);
+        if (!info) throw std::runtime_error("JDK téléchargé illisible : " + eu::path_to_utf8(java));
+        return Json{{"home", eu::path_to_utf8(info->home)}, {"version", info->version}, {"major", info->major}, {"vendor", info->vendor}};
+    }
+
+    // « JDK 21 » dans la barre d'etat : ouvre le choix du JDK.
+    void update_jdk_status() {
+        const auto jdk = project_jdk();
+        mod_.set_status(Json{{"id", "java.jdk"},
+                             {"text", jdk ? "JDK " + std::to_string(jdk->major) : std::string("JDK")},
+                             {"tooltip", jdk ? "JDK du projet : " + jdk->version + " (" + eu::path_to_utf8(jdk->home) + ")" : "Choisir le JDK du projet"},
+                             {"icon", "settings"},
+                             {"command", "workbench:project.jdk"}});
     }
 
     void retry() {
@@ -959,6 +1101,8 @@ public:
     bool java_ready_ = false, java_failed_ = false;
     bool kotlin_ready_ = false, kotlin_failed_ = false;
     bool debug_available_ = false;
+    // JDK choisi pendant la session (le parametre lu au demarrage est perime).
+    std::optional<std::string> project_jdk_override_;
     bool projects_refreshed_after_ready_ = false;
     bool clear_input_ = false;
     std::vector<ProjectNode> projects_;
@@ -1049,6 +1193,15 @@ int main(int argc, char** argv) {
         const auto file = java.new_module(a.value("name", arg_string(args, 0)), kotlin);
         mod.open_file(file, 1);
         return Json{{"path", eu::path_to_utf8(file)}};
+    });
+    mod.command("java.listJdks", [&](const Json&) { return java.list_jdks(); });
+    mod.command("java.setProjectJdk", [&](const Json& args) {
+        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        return java.set_project_jdk(a.value("home", std::string()));
+    });
+    mod.command("java.downloadJdk", [&](const Json& args) {
+        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        return java.download_jdk(a.value("major", 0));
     });
     mod.command("java.newProject", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
