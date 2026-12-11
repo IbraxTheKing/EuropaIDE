@@ -333,6 +333,7 @@ impl ModView {
                         subtitle: (!i.description.is_empty()).then(|| i.description.clone()),
                         icon: i.icon.as_deref().and_then(icon),
                         indent: i.indent,
+                        tint: None,
                     })
                     .collect(),
             );

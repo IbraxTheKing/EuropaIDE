@@ -55,6 +55,8 @@ impl Workbench {
             ExplorerCommand::NewFile(dir) => self.prompt_new_file(&dir),
             ExplorerCommand::NewFolder(dir) => self.prompt_new_folder(&dir),
             ExplorerCommand::Open(p) => self.open(&p),
+            ExplorerCommand::NewClass(dir) => self.prompt_new_class(&dir),
+            ExplorerCommand::NewModule => self.prompt_new_module(),
             ExplorerCommand::Rename(p) => self.prompt_rename(&p),
             ExplorerCommand::Delete(p) => self.confirm_delete(&p),
             ExplorerCommand::Reveal(p) => {
@@ -65,7 +67,7 @@ impl Workbench {
         }
     }
 
-    fn parent(&self) -> Option<&dyn Widget> {
+    pub(super) fn parent(&self) -> Option<&dyn Widget> {
         Some(&self.window)
     }
 
@@ -270,10 +272,19 @@ impl Workbench {
     /// serveurs de langage repartent proprement), après avoir proposé
     /// d'enregistrer les documents modifiés.
     pub fn open_folder(self: &Rc<Self>, dir: &Path) {
+        self.open_folder_and_file(dir, None);
+    }
+
+    /// Ouvre un dossier et, dedans, un fichier (nouveau projet).
+    pub fn open_folder_and_file(self: &Rc<Self>, dir: &Path, file: Option<&Path>) {
         let dir = workspace::canonical(dir);
         if dir == self.sidebar.root() || !dir.is_dir() {
+            if let Some(f) = file {
+                self.open(f);
+            }
             return;
         }
+        let file = file.map(Path::to_path_buf);
         let me = Rc::downgrade(self);
         self.editors.confirm_discard_all(move |ok| {
             let Some(me) = me.upgrade().filter(|_| ok) else { return };
@@ -281,7 +292,12 @@ impl Workbench {
                 Ok(e) => e,
                 Err(e) => return me.show_error("Impossible d'ouvrir le dossier", &e.to_string()),
             };
-            match std::process::Command::new(exe).arg(&dir).spawn() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg(&dir);
+            if let Some(f) = &file {
+                cmd.arg(f);
+            }
+            match cmd.spawn() {
                 Ok(_) => me.quit_now(),
                 Err(e) => me.show_error("Impossible d'ouvrir le dossier", &e.to_string()),
             }

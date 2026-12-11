@@ -594,6 +594,7 @@ impl Workbench {
                 }),
                 icon: None,
                 indent: 0,
+                tint: None,
             })
             .collect();
         view.frames_list.set_items(frames);
@@ -611,6 +612,7 @@ impl Workbench {
                 subtitle: (!v.kind.is_empty()).then(|| v.kind.clone()),
                 icon: (v.reference > 0).then_some(if v.expanded { StandardIcon::ChevronDown } else { StandardIcon::ChevronRight }),
                 indent: v.depth,
+                tint: None,
             })
             .collect();
         view.vars_list.set_items(vars);

@@ -10,7 +10,7 @@ use nativeui::prelude::*;
 use serde_json::Value;
 
 use super::mod_views::{self, ModView, ViewAction};
-use crate::workspace::{self, FileTree, Row, SearchHit};
+use crate::workspace::{self, FileTree, FolderRole, Row, SearchHit};
 
 /// Commande de l'explorateur, exécutée par le workbench (dialogues,
 /// éditeurs ouverts) : voir `ui/files.rs`.
@@ -24,6 +24,10 @@ pub enum ExplorerCommand {
     Delete(PathBuf),
     /// Montrer dans l'Explorateur, le Finder ou Fichiers.
     Reveal(PathBuf),
+    /// Classe Java ou Kotlin dans ce dossier (package déduit).
+    NewClass(PathBuf),
+    /// Module Maven ou Gradle du projet.
+    NewModule,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +109,9 @@ pub struct Sidebar {
     /// Fichier créé depuis l'explorateur (après écriture de son contenu
     /// initial).
     pub file_created: Signal<PathBuf>,
+    /// Mod Java et Kotlin présent : classes et modules dans l'explorateur.
+    jvm: Cell<bool>,
+    module_button: RefCell<Option<PushButton>>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
     /// Vue d'un Mod affichée (active le Mod au besoin).
@@ -256,6 +263,8 @@ impl Sidebar {
             view_action: Signal::new(),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
+            jvm: Cell::new(false),
+            module_button: RefCell::new(None),
         };
         s.show(View::Explorer);
         s
@@ -302,6 +311,14 @@ impl Sidebar {
 
     /// Met à jour la page Mods et crée les conteneurs et vues contribués.
     pub fn set_mods(self: &Rc<Self>, mods: &[Value]) {
+        let jvm = mods.iter().any(|m| {
+            str_of(m, "state") != "disabled"
+                && m.pointer("/contributes/commands").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c.get("id").and_then(Value::as_str) == Some("java.newModule")))
+        });
+        self.jvm.set(jvm);
+        if let Some(b) = self.module_button.borrow().as_ref() {
+            b.set_visible(jvm);
+        }
         let infos: Vec<ModInfo> = mods
             .iter()
             .map(|m| ModInfo {
@@ -326,6 +343,7 @@ impl Sidebar {
                             _ => StandardIcon::Extensions,
                         }),
                         indent: 0,
+                        tint: None,
                     })
                     .collect(),
             );
@@ -483,7 +501,7 @@ impl Sidebar {
                 .into_iter()
                 .filter(|p| rel(&root, p).to_lowercase().contains(&filter))
                 .take(500)
-                .map(|p| Row { name: rel(&root, &p), path: p, depth: 0, is_dir: false, expanded: false })
+                .map(|p| Row { name: rel(&root, &p), path: p, depth: 0, is_dir: false, expanded: false, role: FolderRole::Plain })
                 .collect()
         };
         self.explorer.set_items(
@@ -491,12 +509,14 @@ impl Sidebar {
                 .map(|r| ListItem {
                     title: r.name.clone(),
                     subtitle: None,
-                    icon: Some(match (r.is_dir, r.expanded) {
-                        (true, true) => StandardIcon::FolderOpen,
-                        (true, false) => StandardIcon::Folder,
+                    icon: Some(match (r.is_dir, r.expanded, r.role) {
+                        (true, _, FolderRole::Module) => StandardIcon::Extensions,
+                        (true, true, _) => StandardIcon::FolderOpen,
+                        (true, false, _) => StandardIcon::Folder,
                         _ => file_icon(&r.path),
                     }),
                     indent: r.depth,
+                    tint: role_color(r.role),
                 })
                 .collect(),
         );
@@ -586,7 +606,17 @@ impl Sidebar {
             });
             a
         };
-        let mut menu = Menu::new("")
+        let mut menu = Menu::new("");
+        if self.jvm.get() {
+            let in_sources = std::iter::successors(Some(dir.as_path()), |p| p.parent())
+                .take_while(|p| p.starts_with(&root))
+                .any(|p| matches!(workspace::folder_role(p), FolderRole::Sources | FolderRole::Tests));
+            if in_sources {
+                menu = menu.action(&act("ctx.new_class", "Nouvelle classe Java ou Kotlin…", ExplorerCommand::NewClass(dir.clone())));
+            }
+            menu = menu.action(&act("ctx.new_module", "Nouveau module…", ExplorerCommand::NewModule)).separator();
+        }
+        let mut menu = menu
             .action(&act("ctx.new_file", "Nouveau fichier…", ExplorerCommand::NewFile(dir.clone())))
             .action(&act("ctx.new_folder", "Nouveau dossier…", ExplorerCommand::NewFolder(dir.clone())))
             .separator();
@@ -628,6 +658,19 @@ impl Sidebar {
             (StandardIcon::Refresh, "Actualiser l'explorateur", 2),
             (StandardIcon::CollapseAll, "Tout replier", 3),
         ];
+        let module = PushButton::new("");
+        module.set_icon(StandardIcon::Extensions);
+        module.set_style(ButtonStyle::Flat);
+        module.set_tool_tip("Nouveau module Java ou Kotlin…");
+        module.set_visible(self.jvm.get());
+        let me = Rc::downgrade(self);
+        module.clicked().connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.explorer_command.emit(&ExplorerCommand::NewModule);
+            }
+        });
+        self.explorer_tools.add_widget(&module);
+        *self.module_button.borrow_mut() = Some(module);
         for (icon, tip, what) in tools {
             let b = PushButton::new("");
             b.set_icon(icon);
@@ -688,6 +731,7 @@ impl Sidebar {
                     subtitle: Some(format!("{}:{}", rel(&root, &h.path), h.line)),
                     icon: None,
                     indent: 0,
+                    tint: None,
                 })
                 .collect(),
         );
@@ -781,6 +825,20 @@ pub fn file_icon(path: &Path) -> StandardIcon {
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "bmp" | "webp" | "tif" | "tiff" | "icns" => StandardIcon::FileImage,
         "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" | "jar" | "war" | "nupkg" | "vsix" => StandardIcon::FileArchive,
         _ => StandardIcon::Document,
+    }
+}
+
+/// Couleur des dossiers d'un projet, lisible en thème clair et sombre :
+/// modules violets, sources bleues, tests verts, ressources ambrées.
+pub fn role_color(role: FolderRole) -> Option<Color> {
+    match role {
+        FolderRole::Module => Some(Color::rgb(0x9a, 0x6b, 0xe0)),
+        FolderRole::Sources => Some(Color::rgb(0x3d, 0x84, 0xe6)),
+        FolderRole::Tests => Some(Color::rgb(0x2e, 0xa8, 0x5c)),
+        FolderRole::Resources => Some(Color::rgb(0xd0, 0x94, 0x1c)),
+        FolderRole::TestResources => Some(Color::rgb(0x8a, 0xa8, 0x2a)),
+        FolderRole::Package => Some(Color::rgb(0x6f, 0x8f, 0xb8)),
+        FolderRole::Plain => None,
     }
 }
 

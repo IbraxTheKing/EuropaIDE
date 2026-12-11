@@ -23,6 +23,7 @@ mod debug;
 mod editors;
 mod files;
 mod generate;
+mod jvm;
 mod language;
 mod mod_views;
 mod navigation;
@@ -625,6 +626,12 @@ impl Workbench {
             }
         });
         let w2 = weak.clone();
+        let new_project = self.action("project.new", "Nouveau projet Java ou Kotlin…", None, move |_| {
+            if let Some(me) = w2() {
+                me.show_new_project();
+            }
+        });
+        let w2 = weak.clone();
         let new_folder = self.action("file.new_folder", "Nouveau dossier…", None, move |w| {
             if let Some(me) = w2() {
                 me.prompt_new_folder(&w.new_item_dir());
@@ -759,6 +766,7 @@ impl Workbench {
             Menu::new("Fichier")
                 .action(&new_file)
                 .action(&new_folder)
+                .action(&new_project)
                 .separator()
                 .action(&open_file)
                 .action(&open_folder)
