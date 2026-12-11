@@ -83,10 +83,10 @@ impl Workbench {
         self.editors.closed.connect(move |p| {
             if let Some(me) = me.upgrade() {
                 me.lang.borrow_mut().dirty.remove(p);
+                // Les diagnostics restent : les serveurs de projet (JDT LS)
+                // les publient aussi pour les fichiers fermés, et les autres
+                // les effacent eux-mêmes à la fermeture.
                 me.post_to_mods(json!({"type": "didClose", "path": p.to_string_lossy()}));
-                me.lang.borrow_mut().diagnostics.remove(&path_key(p));
-                me.lang.borrow_mut().raw_diagnostics.remove(&path_key(p));
-                me.refresh_problems();
             }
         });
         let me = Rc::downgrade(self);
@@ -123,6 +123,8 @@ impl Workbench {
             "language": self.language_of(path),
             "text": editor.contents(),
         }));
+        // Diagnostics déjà publiés (pom.xml signalé par JDT LS à l'import…).
+        self.refresh_problems();
     }
 
     /// Grammaire et caractères de complétion d'un éditeur.
