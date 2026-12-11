@@ -2,10 +2,10 @@
   "$schema": "https://schemas.europaide.org/edition/v1.json",
   "manifestVersion": 1,
   "edition": {
-    "id": "com.europaide.edition.base",
-    "name": "EuropaIDE",
+    "id": "com.europaide.edition.core",
+    "name": "EuropaIDE Core",
     "version": "0.1.0",
-    "description": "Mods présents dans toutes les éditions : Git, Docker/Podman, HTML/CSS/JSON et Intelligence (IA facultative, désactivée par défaut). Les autres éditions l'étendent (« extends »)."
+    "description": "Édition de base, avec seulement les Mods principaux : Git, Docker/Podman, HTML/CSS/JSON et Intelligence (IA facultative, désactivée par défaut). Les autres éditions, comme EuropaIDE Café (Java et Kotlin), l'étendent (« extends »)."
   },
   "core": { "version": "0.1.0" },
   "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],

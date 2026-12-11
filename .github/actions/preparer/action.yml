@@ -1,0 +1,91 @@
+name: Préparer la construction
+description: >
+  NativeUI (sous-module privé), GTK 4 sous Linux, environnement MSVC sous
+  Windows, Rust, Ninja et vcpkg (avec cache des paquets). Commun aux workflows
+  CI et Éditions.
+
+inputs:
+  nativeui-token:
+    description: Jeton en lecture seule sur IbraxTheKing/nativeui (secret NATIVEUI_TOKEN).
+    required: false
+    default: ""
+  require-shell:
+    description: "true : échoue sans jeton (paquets) ; false : Core seul sans jeton (CI)."
+    required: false
+    default: "false"
+  cache-key:
+    description: Préfixe de la clé du cache vcpkg (en général le preset).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # NativeUI est un dépôt privé : le jeton par défaut de la CI ne peut pas
+    # le lire. Avec le secret NATIVEUI_TOKEN (jeton en lecture seule sur
+    # IbraxTheKing/nativeui), le shell est construit ; sans lui, seul le Core.
+    - name: NativeUI (sous-module privé)
+      shell: bash
+      env:
+        NATIVEUI_TOKEN: ${{ inputs.nativeui-token }}
+        REQUIRE_SHELL: ${{ inputs.require-shell }}
+      run: |
+        if [ -z "$NATIVEUI_TOKEN" ]; then
+          if [ "$REQUIRE_SHELL" = "true" ]; then
+            echo "::error::Secret NATIVEUI_TOKEN absent : impossible de construire l'interface."
+            exit 1
+          fi
+          echo "::warning::Secret NATIVEUI_TOKEN absent : shell non construit (Core seul)."
+          echo "EUROPA_SHELL=OFF" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        # actions/checkout a posé un en-tête d'authentification avec le jeton
+        # par défaut (sans accès à NativeUI) : on le vide pour ce clone.
+        git -c "http.https://github.com/.extraheader=" \
+            -c "url.https://x-access-token:${NATIVEUI_TOKEN}@github.com/.insteadOf=https://github.com/" \
+            submodule update --init external/nativeui
+        echo "EUROPA_SHELL=ON" >> "$GITHUB_ENV"
+
+    - name: GTK 4 et libadwaita (Linux)
+      if: runner.os == 'Linux' && env.EUROPA_SHELL == 'ON'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
+    - name: Environnement MSVC (Windows)
+      if: runner.os == 'Windows'
+      uses: ilammy/msvc-dev-cmd@v1
+
+    # Après l'environnement MSVC, qui impose son propre VCPKG_ROOT (celui de
+    # Visual Studio).
+    - name: Chemins vcpkg
+      shell: bash
+      run: |
+        echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+        echo "VCPKG_DEFAULT_BINARY_CACHE=$RUNNER_TEMP/vcpkg-cache" >> "$GITHUB_ENV"
+
+    - name: Rust stable
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        # rustup réclame rust-src au premier appel de rustc ; plusieurs
+        # rustc lancés en parallèle par cargo test se battaient alors pour
+        # l'installer (« detected conflict »). On l'installe ici, une fois.
+        components: rust-src
+
+    - name: Ninja
+      shell: bash
+      run: pip install ninja
+
+    - name: vcpkg
+      shell: bash
+      run: |
+        mkdir -p "$VCPKG_ROOT" "$VCPKG_DEFAULT_BINARY_CACHE"
+        cd "$VCPKG_ROOT"
+        git init -q
+        git fetch -q --depth 1 https://github.com/microsoft/vcpkg "$VCPKG_COMMIT"
+        git checkout -q FETCH_HEAD
+        if [ "$RUNNER_OS" = "Windows" ]; then ./bootstrap-vcpkg.bat -disableMetrics; else ./bootstrap-vcpkg.sh -disableMetrics; fi
+
+    - name: Cache des paquets vcpkg
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+        key: vcpkg-${{ inputs.cache-key }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('vcpkg.json') }}

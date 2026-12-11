@@ -1,0 +1,5 @@
+# Reglages propres a chaque generateur CPack (lu par cpack).
+if(CPACK_GENERATOR STREQUAL "DEB")
+  # Le .deb s'installe sous /usr ; l'archive .tar.gz reste relocalisable.
+  set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+endif()
