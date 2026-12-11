@@ -70,6 +70,7 @@ Json client_capabilities() {
           {"workspaceFolders", true},
           {"applyEdit", true},
           {"workspaceEdit", {{"documentChanges", true}, {"resourceOperations", {"create", "rename", "delete"}}}},
+          {"fileOperations", {{"willRename", true}, {"didRename", true}}},
           {"executeCommand", {{"dynamicRegistration", false}}},
           {"symbol", {{"symbolKind", {{"valueSet", symbol_kinds}}}}},
           {"didChangeConfiguration", {{"dynamicRegistration", false}}}}},

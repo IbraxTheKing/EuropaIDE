@@ -21,6 +21,8 @@ pub enum ExplorerCommand {
     NewFolder(PathBuf),
     Open(PathBuf),
     Rename(PathBuf),
+    /// Déplacer vers un autre dossier (avec refactorisation).
+    Move(PathBuf),
     Delete(PathBuf),
     /// Montrer dans l'Explorateur, le Finder ou Fichiers.
     Reveal(PathBuf),
@@ -654,7 +656,11 @@ impl Sidebar {
         menu = menu.action(&copy("ctx.copy_rel", "Copier le chemin relatif", rel(&root, &path)));
         if target.is_some() {
             let rename = act("ctx.rename", "Renommer…", ExplorerCommand::Rename(path.clone())).with_shortcut("F2");
-            menu = menu.separator().action(&rename).action(&act("ctx.delete", "Supprimer", ExplorerCommand::Delete(path.clone())));
+            menu = menu
+                .separator()
+                .action(&rename)
+                .action(&act("ctx.move", "Déplacer vers…", ExplorerCommand::Move(path.clone())))
+                .action(&act("ctx.delete", "Supprimer", ExplorerCommand::Delete(path.clone())));
         } else {
             let me = me.clone();
             let refresh = Action::new("ctx.refresh", "Actualiser");

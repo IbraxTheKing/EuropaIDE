@@ -253,6 +253,23 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<u32> {
     Some(10 + gaps)
 }
 
+/// Chemin → URI `file://` (même encodage que l'hôte : `C:\\x` → `file:///C:/x`).
+pub fn path_to_uri(path: &std::path::Path) -> String {
+    let mut p = path.to_string_lossy().replace('\\', "/");
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    let mut out = String::from("file://");
+    for b in p.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// URI `file://` → chemin (décodage pour cent ; `/C:/…` → `C:/…` sous Windows).
 pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     let rest = uri.strip_prefix("file://")?;
@@ -453,6 +470,8 @@ mod tests {
     fn uris_and_locations() {
         assert_eq!(uri_to_path("file:///tmp/mon%20projet/A.java").unwrap(), std::path::PathBuf::from("/tmp/mon projet/A.java"));
         assert_eq!(uri_to_path("file:///C:/src/A.java").unwrap(), std::path::PathBuf::from("C:/src/A.java"));
+        assert_eq!(path_to_uri(std::path::Path::new("/tmp/mon projet/A.java")), "file:///tmp/mon%20projet/A.java");
+        assert_eq!(path_to_uri(std::path::Path::new("C:\\src\\Été.java")), "file:///C:/src/%C3%89t%C3%A9.java");
         assert!(uri_to_path("jdt://contents/rt.jar/java.util/List.class").is_none());
         let one = json!({"uri": "file:///a", "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 9}}});
         assert_eq!(parse_locations(&one), vec![Location { uri: "file:///a".into(), line: 3, character: 4 }]);
