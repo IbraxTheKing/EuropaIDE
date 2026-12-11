@@ -202,12 +202,18 @@ impl NewProjectForm {
         let language = SegmentedControl::new(&["Java", "Kotlin"]);
         language.set_current_index(Some(0));
         grid.add_widget(&label("Langage"), 2, 0);
-        grid.add_widget(&language, 2, 1);
+        let language_row = HBoxLayout::with_spacing(0);
+        language_row.add_widget(&language);
+        language_row.add_stretch();
+        grid.add_widget(&language_row, 2, 1);
 
         let tool = SegmentedControl::new(&["Maven", "Gradle"]);
         tool.set_current_index(Some(0));
         grid.add_widget(&label("Construction"), 3, 0);
-        grid.add_widget(&tool, 3, 1);
+        let tool_row = HBoxLayout::with_spacing(0);
+        tool_row.add_widget(&tool);
+        tool_row.add_stretch();
+        grid.add_widget(&tool_row, 3, 1);
 
         let group = LineEdit::new();
         group.set_text("com.example");
