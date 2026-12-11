@@ -58,6 +58,8 @@ struct Palette {
     text: Color,
     gutter_text: Color,
     gutter_current: Color,
+    /// Icône ▶ des lignes lançables.
+    run: Color,
     current_line: Color,
     selection: Color,
     selection_inactive: Color,
@@ -107,6 +109,7 @@ impl Palette {
                 text: Color::hex("#d4d4d4"),
                 gutter_text: Color::hex("#6e7681"),
                 gutter_current: Color::hex("#cccccc"),
+                run: Color::hex("#57a64a"),
                 current_line: Color::rgba(255, 255, 255, 10),
                 selection: a.accent.with_alpha(90),
                 selection_inactive: Color::rgba(255, 255, 255, 30),
@@ -133,6 +136,7 @@ impl Palette {
                 text: Color::hex("#1f1f1f"),
                 gutter_text: Color::hex("#8c8c8c"),
                 gutter_current: Color::hex("#1f1f1f"),
+                run: Color::hex("#3a8f2c"),
                 current_line: Color::rgba(0, 0, 0, 10),
                 selection: a.accent.with_alpha(70),
                 selection_inactive: Color::rgba(0, 0, 0, 25),
@@ -269,6 +273,8 @@ struct State {
     /// Points d'arrêt (lignes, à partir de 0) et ligne où le débogueur est arrêté.
     breakpoints: Vec<usize>,
     exec_line: Option<usize>,
+    /// Reconnaît les lignes lançables (`main`) : icône ▶ dans la gouttière.
+    run_marker: Option<fn(&str) -> bool>,
     hover: Option<Hover>,
     /// Position du pointeur au-dessus du texte (survol en attente).
     hover_probe: Option<Pos>,
@@ -308,6 +314,8 @@ struct Hover {
 
 /// Largeur de la colonne des points d'arrêt, à gauche des numéros de ligne.
 const BREAKPOINT_COLUMN: f32 = 16.0;
+/// Colonne des icônes ▶ (à droite des numéros de ligne).
+const RUN_COLUMN: f32 = 16.0;
 
 impl State {
     fn m(&self) -> CanvasMetrics {
@@ -316,7 +324,15 @@ impl State {
 
     fn gutter_width(&self) -> f32 {
         let digits = self.buf.line_count().max(99).to_string().len();
-        BREAKPOINT_COLUMN + (digits as f32 + 2.0) * self.m().char_width + 8.0
+        BREAKPOINT_COLUMN + (digits as f32 + 2.0) * self.m().char_width + 8.0 + self.run_column()
+    }
+
+    fn run_column(&self) -> f32 {
+        if self.run_marker.is_some() { RUN_COLUMN } else { 0.0 }
+    }
+
+    fn is_run_line(&self, line: usize) -> bool {
+        line < self.buf.line_count() && self.run_marker.is_some_and(|f| f(self.buf.line(line)))
     }
 
     fn text_x(&self) -> f32 {
@@ -817,6 +833,8 @@ pub struct CodeEditor {
     pub completion_requested: Signal<Option<char>>,
     /// Clic dans la colonne des points d'arrêt (ligne, à partir de 0).
     pub breakpoint_toggled: Signal<usize>,
+    /// Clic sur l'icône ▶ d'une ligne lançable (ligne, à partir de 0).
+    pub run_requested: Signal<usize>,
     /// Ctrl+clic sur un symbole : aller à sa définition.
     pub definition_requested: Signal<Pos>,
     /// Élément choisi dans une liste ouverte par `show_choices`.
@@ -871,6 +889,7 @@ impl CodeEditor {
                 completion: None,
                 breakpoints: Vec::new(),
                 exec_line: None,
+                run_marker: None,
                 hover: None,
                 hover_probe: None,
             }),
@@ -880,6 +899,7 @@ impl CodeEditor {
             cursor_moved: Signal::new(),
             completion_requested: Signal::new(),
             breakpoint_toggled: Signal::new(),
+            run_requested: Signal::new(),
             definition_requested: Signal::new(),
             choice_made: Signal::new(),
             unhandled_key: Signal::new(),
@@ -1200,6 +1220,12 @@ impl CodeEditor {
         }
         st.hover = Some(Hover { at, lines });
         drop(st);
+        self.redraw();
+    }
+
+    /// Reconnaissance des lignes lançables (icône ▶ dans la gouttière).
+    pub fn set_run_marker(&self, marker: Option<fn(&str) -> bool>) {
+        self.st.borrow_mut().run_marker = marker;
         self.redraw();
     }
 
@@ -1584,6 +1610,14 @@ impl CodeEditor {
                     }
                     return;
                 }
+                if in_gutter && p.x >= st.gutter_width() - st.run_column() {
+                    let line = ((p.y + st.scroll_y) / st.m().line_height).floor().max(0.0) as usize;
+                    if st.is_run_line(line) {
+                        drop(st);
+                        self.run_requested.emit(&line);
+                        return;
+                    }
+                }
                 if p.modifiers.primary && !in_gutter && p.clicks == 1 {
                     st.set_cursor(pos, false);
                     st.drag = Drag::None;
@@ -1874,8 +1908,17 @@ impl CodeEditor {
         for l in first..last {
             let y = l as f32 * lh - st.scroll_y;
             let n = (l + 1).to_string();
-            let x = gutter - (n.len() as f32 + 1.0) * m.char_width;
+            let x = gutter - st.run_column() - (n.len() as f32 + 1.0) * m.char_width;
             let color = if l == st.cursor.line { pal.gutter_current } else { pal.gutter_text };
+            if st.is_run_line(l) {
+                // Triangle vert ▶ (bandes verticales de hauteur décroissante).
+                let (x0, cy) = (gutter - RUN_COLUMN + 3.0, y + lh / 2.0);
+                for k in 0..8 {
+                    let kf = k as f32;
+                    let half = 5.0 - kf * 5.0 / 8.0;
+                    ops.push(DrawOp::Rect { x: x0 + kf, y: cy - half, width: 1.0, height: 2.0 * half, color: pal.run });
+                }
+            }
             ops.push(DrawOp::Text { x, y, text: n, color, bold: false, italic: false });
             // Point d'arrêt : disque rouge (trois rectangles), flèche si arrêté.
             let cy = y + lh / 2.0;

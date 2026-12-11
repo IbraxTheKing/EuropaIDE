@@ -74,6 +74,8 @@ pub struct Editors {
     pub definition_requested: Signal<(PathBuf, Pos)>,
     /// Clic dans la colonne des points d'arrêt (ligne à partir de 0).
     pub breakpoint_toggled: Signal<(PathBuf, usize)>,
+    /// Clic sur l'icône ▶ d'une fonction `main` (ligne à partir de 0).
+    pub run_requested: Signal<(PathBuf, usize)>,
     /// Choix dans une liste ouverte par `CodeEditor::show_choices`.
     pub choice_made: Signal<(PathBuf, usize)>,
     /// Touche non traitée par un éditeur (raccourcis F5, F12…).
@@ -108,6 +110,7 @@ impl Editors {
             completion_requested: Signal::new(),
             definition_requested: Signal::new(),
             breakpoint_toggled: Signal::new(),
+            run_requested: Signal::new(),
             choice_made: Signal::new(),
             editor_key: Signal::new(),
             context_command: Signal::new(),
@@ -214,6 +217,15 @@ impl Editors {
             }
         };
         let editor = CodeEditor::new(&text);
+        editor.set_run_marker(run_marker_for(path));
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.run_requested.connect(move |line| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.run_requested.emit(&(p, *line));
+            }
+        });
         let w = Rc::downgrade(self);
         let p = path.to_path_buf();
         editor.edited.connect(move |_| {
@@ -777,5 +789,53 @@ mod tests {
         ed.open(&file);
         assert_eq!(ed.tabs.count(), 1);
         assert!(got.borrow().contains("binaire"));
+    }
+}
+
+/// Lignes qui déclarent un point d'entrée, selon le langage du fichier.
+fn run_marker_for(path: &Path) -> Option<fn(&str) -> bool> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("java") => Some(is_java_main),
+        Some("kt") => Some(is_kotlin_main),
+        _ => None,
+    }
+}
+
+/// `public static void main(String[] args)` ou, depuis Java 21, `void main()`.
+pub fn is_java_main(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("//") || t.starts_with('*') {
+        return false;
+    }
+    let Some(i) = t.find("void main(").or_else(|| t.find("void main (")) else { return false };
+    let before = &t[..i];
+    before.split_whitespace().all(|w| matches!(w, "public" | "static" | "protected" | "final" | "synchronized" | "strictfp") || w.starts_with('@'))
+}
+
+/// `fun main(` au niveau du fichier ou dans un `companion object`.
+pub fn is_kotlin_main(line: &str) -> bool {
+    let t = line.trim_start();
+    if t.starts_with("//") || t.starts_with('*') {
+        return false;
+    }
+    let Some(i) = t.find("fun main(") else { return false };
+    t[..i].split_whitespace().all(|w| matches!(w, "public" | "internal" | "suspend") || w.starts_with('@'))
+}
+
+#[cfg(test)]
+mod run_marker_tests {
+    use super::*;
+
+    #[test]
+    fn detects_entry_points() {
+        assert!(is_java_main("    public static void main(String[] args) {"));
+        assert!(is_java_main("void main() {"));
+        assert!(!is_java_main("    // public static void main(String[] args)"));
+        assert!(!is_java_main("    main(args);"));
+        assert!(!is_java_main("    private void mainLoop() {"));
+        assert!(is_kotlin_main("fun main() {"));
+        assert!(is_kotlin_main("fun main(args: Array<String>) {"));
+        assert!(is_kotlin_main("    @JvmStatic fun main(args: Array<String>) {"));
+        assert!(!is_kotlin_main("    val x = fun main() {}") );
     }
 }
