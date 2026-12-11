@@ -46,6 +46,11 @@ const CAPTURED: &[&str] = &[
 ];
 /// Lignes visibles de la liste de complétion.
 const COMPLETION_ROWS: usize = 10;
+/// Attente avant d'afficher la documentation sous le pointeur.
+const HOVER_DELAY_MS: u64 = 550;
+const HOVER_MAX_LINES: usize = 14;
+/// Paires fermées automatiquement à la frappe.
+const PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\'')];
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -53,6 +58,8 @@ struct Palette {
     text: Color,
     gutter_text: Color,
     gutter_current: Color,
+    /// Icône ▶ des lignes lançables.
+    run: Color,
     current_line: Color,
     selection: Color,
     selection_inactive: Color,
@@ -68,6 +75,8 @@ struct Palette {
     popup_border: Color,
     popup_selected: Color,
     dim: Color,
+    occurrence: Color,
+    brace: Color,
 }
 
 fn token_index(t: Token) -> usize {
@@ -100,6 +109,7 @@ impl Palette {
                 text: Color::hex("#d4d4d4"),
                 gutter_text: Color::hex("#6e7681"),
                 gutter_current: Color::hex("#cccccc"),
+                run: Color::hex("#57a64a"),
                 current_line: Color::rgba(255, 255, 255, 10),
                 selection: a.accent.with_alpha(90),
                 selection_inactive: Color::rgba(255, 255, 255, 30),
@@ -117,6 +127,8 @@ impl Palette {
                 popup_border: Color::hex("#454545"),
                 popup_selected: a.accent.with_alpha(110),
                 dim: Color::hex("#8b949e"),
+                occurrence: Color::rgba(255, 255, 255, 22),
+                brace: Color::rgba(90, 160, 255, 70),
             }
         } else {
             Self {
@@ -124,6 +136,7 @@ impl Palette {
                 text: Color::hex("#1f1f1f"),
                 gutter_text: Color::hex("#8c8c8c"),
                 gutter_current: Color::hex("#1f1f1f"),
+                run: Color::hex("#3a8f2c"),
                 current_line: Color::rgba(0, 0, 0, 10),
                 selection: a.accent.with_alpha(70),
                 selection_inactive: Color::rgba(0, 0, 0, 25),
@@ -141,6 +154,8 @@ impl Palette {
                 popup_border: Color::hex("#c8c8c8"),
                 popup_selected: a.accent.with_alpha(70),
                 dim: Color::hex("#6e7781"),
+                occurrence: Color::rgba(0, 0, 0, 18),
+                brace: Color::rgba(40, 110, 230, 55),
             }
         }
     }
@@ -255,6 +270,14 @@ struct State {
     /// Diagnostics du serveur de langage, triés.
     marks: Vec<Mark>,
     completion: Option<Completion>,
+    /// Points d'arrêt (lignes, à partir de 0) et ligne où le débogueur est arrêté.
+    breakpoints: Vec<usize>,
+    exec_line: Option<usize>,
+    /// Reconnaît les lignes lançables (`main`) : icône ▶ dans la gouttière.
+    run_marker: Option<fn(&str) -> bool>,
+    hover: Option<Hover>,
+    /// Position du pointeur au-dessus du texte (survol en attente).
+    hover_probe: Option<Pos>,
 }
 
 /// Diagnostic placé dans le texte (positions en octets).
@@ -276,7 +299,23 @@ struct Completion {
     top: usize,
     /// Début du mot complété.
     start: Pos,
+    /// Liste de choix (actions rapides) : pas de filtrage ni d'insertion,
+    /// le choix est signalé par `choice_made`.
+    choice: bool,
+    /// Choix multiple (cases à cocher, Espace) : signalé par `choices_checked`.
+    checked: Option<Vec<bool>>,
 }
+
+/// Documentation affichée au survol (lignes), ancrée à une position.
+struct Hover {
+    at: Pos,
+    lines: Vec<String>,
+}
+
+/// Largeur de la colonne des points d'arrêt, à gauche des numéros de ligne.
+const BREAKPOINT_COLUMN: f32 = 16.0;
+/// Colonne des icônes ▶ (à droite des numéros de ligne).
+const RUN_COLUMN: f32 = 16.0;
 
 impl State {
     fn m(&self) -> CanvasMetrics {
@@ -285,7 +324,15 @@ impl State {
 
     fn gutter_width(&self) -> f32 {
         let digits = self.buf.line_count().max(99).to_string().len();
-        (digits as f32 + 2.0) * self.m().char_width + 8.0
+        BREAKPOINT_COLUMN + (digits as f32 + 2.0) * self.m().char_width + 8.0 + self.run_column()
+    }
+
+    fn run_column(&self) -> f32 {
+        if self.run_marker.is_some() { RUN_COLUMN } else { 0.0 }
+    }
+
+    fn is_run_line(&self, line: usize) -> bool {
+        line < self.buf.line_count() && self.run_marker.is_some_and(|f| f(self.buf.line(line)))
     }
 
     fn text_x(&self) -> f32 {
@@ -485,6 +532,9 @@ impl State {
     fn filter_completion(&mut self) {
         let cur = self.cursor;
         let Some(c) = self.completion.as_ref() else { return };
+        if c.choice {
+            return;
+        }
         let start = c.start;
         if cur.line != start.line || cur.column < start.column || self.has_selection() {
             self.completion = None;
@@ -542,6 +592,97 @@ impl State {
         self.anchor = p;
         self.goal = None;
         self.typing = false;
+    }
+
+    /// Frappe d'un texte, avec les paires automatiques : une ouvrante
+    /// insère sa fermante (ou entoure la sélection), une fermante déjà
+    /// présente est sautée.
+    fn type_text(&mut self, text: &str) {
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return self.insert(text, true);
+        };
+        let line = self.buf.line(self.cursor.line).to_string();
+        let col = self.cursor.column.min(line.len());
+        let next = line[col..].chars().next();
+        let prev = line[..col].chars().next_back();
+        if !self.has_selection() && next == Some(ch) && PAIRS.iter().any(|&(_, c)| c == ch) {
+            // Fermante (ou guillemet fermant) déjà là : on la saute.
+            let p = Pos::new(self.cursor.line, col + ch.len_utf8());
+            self.set_cursor(p, false);
+            self.typing = false;
+            return;
+        }
+        let Some(&(open, close)) = PAIRS.iter().find(|&&(o, _)| o == ch) else {
+            return self.insert(text, true);
+        };
+        if self.has_selection() && self.anchor.line == self.cursor.line {
+            let (a, b) = self.selection();
+            let inner = self.buf.line(a.line)[a.column..b.column].to_string();
+            self.buf.undo_boundary();
+            self.edit(a, b, &format!("{open}{inner}{close}"));
+            self.anchor = Pos::new(a.line, a.column + open.len_utf8());
+            self.cursor = Pos::new(a.line, a.column + open.len_utf8() + inner.len());
+            self.typing = false;
+            return;
+        }
+        let free_after = next.is_none_or(|n| n.is_whitespace() || ")]};,".contains(n));
+        let quote = open == close;
+        let ok = free_after && (!quote || prev.is_none_or(|p| !p.is_alphanumeric() && p != open && p != '\\'));
+        if !ok {
+            return self.insert(text, true);
+        }
+        self.insert(&format!("{open}{close}"), true);
+        let c = self.cursor;
+        self.set_cursor(Pos::new(c.line, c.column - close.len_utf8()), false);
+        self.typing = true;
+    }
+
+    /// Curseur entre une ouvrante et sa fermante (`(|)`, `"|"`).
+    fn inside_empty_pair(&self) -> bool {
+        let line = self.buf.line(self.cursor.line);
+        let col = self.cursor.column.min(line.len());
+        let (prev, next) = (line[..col].chars().next_back(), line[col..].chars().next());
+        PAIRS.iter().any(|&(o, c)| prev == Some(o) && next == Some(c))
+    }
+
+    /// Accolade, parenthèse ou crochet au curseur (ou juste avant) et sa
+    /// correspondante.
+    fn matching_brace(&self) -> Option<(Pos, Pos)> {
+        let line = self.buf.line(self.cursor.line);
+        let col = self.cursor.column.min(line.len());
+        let candidates = [line[col..].chars().next().map(|c| (col, c)), line[..col].char_indices().next_back()];
+        for (at, ch) in candidates.into_iter().flatten() {
+            let (forward, open, close) = match ch {
+                '(' | '[' | '{' => (true, ch, PAIRS.iter().find(|p| p.0 == ch)?.1),
+                ')' | ']' | '}' => (false, PAIRS.iter().find(|p| p.1 == ch)?.0, ch),
+                _ => continue,
+            };
+            let start = Pos::new(self.cursor.line, at);
+            let mut depth = 0i32;
+            let n = self.buf.line_count();
+            let lines: Box<dyn Iterator<Item = usize>> = if forward { Box::new(start.line..n.min(start.line + 2000)) } else { Box::new((start.line.saturating_sub(2000)..=start.line).rev()) };
+            for l in lines {
+                let text = self.buf.line(l);
+                let chars: Vec<(usize, char)> = text.char_indices().collect();
+                let iter: Box<dyn Iterator<Item = &(usize, char)>> = if forward { Box::new(chars.iter()) } else { Box::new(chars.iter().rev()) };
+                for &(i, c) in iter {
+                    if l == start.line && ((forward && i < at) || (!forward && i > at)) {
+                        continue;
+                    }
+                    if c == open {
+                        depth += if forward { 1 } else { -1 };
+                    } else if c == close {
+                        depth += if forward { -1 } else { 1 };
+                    }
+                    if depth == 0 {
+                        return Some((start, Pos::new(l, i)));
+                    }
+                }
+            }
+            return None;
+        }
+        None
     }
 
     fn newline(&mut self) {
@@ -690,6 +831,24 @@ pub struct CodeEditor {
     /// Complétion demandée : caractère déclencheur, ou `None` (Ctrl+Espace,
     /// frappe d'un mot).
     pub completion_requested: Signal<Option<char>>,
+    /// Clic dans la colonne des points d'arrêt (ligne, à partir de 0).
+    pub breakpoint_toggled: Signal<usize>,
+    /// Clic sur l'icône ▶ d'une ligne lançable (ligne, à partir de 0).
+    pub run_requested: Signal<usize>,
+    /// Ctrl+clic sur un symbole : aller à sa définition.
+    pub definition_requested: Signal<Pos>,
+    /// Élément choisi dans une liste ouverte par `show_choices`.
+    pub choice_made: Signal<usize>,
+    /// Touche que l'éditeur ne traite pas (F5, F9, F12…) : le canvas la
+    /// garde quand il a le focus, l'interface la passe aux actions.
+    pub unhandled_key: Signal<KeyEvent>,
+    /// Le pointeur s'est arrêté sur une position du texte (documentation).
+    pub hover_requested: Signal<Pos>,
+    /// Ctrl+Espace : menu « Générer » (constructeur, accesseurs…).
+    pub generate_requested: Signal<()>,
+    /// Choix multiple validé : indices cochés.
+    pub choices_checked: Signal<Vec<usize>>,
+    hover_timer: Timer,
     weak: RefCell<Weak<CodeEditor>>,
     redraw_pending: Cell<bool>,
     hl: RefCell<Option<Highlighter>>,
@@ -728,11 +887,25 @@ impl CodeEditor {
                 dirty_from: 0,
                 marks: Vec::new(),
                 completion: None,
+                breakpoints: Vec::new(),
+                exec_line: None,
+                run_marker: None,
+                hover: None,
+                hover_probe: None,
             }),
+            hover_timer: Timer::with_interval(HOVER_DELAY_MS),
             blink: Timer::with_interval(CARET_BLINK_MS),
             edited: Signal::new(),
             cursor_moved: Signal::new(),
             completion_requested: Signal::new(),
+            breakpoint_toggled: Signal::new(),
+            run_requested: Signal::new(),
+            definition_requested: Signal::new(),
+            choice_made: Signal::new(),
+            unhandled_key: Signal::new(),
+            hover_requested: Signal::new(),
+            generate_requested: Signal::new(),
+            choices_checked: Signal::new(),
             weak: RefCell::new(Weak::new()),
             redraw_pending: Cell::new(false),
             hl: RefCell::new(None),
@@ -811,9 +984,20 @@ impl CodeEditor {
             }
         });
         let w = Rc::downgrade(self);
+        self.hover_timer.timeout().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.hover_timer.stop();
+                let probe = me.st.borrow().hover_probe;
+                if let Some(p) = probe {
+                    me.hover_requested.emit(&p);
+                }
+            }
+        });
+        let w = Rc::downgrade(self);
         c.scrolled().connect(move |&(dx, dy)| {
             if let Some(me) = w.upgrade() {
                 let mut st = me.st.borrow_mut();
+                st.hover = None;
                 st.scroll_x += dx;
                 st.scroll_y += dy;
                 st.clamp_scroll();
@@ -981,10 +1165,106 @@ impl CodeEditor {
                 st.completion = None;
                 return;
             }
-            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start });
+            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start, choice: false, checked: None });
             st.filter_completion();
         }
         self.redraw();
+    }
+
+    /// Liste de choix sous le curseur (actions rapides, imports…) ; le choix
+    /// arrive par `choice_made` (indice dans `labels`).
+    pub fn show_choices(&self, labels: Vec<(String, String)>) {
+        {
+            let mut st = self.st.borrow_mut();
+            if labels.is_empty() {
+                st.completion = None;
+                return;
+            }
+            let items: Vec<CompletionItem> = labels
+                .into_iter()
+                .map(|(label, detail)| CompletionItem {
+                    filter: label.clone(),
+                    sort: String::new(),
+                    insert: String::new(),
+                    label,
+                    detail,
+                    kind: 0,
+                    snippet: false,
+                    edit: None,
+                })
+                .collect();
+            let shown = (0..items.len()).collect();
+            let start = st.cursor;
+            st.completion = Some(Completion { items, shown, selected: 0, top: 0, start, choice: true, checked: None });
+        }
+        self.redraw();
+    }
+
+    /// Liste à cocher sous le curseur (Espace coche, Entrée valide) ; les
+    /// indices cochés arrivent par `choices_checked`.
+    pub fn show_checklist(&self, labels: Vec<(String, String)>, checked: Vec<bool>) {
+        self.show_choices(labels);
+        if let Some(c) = self.st.borrow_mut().completion.as_mut() {
+            c.checked = Some(checked);
+        }
+        self.redraw();
+    }
+
+    /// Documentation au survol de `at` (texte brut ou Markdown simple).
+    pub fn show_hover(&self, at: Pos, text: &str) {
+        let lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.starts_with("```")).take(HOVER_MAX_LINES).collect();
+        let mut st = self.st.borrow_mut();
+        // Le pointeur est parti entre-temps.
+        if lines.is_empty() || st.hover_probe != Some(at) || st.completion.is_some() {
+            return;
+        }
+        st.hover = Some(Hover { at, lines });
+        drop(st);
+        self.redraw();
+    }
+
+    /// Reconnaissance des lignes lançables (icône ▶ dans la gouttière).
+    pub fn set_run_marker(&self, marker: Option<fn(&str) -> bool>) {
+        self.st.borrow_mut().run_marker = marker;
+        self.redraw();
+    }
+
+    /// Points d'arrêt affichés dans la gouttière.
+    pub fn set_breakpoints(&self, lines: Vec<usize>) {
+        let mut st = self.st.borrow_mut();
+        if st.breakpoints == lines {
+            return;
+        }
+        st.breakpoints = lines;
+        drop(st);
+        self.redraw();
+    }
+
+    /// Ligne où le programme débogué est arrêté (surlignée).
+    pub fn set_exec_line(&self, line: Option<usize>) {
+        let mut st = self.st.borrow_mut();
+        if st.exec_line == line {
+            return;
+        }
+        st.exec_line = line;
+        drop(st);
+        self.redraw();
+    }
+
+    /// Sélection (ancre, curseur), dans l'ordre du texte.
+    pub fn selection(&self) -> (Pos, Pos) {
+        let st = self.st.borrow();
+        (st.anchor.min(st.cursor), st.anchor.max(st.cursor))
+    }
+
+    /// Mot (identifiant) sous le curseur.
+    pub fn word_at_cursor(&self) -> String {
+        let st = self.st.borrow();
+        let (a, b) = st.word_at(st.cursor);
+        if a.line != b.line {
+            return String::new();
+        }
+        st.buf.line(a.line)[a.column..b.column].to_string()
     }
 
     pub fn completion_open(&self) -> bool {
@@ -1003,6 +1283,19 @@ impl CodeEditor {
         let mut st = self.st.borrow_mut();
         let Some(c) = st.completion.take() else { return };
         let Some(&i) = c.shown.get(c.selected) else { return };
+        if let Some(checked) = &c.checked {
+            let picked: Vec<usize> = checked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect();
+            drop(st);
+            self.redraw();
+            self.choices_checked.emit(&picked);
+            return;
+        }
+        if c.choice {
+            drop(st);
+            self.redraw();
+            self.choice_made.emit(&i);
+            return;
+        }
         let item = &c.items[i];
         let cursor = st.cursor;
         let line = st.buf.line(cursor.line).to_string();
@@ -1037,7 +1330,23 @@ impl CodeEditor {
         if text.is_empty() {
             return;
         }
-        self.st.borrow_mut().insert(&text, true);
+        self.st.borrow_mut().hover = None;
+        // Liste à cocher : Espace coche ou décoche.
+        if text == " " {
+            let mut st = self.st.borrow_mut();
+            if let Some(c) = st.completion.as_mut() {
+                if let (Some(checked), Some(&i)) = (c.checked.as_mut(), c.shown.get(c.selected)) {
+                    checked[i] = !checked[i];
+                    drop(st);
+                    self.redraw();
+                    return;
+                }
+            }
+        }
+        if self.st.borrow().completion.as_ref().is_some_and(|c| c.choice) {
+            self.st.borrow_mut().completion = None;
+        }
+        self.st.borrow_mut().type_text(&text);
         self.after_change(true);
         // Complétion : caractère déclencheur, ou début d'un mot.
         let last = text.chars().last().unwrap();
@@ -1067,9 +1376,20 @@ impl CodeEditor {
     }
 
     fn on_key(&self, k: KeyEvent) {
-        let Modifiers { primary, shift: _, alt: _ } = k.modifiers;
-        if k.key == Key::Space && primary {
+        let Modifiers { primary, shift, alt: _ } = k.modifiers;
+        if self.st.borrow_mut().hover.take().is_some() {
+            self.redraw();
+        }
+        // Ctrl+Entrée : complétion ; Ctrl+Espace : générer du code.
+        if k.key == Key::Enter && primary && !shift {
+            self.st.borrow_mut().completion = None;
             self.completion_requested.emit(&None);
+            return;
+        }
+        if k.key == Key::Space && primary {
+            self.st.borrow_mut().completion = None;
+            self.redraw();
+            self.generate_requested.emit(&());
             return;
         }
         if self.completion_open() && !primary {
@@ -1087,6 +1407,13 @@ impl CodeEditor {
                     drop(st);
                     self.accept_completion();
                     return;
+                }
+                _ if c.choice => {
+                    // Une autre touche ferme la liste de choix.
+                    st.completion = None;
+                    drop(st);
+                    self.redraw();
+                    return self.on_key_inner(k);
                 }
                 _ => {
                     drop(st);
@@ -1161,6 +1488,9 @@ impl CodeEditor {
                 if st.has_selection() {
                     let (a, b) = st.selection();
                     st.delete_range(a, b);
+                } else if !primary && st.inside_empty_pair() {
+                    let c = st.cursor;
+                    st.delete_range(Pos::new(c.line, c.column - 1), Pos::new(c.line, c.column + 1));
                 } else {
                     let p = st.left(st.cursor, primary);
                     let c = st.cursor;
@@ -1177,12 +1507,14 @@ impl CodeEditor {
                     st.delete_range(c, p);
                 }
             }
-            Key::Enter if primary => {
-                // Ctrl+Entrée : nouvelle ligne sous la ligne courante (Maj : au-dessus).
+            Key::Enter if primary || shift => {
+                // Maj+Entrée : nouvelle ligne sous la ligne courante
+                // (Ctrl+Maj+Entrée : au-dessus), comme IntelliJ.
+                let above = primary;
                 let l = st.cursor.line;
-                let p = if shift { Pos::new(l, 0) } else { Pos::new(l, st.line_len(l)) };
+                let p = if above { Pos::new(l, 0) } else { Pos::new(l, st.line_len(l)) };
                 st.set_cursor(p, false);
-                if shift {
+                if above {
                     let indent = leading_whitespace(st.buf.line(l)).to_string();
                     st.insert(&format!("{indent}\n"), false);
                     let p = Pos::new(l, indent.len());
@@ -1230,7 +1562,11 @@ impl CodeEditor {
             }
             Key::Char('z') if primary => st.undo(shift),
             Key::Char('y') if primary => st.undo(true),
-            _ => return,
+            _ => {
+                drop(st);
+                self.unhandled_key.emit(&k);
+                return;
+            }
         }
         if !keep_goal {
             st.goal = None;
@@ -1243,6 +1579,9 @@ impl CodeEditor {
         let mut st = self.st.borrow_mut();
         if p.phase == PointerPhase::Down {
             st.completion = None;
+            st.hover = None;
+            st.hover_probe = None;
+            self.hover_timer.stop();
         }
         let in_gutter = p.x < st.gutter_width();
         let in_scrollbar = p.x >= st.size.0 - SCROLLBAR && st.max_scroll_y() > 0.0;
@@ -1263,6 +1602,30 @@ impl CodeEditor {
                     return;
                 }
                 let pos = st.hit(p.x, p.y);
+                if p.x < BREAKPOINT_COLUMN {
+                    let line = ((p.y + st.scroll_y) / st.m().line_height).floor().max(0.0) as usize;
+                    if line < st.buf.line_count() {
+                        drop(st);
+                        self.breakpoint_toggled.emit(&line);
+                    }
+                    return;
+                }
+                if in_gutter && p.x >= st.gutter_width() - st.run_column() {
+                    let line = ((p.y + st.scroll_y) / st.m().line_height).floor().max(0.0) as usize;
+                    if st.is_run_line(line) {
+                        drop(st);
+                        self.run_requested.emit(&line);
+                        return;
+                    }
+                }
+                if p.modifiers.primary && !in_gutter && p.clicks == 1 {
+                    st.set_cursor(pos, false);
+                    st.drag = Drag::None;
+                    drop(st);
+                    self.after_change(false);
+                    self.definition_requested.emit(&pos);
+                    return;
+                }
                 if in_gutter || p.clicks >= 3 {
                     let (a, b) = st.line_span(pos.line);
                     let a = if p.modifiers.shift { st.anchor.min(a) } else { a };
@@ -1284,6 +1647,28 @@ impl CodeEditor {
                 self.after_change(false);
             }
             PointerPhase::Move => {
+                if p.button == MouseButton::None && !in_gutter && !in_scrollbar {
+                    let pos = st.hit(p.x, p.y);
+                    let over_text = pos.column < st.line_len(pos.line) && ((p.y + st.scroll_y) / st.m().line_height) < st.buf.line_count() as f32;
+                    let (a, b) = st.word_at(pos);
+                    let probe = over_text.then_some(a).filter(|a| *a != b);
+                    if probe != st.hover_probe {
+                        st.hover_probe = probe;
+                        let had = st.hover.as_ref().is_some_and(|h| Some(h.at) != probe);
+                        if had {
+                            st.hover = None;
+                        }
+                        self.hover_timer.stop();
+                        if probe.is_some() {
+                            self.hover_timer.start();
+                        }
+                        if had {
+                            drop(st);
+                            self.redraw();
+                            return;
+                        }
+                    }
+                }
                 match st.drag {
                     Drag::Scrollbar(grab) if p.button == MouseButton::Primary => {
                         scroll_to_thumb(&mut st, p.y - grab);
@@ -1397,11 +1782,24 @@ impl CodeEditor {
         let (sa, sb) = st.selection();
         let has_sel = st.has_selection();
         let mut hl = self.hl.borrow_mut();
+        let braces = if st.focused { st.matching_brace() } else { None };
+        // Autres occurrences du mot sous le curseur (comme IntelliJ).
+        let word = if has_sel {
+            None
+        } else {
+            let (a, b) = st.word_at(st.cursor);
+            let w = &st.buf.line(a.line)[a.column..b.column];
+            (a.line == b.line && w.chars().count() >= 2 && w.chars().all(is_word_char) && !w.chars().all(|c| c.is_ascii_digit())).then(|| w.to_string())
+        };
 
         for l in first..last {
             let y = l as f32 * lh - st.scroll_y;
             let text = st.buf.line(l);
 
+            // Ligne où le débogueur est arrêté.
+            if st.exec_line == Some(l) {
+                ops.push(DrawOp::Rect { x: gutter, y, width: w - gutter, height: lh, color: pal.warning.with_alpha(60) });
+            }
             // Ligne courante (sans sélection).
             if l == st.cursor.line && !has_sel {
                 ops.push(DrawOp::Rect { x: gutter, y, width: w - gutter, height: lh, color: pal.current_line });
@@ -1418,6 +1816,30 @@ impl CodeEditor {
                     if x1 > x0 {
                         let color = if st.focused { pal.selection } else { pal.selection_inactive };
                         ops.push(DrawOp::Rect { x: x0, y, width: x1 - x0, height: lh, color });
+                    }
+                }
+            }
+
+            // Occurrences du mot et accolades assorties.
+            if let Some(word) = &word {
+                for (i, _) in text.match_indices(word.as_str()) {
+                    let before = text[..i].chars().next_back();
+                    let after = text[i + word.len()..].chars().next();
+                    if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+                        continue;
+                    }
+                    let x = text_x + display_col(text, i) as f32 * m.char_width - st.scroll_x;
+                    let wd = word.chars().count() as f32 * m.char_width;
+                    if x + wd > gutter {
+                        ops.push(DrawOp::Rect { x: x.max(gutter), y, width: wd, height: lh, color: pal.occurrence });
+                    }
+                }
+            }
+            if let Some((a, b)) = braces {
+                for p in [a, b].into_iter().filter(|p| p.line == l) {
+                    let x = text_x + display_col(text, p.column) as f32 * m.char_width - st.scroll_x;
+                    if x >= gutter {
+                        ops.push(DrawOp::Rect { x, y, width: m.char_width, height: lh, color: pal.brace });
                     }
                 }
             }
@@ -1486,9 +1908,31 @@ impl CodeEditor {
         for l in first..last {
             let y = l as f32 * lh - st.scroll_y;
             let n = (l + 1).to_string();
-            let x = gutter - (n.len() as f32 + 1.0) * m.char_width;
+            let x = gutter - st.run_column() - (n.len() as f32 + 1.0) * m.char_width;
             let color = if l == st.cursor.line { pal.gutter_current } else { pal.gutter_text };
+            if st.is_run_line(l) {
+                // Triangle vert ▶ (bandes verticales de hauteur décroissante).
+                let (x0, cy) = (gutter - RUN_COLUMN + 3.0, y + lh / 2.0);
+                for k in 0..8 {
+                    let kf = k as f32;
+                    let half = 5.0 - kf * 5.0 / 8.0;
+                    ops.push(DrawOp::Rect { x: x0 + kf, y: cy - half, width: 1.0, height: 2.0 * half, color: pal.run });
+                }
+            }
             ops.push(DrawOp::Text { x, y, text: n, color, bold: false, italic: false });
+            // Point d'arrêt : disque rouge (trois rectangles), flèche si arrêté.
+            let cy = y + lh / 2.0;
+            if st.breakpoints.contains(&l) {
+                let (cx, r) = (BREAKPOINT_COLUMN / 2.0 + 1.0, 4.5);
+                ops.push(DrawOp::Rect { x: cx - r, y: cy - r + 1.5, width: 2.0 * r, height: 2.0 * r - 3.0, color: pal.error });
+                ops.push(DrawOp::Rect { x: cx - r + 1.5, y: cy - r, width: 2.0 * r - 3.0, height: 2.0 * r, color: pal.error });
+            }
+            if st.exec_line == Some(l) {
+                for k in 0..5 {
+                    let kf = k as f32;
+                    ops.push(DrawOp::Rect { x: 4.0 + kf * 1.6, y: cy - 5.0 + kf, width: 1.6, height: 10.0 - 2.0 * kf, color: pal.warning });
+                }
+            }
         }
 
         // Curseur.
@@ -1511,7 +1955,8 @@ impl CodeEditor {
         if let Some(c) = &st.completion {
             let rows = c.shown.len().min(COMPLETION_ROWS);
             let labels = c.shown.iter().map(|&i| &c.items[i]);
-            let label_w = labels.clone().map(|it| it.label.chars().count()).max().unwrap_or(0).clamp(12, 48);
+            let extra = if c.checked.is_some() { 2 } else { 0 };
+            let label_w = labels.clone().map(|it| it.label.chars().count() + extra).max().unwrap_or(0).clamp(12, 60);
             let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
             let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
             let pw = cols as f32 * m.char_width;
@@ -1529,13 +1974,39 @@ impl CodeEditor {
                 if c.top + r == c.selected {
                     ops.push(DrawOp::Rect { x: px, y: ry, width: pw, height: lh, color: pal.popup_selected });
                 }
-                let label: String = it.label.chars().take(label_w).collect();
+                let label: String = match &c.checked {
+                    Some(ch) => format!("{} {}", if ch[i] { "☑" } else { "☐" }, it.label),
+                    None => it.label.clone(),
+                }
+                .chars()
+                .take(label_w + 2)
+                .collect();
                 ops.push(DrawOp::Text { x: px + m.char_width * 0.5, y: ry, text: label, color: pal.text, bold: false, italic: false });
                 if detail_w > 0 && !it.detail.is_empty() {
                     let d: String = it.detail.chars().take(detail_w).collect();
                     let dx = px + pw - (d.chars().count() as f32 + 0.5) * m.char_width;
                     ops.push(DrawOp::Text { x: dx, y: ry, text: d, color: pal.dim, bold: false, italic: false });
                 }
+            }
+        }
+
+        // Documentation au survol, au-dessus du mot (en dessous s'il n'y a
+        // pas la place).
+        if let Some(hv) = &st.hover {
+            let cols = hv.lines.iter().map(|l| l.chars().count()).max().unwrap_or(0).clamp(10, 90);
+            let pw = (cols as f32 + 2.0) * m.char_width;
+            let ph = hv.lines.len() as f32 * lh + 8.0;
+            let line_text = st.buf.line(hv.at.line);
+            let mut px = text_x + display_col(line_text, hv.at.column) as f32 * m.char_width - st.scroll_x - m.char_width;
+            px = px.min(w - pw - SCROLLBAR).max(gutter);
+            let top = hv.at.line as f32 * lh - st.scroll_y;
+            let py = if top - ph - 2.0 >= 0.0 { top - ph - 2.0 } else { top + lh + 2.0 };
+            ops.push(DrawOp::Rect { x: px - 1.0, y: py - 1.0, width: pw + 2.0, height: ph + 2.0, color: pal.popup_border });
+            ops.push(DrawOp::Rect { x: px, y: py, width: pw, height: ph, color: pal.popup });
+            for (i, l) in hv.lines.iter().enumerate() {
+                let t: String = l.chars().take(cols).collect();
+                let (bold, color) = if i == 0 { (true, pal.text) } else { (false, pal.dim) };
+                ops.push(DrawOp::Text { x: px + m.char_width, y: py + 4.0 + i as f32 * lh, text: t, color, bold, italic: false });
             }
         }
         ops
@@ -1628,6 +2099,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_pairs_and_skip_closer() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("\n");
+        let id = ed.canvas.widget_id();
+        b.fire(UiEvent::TextInput(id, "f".into()));
+        b.fire(UiEvent::TextInput(id, "(".into()));
+        assert_eq!(ed.contents(), "f()\n");
+        b.fire(UiEvent::TextInput(id, "\"".into()));
+        assert_eq!(ed.contents(), "f(\"\")\n");
+        b.fire(UiEvent::TextInput(id, "a".into()));
+        b.fire(UiEvent::TextInput(id, "\"".into()));
+        b.fire(UiEvent::TextInput(id, ")".into()));
+        assert_eq!(ed.contents(), "f(\"a\")\n");
+        assert_eq!(ed.cursor(), (1, 7));
+        // Retour arrière entre deux caractères appariés : les deux partent.
+        b.fire(UiEvent::TextInput(id, " ".into()));
+        b.fire(UiEvent::TextInput(id, "{".into()));
+        b.fire(UiEvent::TextInput(id, "[".into()));
+        assert_eq!(ed.contents(), "f(\"a\") {[]}\n");
+        b.fire(UiEvent::KeyPressed(id, key(Key::Backspace)));
+        assert_eq!(ed.contents(), "f(\"a\") {}\n");
+        // Guillemet après une lettre : pas de paire (apostrophe).
+        b.fire(UiEvent::TextInput(id, "l".into()));
+        b.fire(UiEvent::TextInput(id, "'".into()));
+        assert_eq!(ed.contents(), "f(\"a\") {l'}\n");
+    }
+
+    #[test]
     fn completion_filters_navigates_and_inserts() {
         let (_app, b) = headless_app();
         let ed = CodeEditor::new("a { co }\n");
@@ -1638,7 +2137,13 @@ mod tests {
         ed.completion_requested.connect(move |c| a2.borrow_mut().push(*c));
 
         ed.goto(Pos::new(0, 6)); // après « co »
+        let gen = Rc::new(RefCell::new(0));
+        let g2 = gen.clone();
+        ed.generate_requested.connect(move |_| *g2.borrow_mut() += 1);
         b.fire(UiEvent::KeyPressed(id, ctrl(Key::Space)));
+        assert!(asked.borrow().is_empty());
+        assert_eq!(*gen.borrow(), 1);
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Enter)));
         assert_eq!(*asked.borrow(), vec![None]);
         let mut snippet = item("color");
         snippet.insert = "color: $1;".into();

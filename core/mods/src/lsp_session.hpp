@@ -42,6 +42,11 @@ public:
         std::function<void(int code, bool initialized)> on_exit;
         // Initialisation terminee (ou echouee, avec un message).
         std::function<void(bool ok, const std::string& error)> on_ready;
+        // workspace/applyEdit (params : {label, edit}) : modification a
+        // appliquer par l'interface ; le serveur recoit applied = true.
+        std::function<void(const Json& params)> on_apply_edit;
+        // window/showDocument ({uri, selection, takeFocus}).
+        std::function<void(const Json& params)> on_show_document;
     };
 
     static Expected<std::shared_ptr<LspSession>> start(LspServerSpec spec, const std::filesystem::path& root, Callbacks callbacks);
@@ -62,7 +67,7 @@ public:
 
 private:
     LspSession(LspServerSpec spec, std::unique_ptr<rpc::ChildConnection> conn);
-    void install_handlers();
+    void install_handlers(const Callbacks& callbacks);
     // Messages envoyes avant la fin de l'initialisation : mis en attente.
     void send_or_queue(std::function<void()> send);
 

@@ -1,0 +1,33 @@
+{
+  "states": {
+    "root": [
+      { "match": "/\\*", "token": "comment", "push": "comment" },
+      { "match": "//.*", "token": "comment" },
+      { "match": "\"\"\"", "token": "string", "push": "rawstring" },
+      { "match": "\"", "token": "string", "push": "string" },
+      { "match": "'(?:[^'\\\\]|\\\\.)*'?", "token": "string" },
+      { "match": "@[A-Za-z_][\\w.:]*", "token": "attribute" },
+      { "match": "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*\\.?[0-9_]*(?:[eE][+-]?[0-9]+)?)[uUlLfF]*\\b", "token": "number" },
+      { "match": "\\b(?:true|false|null|this|super|it)\\b", "token": "constant" },
+      { "match": "\\b(?:abstract|actual|annotation|as|break|by|catch|class|companion|const|constructor|continue|crossinline|data|do|dynamic|else|enum|expect|external|field|file|final|finally|for|fun|get|if|import|in|infix|init|inline|inner|interface|internal|is|lateinit|noinline|object|open|operator|out|override|package|private|protected|public|reified|return|sealed|set|suspend|tailrec|throw|try|typealias|typeof|val|value|var|vararg|when|where|while)\\b", "token": "keyword" },
+      { "match": "\\b[A-Z][\\w]*\\b", "token": "type" },
+      { "match": "([a-z_][\\w]*)(\\s*)(\\()", "tokens": ["function", null, "punctuation"] },
+      { "match": "->|::|\\?\\.|\\?:|!!|\\.\\.|[-+*/%=!<>&|?:]+", "token": "operator" },
+      { "match": "[{}()\\[\\];,.]", "token": "punctuation" }
+    ],
+    "comment": [
+      { "match": "\\*/", "token": "comment", "pop": true },
+      { "match": "[^*]+|\\*", "token": "comment" }
+    ],
+    "string": [
+      { "match": "\"", "token": "string", "pop": true },
+      { "match": "\\$\\{[^}]*\\}?|\\$[A-Za-z_]\\w*", "token": "variable" },
+      { "match": "\\\\.|[^\"\\\\$]+|\\$", "token": "string" }
+    ],
+    "rawstring": [
+      { "match": "\"\"\"", "token": "string", "pop": true },
+      { "match": "\\$\\{[^}]*\\}?|\\$[A-Za-z_]\\w*", "token": "variable" },
+      { "match": "[^\"$]+|\"|\\$", "token": "string" }
+    ]
+  }
+}

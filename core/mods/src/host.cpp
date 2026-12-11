@@ -11,6 +11,7 @@
 #include "europa/base/path.hpp"
 #include "europa/mods/manifest.hpp"
 #include "europa/rpc/child_connection.hpp"
+#include "dap_session.hpp"
 #include "lsp_session.hpp"
 
 namespace eu::mods {
@@ -39,6 +40,8 @@ struct Outgoing {
     Json params;
     bool request = false;
     Json ui_request_id;  // reponse attendue par l'interface (requete seulement)
+    // Reponse attendue par l'hote lui-meme (requete seulement).
+    std::function<void(rpc::Result)> on_result = {};
 };
 
 struct ModRuntime {
@@ -63,6 +66,19 @@ struct ServerEntry {
     bool ready = false;
 };
 
+// Session de debogage en cours (une a la fois).
+struct DebugState {
+    std::shared_ptr<DapSession> session;
+    std::uint64_t generation = 0;
+    std::string type;
+    Json capabilities = Json::object();
+    bool initialized = false;  // evenement « initialized » recu
+};
+
+rpc::Result rpc_error(std::string message) {
+    return std::unexpected(rpc::ResponseError{rpc::codes::InternalError, std::move(message), nullptr});
+}
+
 // Document ouvert dans l'interface.
 struct Doc {
     std::string language;
@@ -83,6 +99,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     bool started = false;
     std::vector<ServerEntry> servers;
     std::map<std::string, Doc> docs;  // chemin UTF-8 -> document
+    DebugState debug;
+    // Points d'arret par fichier (chemin UTF-8) : [{line, condition}].
+    std::map<std::string, Json> breakpoints;
 
     std::thread worker;
     std::mutex task_mutex;
@@ -279,6 +298,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             self->schedule([self, i, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec)); });
             return Json::object();
         });
+        c.peer().on_request_async("languageServers/request", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            self->schedule([self, i, params, respond] { self->mod_lsp_request(i, params, respond); });
+        });
         c.peer().on_request("host/info", [weak](const Json&) -> rpc::Result {
             auto self = weak.lock();
             if (!self) return Json::object();
@@ -319,7 +343,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             std::lock_guard lock(mutex);
             id = mods[i].manifest.id;
         }
-        c->peer().request(o.method, std::move(o.params), [weak, id, ui = o.ui_request_id, method = o.method](rpc::Result r) {
+        c->peer().request(o.method, std::move(o.params), [weak, id, ui = o.ui_request_id, on_result = o.on_result](rpc::Result r) {
+            if (on_result) return on_result(std::move(r));
             auto self = weak.lock();
             if (!self) return;
             if (!ui.is_null()) {
@@ -368,7 +393,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
         }
         if (!refused.empty()) {
-            if (!o.ui_request_id.is_null()) {
+            if (o.on_result) {
+                o.on_result(rpc_error(refused));
+            } else if (!o.ui_request_id.is_null()) {
                 emit(Json{{"type", "result"}, {"requestId", o.ui_request_id}, {"error", refused}});
             } else if (o.request) {
                 message("warning", refused);
@@ -400,6 +427,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         if (old) old->stop(std::chrono::milliseconds(0));
         old.reset();
         for (auto& o : dropped) {
+            if (o.on_result) o.on_result(rpc_error(error));
             if (!o.ui_request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", o.ui_request_id}, {"error", error}});
         }
         message("error", name + " : " + error);
@@ -523,10 +551,29 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             spec = e.spec;
             generation = e.generation;
         }
+        std::size_t owner_mod;
+        {
+            std::lock_guard lock(mutex);
+            owner_mod = servers[index].mod;
+        }
         std::weak_ptr<Impl> weak = weak_from_this();
         const std::string sid = spec.id;
         LspSession::Callbacks cb;
-        cb.on_notification = [weak, sid](const std::string& method, const Json& params) {
+        cb.on_apply_edit = [weak, sid](const Json& params) {
+            if (auto self = weak.lock()) {
+                self->emit(Json{{"type", "applyEdit"}, {"server", sid}, {"label", params.value("label", std::string())},
+                                {"edit", params.value("edit", Json::object())}});
+            }
+        };
+        cb.on_show_document = [weak](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            const std::string uri = params.value("uri", std::string());
+            if (!uri.starts_with("file:")) return;
+            self->emit(Json{{"type", "open"}, {"path", path_to_utf8(uri_to_path(uri))},
+                            {"line", params.contains("selection") ? params["selection"]["start"].value("line", 0) + 1 : 0}});
+        };
+        cb.on_notification = [weak, sid, owner_mod](const std::string& method, const Json& params) {
             auto self = weak.lock();
             if (!self) return;
             if (method == "textDocument/publishDiagnostics") {
@@ -536,6 +583,14 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                                 {"diagnostics", params.value("diagnostics", Json::array())}});
             } else if (method == "window/logMessage" || method == "window/showMessage") {
                 self->emit(Json{{"type", "log"}, {"mod", sid}, {"text", params.value("message", std::string())}});
+            } else if (!method.starts_with("$/") && !method.starts_with("textDocument/") && !method.starts_with("window/") &&
+                       !method.starts_with("telemetry/")) {
+                // Extension propre au serveur (language/status de JDT LS…) :
+                // transmise au Mod qui l'a declare.
+                self->schedule([self, owner_mod, sid, method, params] {
+                    self->deliver(owner_mod, Outgoing{"languageServers/notification",
+                                                      Json{{"server", sid}, {"method", method}, {"params", params}}, false, nullptr});
+                });
             }
         };
         cb.on_stderr = [weak, sid](std::string_view line) {
@@ -631,23 +686,60 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         return out;
     }
 
+    // Session d'un serveur designe par son identifiant (demarre si besoin).
+    std::shared_ptr<LspSession> session_by_id(const std::string& id, std::optional<std::size_t> mod = std::nullopt) {
+        std::optional<std::size_t> index;
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t k = 0; k < servers.size(); ++k) {
+                if (servers[k].spec.id == id && (!mod || servers[k].mod == *mod)) index = k;
+            }
+        }
+        if (!index) return nullptr;
+        start_server(*index);
+        std::lock_guard lock(mutex);
+        return servers[*index].session;
+    }
+
+    // Requete d'un Mod a un de ses serveurs : {server, method, params}.
+    void mod_lsp_request(std::size_t mod, const Json& params, const rpc::Responder& respond) {
+        const std::string sid = params.value("server", std::string());
+        auto session = session_by_id(sid, mod);
+        if (!session) return respond(rpc_error("serveur de langage inconnu ou indisponible : " + sid));
+        session->request(params.value("method", std::string()), params.value("params", Json::object()),
+                         [respond](rpc::Result r) { respond(std::move(r)); });
+    }
+
+    // Requete de l'interface a un serveur de langage : {requestId, method,
+    // params} et, pour choisir le serveur, path (document ouvert), language
+    // ou server. textDocument est ajoute pour un document, sauf si params
+    // le contient deja ou si document = false.
     void lsp_request(const Json& msg) {
         const Json request_id = msg.value("requestId", Json());
         const std::string path = msg.value("path", std::string());
+        const std::string server = msg.value("server", std::string());
         auto reply_error = [&](std::string error) {
             emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", std::move(error)}});
         };
-        std::string language;
-        {
+        std::string language = msg.value("language", std::string());
+        if (!path.empty()) {
             std::lock_guard lock(mutex);
             auto it = docs.find(path);
             if (it != docs.end()) language = it->second.language;
         }
-        if (language.empty()) return reply_error("document non ouvert");
-        auto sessions = sessions_for(language, true);
-        if (sessions.empty()) return reply_error("aucun serveur de langage pour " + language);
+        std::vector<std::shared_ptr<LspSession>> sessions;
+        if (!server.empty()) {
+            if (auto s = session_by_id(server)) sessions.push_back(std::move(s));
+        } else if (!language.empty()) {
+            sessions = sessions_for(language, true);
+        } else {
+            return reply_error("document non ouvert");
+        }
+        if (sessions.empty()) return reply_error("aucun serveur de langage pour " + (server.empty() ? language : server));
         Json params = msg.value("params", Json::object());
-        params["textDocument"] = {{"uri", path_to_uri(path_from_utf8(path))}};
+        if (!path.empty() && !params.contains("textDocument") && msg.value("document", true)) {
+            params["textDocument"] = {{"uri", path_to_uri(path_from_utf8(path))}};
+        }
         std::weak_ptr<Impl> weak = weak_from_this();
         sessions.front()->request(msg.value("method", std::string()), std::move(params), [weak, request_id](rpc::Result r) {
             auto self = weak.lock();
@@ -660,6 +752,262 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
             self->emit(std::move(e));
         });
+    }
+
+    // ── Debogage (Debug Adapter Protocol) ──
+
+    void emit_debug(std::string event, Json body = Json::object()) {
+        emit(Json{{"type", "debug"}, {"event", std::move(event)}, {"body", std::move(body)}});
+    }
+
+    // Mod dont contributes.debuggers sert `type` ou `language`.
+    std::optional<std::pair<std::size_t, std::string>> find_debugger(const std::string& type, const std::string& language) {
+        std::lock_guard lock(mutex);
+        for (std::size_t i = 0; i < mods.size(); ++i) {
+            if (mods[i].state == State::Disabled) continue;
+            auto ds = mods[i].manifest.contributes.find("debuggers");
+            if (ds == mods[i].manifest.contributes.end() || !ds->is_array()) continue;
+            for (const auto& d : *ds) {
+                const std::string t = d.value("type", std::string());
+                bool match = !type.empty() && t == type;
+                if (!match && type.empty() && !language.empty()) {
+                    for (const auto& l : d.value("languages", Json::array())) match = match || (l.is_string() && l.get<std::string>() == language);
+                }
+                if (match) return std::pair{i, t};
+            }
+        }
+        return std::nullopt;
+    }
+
+    // {type: debug, action: start, path, language, type?, noDebug, requestId}
+    void debug_start(const Json& msg) {
+        const Json request_id = msg.value("requestId", Json());
+        const std::string path = msg.value("path", std::string());
+        std::string language = msg.value("language", std::string());
+        if (language.empty() && !path.empty()) {
+            std::lock_guard lock(mutex);
+            if (auto it = docs.find(path); it != docs.end()) language = it->second.language;
+        }
+        auto debugger = find_debugger(msg.value("debugType", std::string()), language);
+        if (!debugger) {
+            emit(Json{{"type", "result"}, {"requestId", request_id},
+                      {"error", "Aucun débogueur pour " + (language.empty() ? std::string("ce fichier") : language) + "."}});
+            return;
+        }
+        debug_stop();
+        Json params{{"type", debugger->second},
+                    {"path", path},
+                    {"language", language},
+                    {"noDebug", msg.value("noDebug", false)},
+                    {"workspace", path_to_utf8(config.workspace)}};
+        std::weak_ptr<Impl> weak = weak_from_this();
+        const std::string type = debugger->second;
+        emit_debug("resolving", Json{{"type", type}, {"noDebug", msg.value("noDebug", false)}});
+        deliver(debugger->first, Outgoing{"debug/resolve", std::move(params), true, nullptr, [weak, request_id, type](rpc::Result r) {
+                    if (auto self = weak.lock()) {
+                        self->schedule([self, request_id, type, r = std::move(r)] { self->debug_launch(request_id, type, r); });
+                    }
+                }});
+    }
+
+    // Lance l'adaptateur que le Mod a choisi : {adapter: {command, args, cwd,
+    // env}, request: launch|attach, arguments, name}.
+    void debug_launch(const Json& request_id, const std::string& type, const rpc::Result& r) {
+        auto fail = [&](const std::string& error) {
+            emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", error}});
+            emit_debug("ended");
+        };
+        if (!r) return fail(r.error().message);
+        const Json cfg = *r;
+        const Json adapter = cfg.value("adapter", Json::object());
+        process::Spec spec;
+        spec.program = path_from_utf8(adapter.value("command", std::string()));
+        for (const auto& a : adapter.value("args", Json::array())) spec.args.push_back(a.get<std::string>());
+        spec.cwd = adapter.contains("cwd") ? path_from_utf8(adapter.value("cwd", std::string())) : config.workspace;
+        const Json env = adapter.value("env", Json::object());
+        for (const auto& [k, v] : env.items()) spec.env.emplace_back(k, v.get<std::string>());
+        if (spec.program.empty()) return fail("le Mod n'a pas donné d'adaptateur de débogage");
+
+        std::uint64_t generation;
+        {
+            std::lock_guard lock(mutex);
+            generation = ++debug.generation;
+        }
+        std::weak_ptr<Impl> weak = weak_from_this();
+        DapSession::Callbacks cb;
+        cb.on_event = [weak, generation](const std::string& event, const Json& body) {
+            if (auto self = weak.lock()) self->schedule([self, generation, event, body] { self->on_debug_event(generation, event, body); });
+        };
+        cb.on_stderr = [weak](std::string_view line) {
+            if (auto self = weak.lock()) self->emit(Json{{"type", "log"}, {"mod", "debug"}, {"text", std::string(line)}});
+        };
+        cb.on_exit = [weak, generation](int) {
+            if (auto self = weak.lock()) self->schedule([self, generation] { self->debug_ended(generation); });
+        };
+        auto session = DapSession::start(spec, std::move(cb));
+        if (!session) return fail("adaptateur de débogage : " + session.error().message());
+        {
+            std::lock_guard lock(mutex);
+            debug.session = *session;
+            debug.type = type;
+            debug.initialized = false;
+            debug.capabilities = Json::object();
+        }
+        emit_debug("started", Json{{"type", type}, {"name", cfg.value("name", type)}, {"noDebug", cfg.value("noDebug", false)}});
+        auto s = *session;
+        const Json init{{"clientID", "europaide"}, {"clientName", "EuropaIDE"}, {"adapterID", type}, {"pathFormat", "path"},
+                        {"linesStartAt1", true}, {"columnsStartAt1", true}, {"supportsVariableType", true},
+                        {"supportsRunInTerminalRequest", false}, {"locale", "fr"}};
+        s->request("initialize", init, [weak, generation, cfg, request_id, s](bool ok, const Json& body, const std::string& message) {
+            auto self = weak.lock();
+            if (!self) return;
+            if (!ok) {
+                self->emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", "initialisation du débogueur : " + message}});
+                self->schedule([self] { self->debug_stop(); });
+                return;
+            }
+            {
+                std::lock_guard lock(self->mutex);
+                if (self->debug.generation == generation) self->debug.capabilities = body;
+            }
+            self->emit_debug("capabilities", body);
+            s->request(cfg.value("request", std::string("launch")), cfg.value("arguments", Json::object()),
+                       [weak, request_id](bool ok2, const Json&, const std::string& message2) {
+                           auto self2 = weak.lock();
+                           if (!self2) return;
+                           if (ok2) {
+                               self2->emit(Json{{"type", "result"}, {"requestId", request_id}, {"result", Json::object()}});
+                           } else {
+                               self2->emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", message2}});
+                               self2->schedule([self2] { self2->debug_stop(); });
+                           }
+                       });
+        });
+    }
+
+    void send_breakpoints(const std::shared_ptr<DapSession>& s, const std::string& path, const Json& list) {
+        Json bps = Json::array();
+        for (const auto& b : list) {
+            Json bp{{"line", b.value("line", 1)}};
+            if (auto c = b.value("condition", std::string()); !c.empty()) bp["condition"] = c;
+            bps.push_back(std::move(bp));
+        }
+        const auto file = path_from_utf8(path);
+        std::weak_ptr<Impl> weak = weak_from_this();
+        s->request("setBreakpoints", Json{{"source", {{"path", path}, {"name", path_to_utf8(file.filename())}}}, {"breakpoints", bps}},
+                   [weak, path](bool ok, const Json& body, const std::string&) {
+                       auto self = weak.lock();
+                       if (!self || !ok) return;
+                       self->emit_debug("breakpoints", Json{{"path", path}, {"breakpoints", body.value("breakpoints", Json::array())}});
+                   });
+    }
+
+    void on_debug_event(std::uint64_t generation, const std::string& event, const Json& body) {
+        std::shared_ptr<DapSession> s;
+        std::map<std::string, Json> bps;
+        bool configuration_done = false;
+        {
+            std::lock_guard lock(mutex);
+            if (debug.generation != generation || !debug.session) return;
+            s = debug.session;
+            if (event == "initialized") {
+                debug.initialized = true;
+                bps = breakpoints;
+                configuration_done = debug.capabilities.value("supportsConfigurationDoneRequest", false);
+            }
+        }
+        if (event == "initialized") {
+            for (const auto& [path, list] : bps) send_breakpoints(s, path, list);
+            if (configuration_done) s->request("configurationDone", Json::object());
+        }
+        emit_debug(event, body);
+        if (event == "terminated") debug_stop();
+    }
+
+    void debug_ended(std::uint64_t generation) {
+        std::shared_ptr<DapSession> s;
+        {
+            std::lock_guard lock(mutex);
+            if (debug.generation != generation || !debug.session) return;
+            s = std::move(debug.session);
+        }
+        emit_debug("ended");
+        // Le fil de lecture de la session vient de se terminer : la
+        // liberer depuis le fil de travail.
+        s.reset();
+    }
+
+    // Arrete la session en cours (disconnect, puis arret de l'adaptateur).
+    void debug_stop() {
+        std::shared_ptr<DapSession> s;
+        {
+            std::lock_guard lock(mutex);
+            s = std::move(debug.session);
+            ++debug.generation;
+        }
+        if (!s) return;
+        if (s->running()) {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            s->request("disconnect", Json{{"terminateDebuggee", true}}, [&](bool, const Json&, const std::string&) {
+                std::lock_guard lock(m);
+                done = true;
+                cv.notify_all();
+            });
+            std::unique_lock lock(m);
+            cv.wait_for(lock, std::chrono::milliseconds(1500), [&] { return done; });
+        }
+        s->stop(1000);
+        emit_debug("ended");
+    }
+
+    void handle_debug(const Json& msg) {
+        const std::string action = msg.value("action", std::string());
+        if (action == "start") return debug_start(msg);
+        if (action == "stop") return debug_stop();
+        if (action == "setBreakpoints") {
+            const std::string path = msg.value("path", std::string());
+            const Json list = msg.value("breakpoints", Json::array());
+            std::shared_ptr<DapSession> s;
+            {
+                std::lock_guard lock(mutex);
+                if (list.empty()) {
+                    breakpoints.erase(path);
+                } else {
+                    breakpoints[path] = list;
+                }
+                if (debug.initialized) s = debug.session;
+            }
+            if (s) send_breakpoints(s, path, list);
+        }
+    }
+
+    // Requete DAP de l'interface : {requestId, command, arguments}.
+    void dap_request(const Json& msg) {
+        const Json request_id = msg.value("requestId", Json());
+        std::shared_ptr<DapSession> s;
+        {
+            std::lock_guard lock(mutex);
+            s = debug.session;
+        }
+        if (!s) {
+            emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", "aucune session de débogage"}});
+            return;
+        }
+        std::weak_ptr<Impl> weak = weak_from_this();
+        s->request(msg.value("command", std::string()), msg.value("arguments", Json::object()),
+                   [weak, request_id](bool ok, const Json& body, const std::string& message) {
+                       auto self = weak.lock();
+                       if (!self || request_id.is_null()) return;
+                       Json e{{"type", "result"}, {"requestId", request_id}};
+                       if (ok) {
+                           e["result"] = body;
+                       } else {
+                           e["error"] = message.empty() ? std::string("échec") : message;
+                       }
+                       self->emit(std::move(e));
+                   });
     }
 
     // ── Messages de l'interface ──
@@ -765,6 +1113,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             for (auto& session : sessions_for(language, false)) session->did_close(path_from_utf8(path));
         } else if (type == "lsp") {
             lsp_request(msg);
+        } else if (type == "debug") {
+            handle_debug(msg);
+        } else if (type == "dap") {
+            dap_request(msg);
         } else if (type == "didSave") {
             broadcast("workspace/didSave", msg);
             std::string language;
@@ -874,6 +1226,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         task_cv.notify_all();
         if (worker.joinable()) worker.join();
+        debug_stop();
         // Arret en parallele : chaque Mod a droit a son delai de grace.
         std::vector<std::thread> stoppers;
         std::size_t n;

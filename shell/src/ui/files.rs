@@ -14,7 +14,8 @@ use nativeui::system::{self, ButtonRole, Dialog, DialogButton, DialogInput, Dial
 
 use super::sidebar::{rel, ExplorerCommand};
 use super::Workbench;
-use crate::workspace;
+use crate::{lsp, workspace};
+use serde_json::{json, Value};
 
 /// Contenu initial d'un nouveau fichier : `(fichier, racine) -> texte`.
 pub type FileTemplate = Rc<dyn Fn(&Path, &Path) -> String>;
@@ -46,7 +47,6 @@ impl Workbench {
 
     /// Enregistre le contenu initial des fichiers d'extension `ext` créés
     /// depuis l'explorateur (déclaration de package Java/Kotlin…).
-    #[allow(dead_code)] // branché par les Mods d'édition (Java/Kotlin…)
     pub fn register_file_template(&self, ext: &str, f: impl Fn(&Path, &Path) -> String + 'static) {
         self.file_templates.borrow_mut().insert(ext.trim_start_matches('.').to_lowercase(), Rc::new(f));
     }
@@ -56,7 +56,10 @@ impl Workbench {
             ExplorerCommand::NewFile(dir) => self.prompt_new_file(&dir),
             ExplorerCommand::NewFolder(dir) => self.prompt_new_folder(&dir),
             ExplorerCommand::Open(p) => self.open(&p),
+            ExplorerCommand::NewClass(dir) => self.prompt_new_class(&dir),
+            ExplorerCommand::NewModule => self.prompt_new_module(),
             ExplorerCommand::Rename(p) => self.prompt_rename(&p),
+            ExplorerCommand::Move(p) => self.prompt_move(&p),
             ExplorerCommand::Delete(p) => self.confirm_delete(&p),
             ExplorerCommand::Reveal(p) => {
                 if let Err(e) = system::reveal_in_file_manager(&p) {
@@ -66,7 +69,7 @@ impl Workbench {
         }
     }
 
-    fn parent(&self) -> Option<&dyn Widget> {
+    pub(super) fn parent(&self) -> Option<&dyn Widget> {
         Some(&self.window)
     }
 
@@ -184,16 +187,118 @@ impl Workbench {
                 return;
             }
             let to = from.with_file_name(&new);
-            match workspace::rename(&from, &to) {
-                Ok(()) => {
-                    me.sidebar.renamed(&from, &to);
-                    me.editors.path_renamed(&from, &to);
-                    me.refresh_status();
-                    me.status.set_message(&format!("{name} renommé en {new}"));
-                }
-                Err(e) => me.show_error("Impossible de renommer", &e.to_string()),
+            me.move_path(&from, &to, false);
+        });
+    }
+
+    /// « Déplacer vers… » : choix du dossier de destination.
+    pub fn prompt_move(self: &Rc<Self>, path: &Path) {
+        if path == self.sidebar.root() {
+            return;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let d = FileDialog {
+            mode: FileDialogMode::OpenFolder,
+            title: format!("Déplacer « {name} » vers…"),
+            directory: path.parent().map(Path::to_path_buf),
+            accept_label: Some("Déplacer ici".into()),
+            ..Default::default()
+        };
+        let me = Rc::downgrade(self);
+        let from = path.to_path_buf();
+        system::show_file_dialog(self.parent(), d, move |paths| {
+            let (Some(me), Some(dir)) = (me.upgrade(), paths.into_iter().next()) else { return };
+            let to = dir.join(from.file_name().unwrap_or_default());
+            if to != from {
+                me.move_path(&from, &to, true);
             }
         });
+    }
+
+    /// Déplace ou renomme un fichier ou un dossier en mettant le code à
+    /// jour : le serveur Java (`workspace/willRenameFiles`) change le
+    /// package des classes déplacées, le nom de la classe d'un fichier
+    /// renommé et les imports et références des autres fichiers.
+    pub fn move_path(self: &Rc<Self>, from: &Path, to: &Path, moved: bool) {
+        if to.starts_with(from) {
+            return self.show_error("Déplacement impossible", "Un dossier ne peut pas être déplacé dans lui-même.");
+        }
+        if to.exists() && !from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy()) {
+            return self.show_error("Déplacement impossible", &format!("{} existe déjà.", to.display()));
+        }
+        if !refactorable(from) {
+            return self.finish_move(from, to, moved, 0);
+        }
+        // Le serveur lit le disque pour les fichiers fermés.
+        if !self.editors.unsaved().is_empty() {
+            self.editors.save_all();
+        }
+        self.status.set_message("Refactorisation…");
+        let (f, t) = (from.to_path_buf(), to.to_path_buf());
+        let me = Rc::downgrade(self);
+        let target = json!({"language": "java", "document": false});
+        let to_other_dir = from.parent() != to.parent() && from.file_name() == to.file_name();
+        if to_other_dir && from.is_file() {
+            // Classe déplacée dans un autre package : refactorisation
+            // « Move » de JDT LS (package, imports, références).
+            let Some(dest) = to.parent() else { return };
+            let params = json!({"moveKind": "moveResource", "sourceUris": [lsp::path_to_uri(from)], "destination": lsp::path_to_uri(dest), "updateReferences": true});
+            self.lsp_request_with(target, "java/move", params, move |wb, r| {
+                let Some(me) = me.upgrade() else { return };
+                let touched = match r {
+                    Ok(v) => match v.get("edit").filter(|e| e.is_object()) {
+                        Some(edit) => wb.apply_workspace_edit(edit),
+                        None => {
+                            let why = v.get("errorMessage").and_then(Value::as_str).unwrap_or("aucune modification proposée");
+                            wb.panel.log(&format!("Refactorisation du déplacement impossible ({why}) : déplacement simple."));
+                            0
+                        }
+                    },
+                    Err(e) => {
+                        wb.panel.log(&format!("Refactorisation indisponible ({e}) : déplacement simple."));
+                        0
+                    }
+                };
+                me.finish_move(&f, &t, moved, touched);
+            });
+            return;
+        }
+        // Renommage (classe renommée avec son fichier) ou dossier (package).
+        let params = json!({"files": [{"oldUri": lsp::path_to_uri(from), "newUri": lsp::path_to_uri(to)}]});
+        self.lsp_request_with(target, "workspace/willRenameFiles", params, move |wb, r| {
+            let Some(me) = me.upgrade() else { return };
+            let touched = match r {
+                Ok(edit) if edit.is_object() => wb.apply_workspace_edit(&edit),
+                Ok(_) => 0,
+                Err(e) => {
+                    wb.panel.log(&format!("Refactorisation indisponible ({e}) : déplacement simple."));
+                    0
+                }
+            };
+            me.finish_move(&f, &t, moved, touched);
+        });
+    }
+
+    fn finish_move(self: &Rc<Self>, from: &Path, to: &Path, moved: bool, touched: usize) {
+        let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // La refactorisation a pu déplacer le fichier elle-même.
+        let done = if !from.exists() && to.exists() { Ok(()) } else { workspace::rename(from, to) };
+        match done {
+            Ok(()) => {
+                self.sidebar.renamed(from, to);
+                self.editors.path_renamed(from, to);
+                // Les documents ouverts modifiés par la refactorisation sont
+                // enregistrés, comme les fichiers fermés écrits sur le disque.
+                if touched > 0 {
+                    self.editors.save_all();
+                }
+                self.refresh_status();
+                let what = if moved { format!("{name} déplacé vers {}", to.parent().map(|p| rel(&self.sidebar.root(), p)).unwrap_or_default()) } else { format!("{name} renommé en {}", to.file_name().unwrap_or_default().to_string_lossy()) };
+                let refs = if touched > 1 { format!(" ({} fichiers mis à jour)", touched) } else { String::new() };
+                self.status.set_message(&format!("{what}{refs}"));
+            }
+            Err(e) => self.show_error(if moved { "Impossible de déplacer" } else { "Impossible de renommer" }, &e.to_string()),
+        }
     }
 
     /// Met un élément à la corbeille après confirmation (suppression
@@ -271,10 +376,19 @@ impl Workbench {
     /// serveurs de langage repartent proprement), après avoir proposé
     /// d'enregistrer les documents modifiés.
     pub fn open_folder(self: &Rc<Self>, dir: &Path) {
+        self.open_folder_and_file(dir, None);
+    }
+
+    /// Ouvre un dossier et, dedans, un fichier (nouveau projet).
+    pub fn open_folder_and_file(self: &Rc<Self>, dir: &Path, file: Option<&Path>) {
         let dir = workspace::canonical(dir);
         if dir == self.sidebar.root() || !dir.is_dir() {
+            if let Some(f) = file {
+                self.open(f);
+            }
             return;
         }
+        let file = file.map(Path::to_path_buf);
         let me = Rc::downgrade(self);
         self.editors.confirm_discard_all(move |ok| {
             let Some(me) = me.upgrade().filter(|_| ok) else { return };
@@ -282,7 +396,12 @@ impl Workbench {
                 Ok(e) => e,
                 Err(e) => return me.show_error("Impossible d'ouvrir le dossier", &e.to_string()),
             };
-            match std::process::Command::new(exe).arg(&dir).spawn() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg(&dir);
+            if let Some(f) = &file {
+                cmd.arg(f);
+            }
+            match cmd.spawn() {
                 Ok(_) => me.quit_now(),
                 Err(e) => me.show_error("Impossible d'ouvrir le dossier", &e.to_string()),
             }
@@ -404,4 +523,24 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "xa\n");
         assert!(closed(&b));
     }
+}
+
+/// Le serveur Java sait mettre le code à jour : fichier .java, ou dossier
+/// (package) qui en contient.
+fn refactorable(path: &Path) -> bool {
+    if path.is_dir() {
+        return walk_has_java(path, 0);
+    }
+    path.extension().is_some_and(|e| e == "java")
+}
+
+fn walk_has_java(dir: &Path, depth: usize) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() { walk_has_java(&p, depth + 1) } else { p.extension().is_some_and(|x| x == "java") }
+    })
 }

@@ -23,6 +23,7 @@ struct Mod::Impl {
 
     std::map<std::string, std::function<Json(const Json&)>> commands;
     std::map<std::string, std::function<void(const Json&)>> notifications;
+    std::map<std::string, std::function<Json(const Json&)>> requests;
     std::function<void()> initialized;
     std::function<void(const std::string&)> view_opened;
     std::function<void(const ViewAction&)> view_action;
@@ -126,6 +127,7 @@ void Mod::on_shutdown(std::function<void()> h) { impl_->shutdown = std::move(h);
 void Mod::on_notification(std::string method, std::function<void(const Json&)> h) {
     impl_->notifications[std::move(method)] = std::move(h);
 }
+void Mod::on_request(std::string method, std::function<Json(const Json&)> h) { impl_->requests[std::move(method)] = std::move(h); }
 
 int Mod::run() {
     Impl& d = *impl_;
@@ -180,6 +182,19 @@ int Mod::run() {
     p.on_notification("window/focus", [&d](const Json&) {
         if (d.focus) d.post(d.focus);
     });
+    for (auto& [method, handler] : d.requests) {
+        p.on_request_async(method, [&d, h = handler](const Json& params, rpc::Responder respond) {
+            d.post([h, params, respond] {
+                try {
+                    respond(h(params));
+                } catch (const rpc::RpcException& e) {
+                    respond(std::unexpected(e.error));
+                } catch (const std::exception& e) {
+                    respond(std::unexpected(rpc::ResponseError{rpc::codes::InternalError, e.what(), nullptr}));
+                }
+            });
+        });
+    }
     for (auto& [method, handler] : d.notifications) {
         p.on_notification(method, [&d, h = handler](const Json& params) { d.post([h, params] { h(params); }); });
     }
@@ -261,6 +276,14 @@ Json Mod::request(std::string_view method, Json params) {
 }
 
 void Mod::register_language_server(Json server) { request("languageServers/register", std::move(server)); }
+
+Json Mod::lsp_request(std::string_view server, std::string_view method, Json params) {
+    // Un serveur peut d'abord importer le projet (Maven, Gradle) : delai long.
+    auto r = impl_->peer->call("languageServers/request", Json{{"server", server}, {"method", method}, {"params", std::move(params)}},
+                               std::chrono::minutes(5));
+    if (!r) throw std::runtime_error(std::string(method) + " : " + r.error().message);
+    return *r;
+}
 
 void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});

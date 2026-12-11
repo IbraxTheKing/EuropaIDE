@@ -55,8 +55,12 @@ public:
     void on_focus(std::function<void()> handler);
     // Appele sur le fil de travail juste avant la fin du Mod.
     void on_shutdown(std::function<void()> handler);
-    // Autre notification de l'hote.
+    // Autre notification de l'hote (par exemple languageServers/notification :
+    // {server, method, params}, extension propre a un serveur du Mod).
     void on_notification(std::string method, std::function<void(const Json&)> handler);
+    // Autre requete de l'hote (debug/resolve…), executee sur le fil de
+    // travail ; lever une exception renvoie une erreur.
+    void on_request(std::string method, std::function<Json(const Json&)> handler);
 
     // Boucle principale : renvoie le code de sortie du processus.
     int run();
@@ -88,6 +92,9 @@ public:
     // document de ses langages : {id, languages, command, args,
     // initializationOptions, settings}.
     void register_language_server(Json server);
+    // Requete a un serveur de langage declare par ce Mod (bloquante, comme
+    // request()) : workspace/executeCommand, par exemple.
+    Json lsp_request(std::string_view server, std::string_view method, Json params);
 
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);

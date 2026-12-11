@@ -10,7 +10,7 @@ use nativeui::prelude::*;
 use serde_json::Value;
 
 use super::mod_views::{self, ModView, ViewAction};
-use crate::workspace::{self, FileTree, Row, SearchHit};
+use crate::workspace::{self, FileTree, FolderRole, Row, SearchHit};
 
 /// Commande de l'explorateur, exécutée par le workbench (dialogues,
 /// éditeurs ouverts) : voir `ui/files.rs`.
@@ -21,9 +21,15 @@ pub enum ExplorerCommand {
     NewFolder(PathBuf),
     Open(PathBuf),
     Rename(PathBuf),
+    /// Déplacer vers un autre dossier (avec refactorisation).
+    Move(PathBuf),
     Delete(PathBuf),
     /// Montrer dans l'Explorateur, le Finder ou Fichiers.
     Reveal(PathBuf),
+    /// Classe Java ou Kotlin dans ce dossier (package déduit).
+    NewClass(PathBuf),
+    /// Module Maven ou Gradle du projet.
+    NewModule,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,7 +73,13 @@ const VIEWS: [(View, StandardIcon, &str); 5] = [
 
 pub struct Sidebar {
     pub root: VBoxLayout,
-    bar: HBoxLayout,
+    /// Barre d'activité verticale (vues), à gauche de la barre latérale ;
+    /// elle reste visible quand la barre latérale est masquée.
+    pub bar: VBoxLayout,
+    current: Cell<usize>,
+    /// Clic sur la vue déjà affichée, ou sur une vue quand la barre est
+    /// masquée : afficher ou masquer la barre latérale.
+    pub toggle_requested: Signal<()>,
     buttons: RefCell<Vec<PushButton>>,
     titles: RefCell<Vec<String>>,
     pages: StackedWidget,
@@ -105,6 +117,9 @@ pub struct Sidebar {
     /// Fichier créé depuis l'explorateur (après écriture de son contenu
     /// initial).
     pub file_created: Signal<PathBuf>,
+    /// Mod Java et Kotlin présent : classes et modules dans l'explorateur.
+    jvm: Cell<bool>,
+    module_button: RefCell<Option<PushButton>>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
     /// Vue d'un Mod affichée (active le Mod au besoin).
@@ -119,8 +134,9 @@ impl Sidebar {
         root.set_minimum_size(180, -1);
 
         // Sélecteur de vue.
-        let bar = HBoxLayout::with_spacing(2);
-        bar.set_contents_margins(6, 4, 6, 4);
+        let bar = VBoxLayout::with_spacing(2);
+        bar.set_contents_margins(4, 6, 2, 6);
+        bar.set_alignment(Align::Center, Align::Start);
         let buttons: Vec<PushButton> = VIEWS
             .iter()
             .map(|(_, icon, tip)| {
@@ -133,8 +149,6 @@ impl Sidebar {
             })
             .collect();
         let titles = VIEWS.iter().map(|(_, _, t)| t.to_string()).collect();
-        root.add_widget(&bar);
-        root.add_widget(&Separator::new());
 
         // Titre de la vue, avec les actions de l'explorateur à droite
         // (comme l'en-tête de l'explorateur de VS Code ou de Xcode).
@@ -221,6 +235,8 @@ impl Sidebar {
         let s = Self {
             root,
             bar,
+            current: Cell::new(0),
+            toggle_requested: Signal::new(),
             buttons: RefCell::new(buttons),
             titles: RefCell::new(titles),
             pages,
@@ -256,6 +272,8 @@ impl Sidebar {
             view_action: Signal::new(),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
+            jvm: Cell::new(false),
+            module_button: RefCell::new(None),
         };
         s.show(View::Explorer);
         s
@@ -276,6 +294,7 @@ impl Sidebar {
 
     /// Affiche la page `i` (vues intégrées, puis conteneurs des Mods).
     pub fn show_page(&self, i: usize) {
+        self.current.set(i);
         for (n, b) in self.buttons.borrow().iter().enumerate() {
             b.set_checked(n == i);
         }
@@ -302,6 +321,14 @@ impl Sidebar {
 
     /// Met à jour la page Mods et crée les conteneurs et vues contribués.
     pub fn set_mods(self: &Rc<Self>, mods: &[Value]) {
+        let jvm = mods.iter().any(|m| {
+            str_of(m, "state") != "disabled"
+                && m.pointer("/contributes/commands").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c.get("id").and_then(Value::as_str) == Some("java.newModule")))
+        });
+        self.jvm.set(jvm);
+        if let Some(b) = self.module_button.borrow().as_ref() {
+            b.set_visible(jvm);
+        }
         let infos: Vec<ModInfo> = mods
             .iter()
             .map(|m| ModInfo {
@@ -326,6 +353,7 @@ impl Sidebar {
                             _ => StandardIcon::Extensions,
                         }),
                         indent: 0,
+                        tint: None,
                     })
                     .collect(),
             );
@@ -401,7 +429,7 @@ impl Sidebar {
         let w = Rc::downgrade(self);
         b.clicked().connect(move |_| {
             if let Some(me) = w.upgrade() {
-                me.show_page(index);
+                me.on_activity(index);
             }
         });
         // L'ordre des boutons et celui des pages diffèrent (Mods reste le
@@ -460,6 +488,19 @@ impl Sidebar {
         }
     }
 
+    /// Clic dans la barre d'activité : même vue -> masquer ; barre masquée
+    /// -> l'afficher sur cette vue.
+    fn on_activity(&self, i: usize) {
+        if self.visible.get() && self.current.get() == i {
+            self.toggle_requested.emit(&());
+            return;
+        }
+        if !self.visible.get() {
+            self.toggle_requested.emit(&());
+        }
+        self.show_page(i);
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible.get()
     }
@@ -483,7 +524,7 @@ impl Sidebar {
                 .into_iter()
                 .filter(|p| rel(&root, p).to_lowercase().contains(&filter))
                 .take(500)
-                .map(|p| Row { name: rel(&root, &p), path: p, depth: 0, is_dir: false, expanded: false })
+                .map(|p| Row { name: rel(&root, &p), path: p, depth: 0, is_dir: false, expanded: false, role: FolderRole::Plain })
                 .collect()
         };
         self.explorer.set_items(
@@ -491,12 +532,14 @@ impl Sidebar {
                 .map(|r| ListItem {
                     title: r.name.clone(),
                     subtitle: None,
-                    icon: Some(match (r.is_dir, r.expanded) {
-                        (true, true) => StandardIcon::FolderOpen,
-                        (true, false) => StandardIcon::Folder,
+                    icon: Some(match (r.is_dir, r.expanded, r.role) {
+                        (true, _, FolderRole::Module) => StandardIcon::Extensions,
+                        (true, true, _) => StandardIcon::FolderOpen,
+                        (true, false, _) => StandardIcon::Folder,
                         _ => file_icon(&r.path),
                     }),
                     indent: r.depth,
+                    tint: role_color(r.role),
                 })
                 .collect(),
         );
@@ -586,7 +629,20 @@ impl Sidebar {
             });
             a
         };
-        let mut menu = Menu::new("")
+        let mut menu = Menu::new("");
+        if self.jvm.get() {
+            // Sans borne sur la racine : sous Windows elle peut s'écrire
+            // autrement (\\?\, casse) que le dossier cliqué.
+            let in_sources = dir
+                .ancestors()
+                .take(12)
+                .any(|p| matches!(workspace::folder_role(p), FolderRole::Sources | FolderRole::Tests));
+            if in_sources {
+                menu = menu.action(&act("ctx.new_class", "Nouvelle classe Java ou Kotlin…", ExplorerCommand::NewClass(dir.clone())));
+            }
+            menu = menu.action(&act("ctx.new_module", "Nouveau module…", ExplorerCommand::NewModule)).separator();
+        }
+        let mut menu = menu
             .action(&act("ctx.new_file", "Nouveau fichier…", ExplorerCommand::NewFile(dir.clone())))
             .action(&act("ctx.new_folder", "Nouveau dossier…", ExplorerCommand::NewFolder(dir.clone())))
             .separator();
@@ -603,7 +659,11 @@ impl Sidebar {
         menu = menu.action(&copy("ctx.copy_rel", "Copier le chemin relatif", rel(&root, &path)));
         if target.is_some() {
             let rename = act("ctx.rename", "Renommer…", ExplorerCommand::Rename(path.clone())).with_shortcut("F2");
-            menu = menu.separator().action(&rename).action(&act("ctx.delete", "Supprimer", ExplorerCommand::Delete(path.clone())));
+            menu = menu
+                .separator()
+                .action(&rename)
+                .action(&act("ctx.move", "Déplacer vers…", ExplorerCommand::Move(path.clone())))
+                .action(&act("ctx.delete", "Supprimer", ExplorerCommand::Delete(path.clone())));
         } else {
             let me = me.clone();
             let refresh = Action::new("ctx.refresh", "Actualiser");
@@ -628,6 +688,19 @@ impl Sidebar {
             (StandardIcon::Refresh, "Actualiser l'explorateur", 2),
             (StandardIcon::CollapseAll, "Tout replier", 3),
         ];
+        let module = PushButton::new("");
+        module.set_icon(StandardIcon::Extensions);
+        module.set_style(ButtonStyle::Flat);
+        module.set_tool_tip("Nouveau module Java ou Kotlin…");
+        module.set_visible(self.jvm.get());
+        let me = Rc::downgrade(self);
+        module.clicked().connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.explorer_command.emit(&ExplorerCommand::NewModule);
+            }
+        });
+        self.explorer_tools.add_widget(&module);
+        *self.module_button.borrow_mut() = Some(module);
         for (icon, tip, what) in tools {
             let b = PushButton::new("");
             b.set_icon(icon);
@@ -688,6 +761,7 @@ impl Sidebar {
                     subtitle: Some(format!("{}:{}", rel(&root, &h.path), h.line)),
                     icon: None,
                     indent: 0,
+                    tint: None,
                 })
                 .collect(),
         );
@@ -736,7 +810,7 @@ pub fn wire(s: &Rc<Sidebar>) {
         let me = Rc::downgrade(s);
         b.clicked().connect(move |_| {
             if let Some(me) = me.upgrade() {
-                me.show(VIEWS[n].0);
+                me.on_activity(n);
             }
         });
     }
@@ -781,6 +855,20 @@ pub fn file_icon(path: &Path) -> StandardIcon {
         "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "bmp" | "webp" | "tif" | "tiff" | "icns" => StandardIcon::FileImage,
         "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" | "jar" | "war" | "nupkg" | "vsix" => StandardIcon::FileArchive,
         _ => StandardIcon::Document,
+    }
+}
+
+/// Couleur des dossiers d'un projet, lisible en thème clair et sombre :
+/// modules violets, sources bleues, tests verts, ressources ambrées.
+pub fn role_color(role: FolderRole) -> Option<Color> {
+    match role {
+        FolderRole::Module => Some(Color::rgb(0x9a, 0x6b, 0xe0)),
+        FolderRole::Sources => Some(Color::rgb(0x3d, 0x84, 0xe6)),
+        FolderRole::Tests => Some(Color::rgb(0x2e, 0xa8, 0x5c)),
+        FolderRole::Resources => Some(Color::rgb(0xd0, 0x94, 0x1c)),
+        FolderRole::TestResources => Some(Color::rgb(0x8a, 0xa8, 0x2a)),
+        FolderRole::Package => Some(Color::rgb(0x6f, 0x8f, 0xb8)),
+        FolderRole::Plain => None,
     }
 }
 

@@ -28,7 +28,8 @@ pub struct Welcome {
     pub command: Signal<String>,
 }
 
-const START: [(StandardIcon, &str, &str); 3] = [
+const START: [(StandardIcon, &str, &str); 4] = [
+    (StandardIcon::Add, "Nouveau projet…", "project.new"),
     (StandardIcon::Page, "Nouveau fichier…", "file.new"),
     (StandardIcon::Document, "Ouvrir un fichier…", "file.open"),
     (StandardIcon::FolderOpen, "Ouvrir un dossier…", "file.open_folder"),
@@ -55,7 +56,7 @@ impl Welcome {
         let head = HBoxLayout::with_spacing(16);
         head.add_widget(&Icon::sized(StandardIcon::Code, 56));
         let titles = VBoxLayout::with_spacing(2);
-        titles.add_widget(&Label::styled("EuropaIDE", TextStyle::LargeTitle));
+        titles.add_widget(&Label::styled(&crate::mods::edition_name(&crate::mods::default_mod_dirs()), TextStyle::LargeTitle));
         let sub = Label::new("IDE natif, modulaire et open source");
         sub.set_tone(Tone::Dim);
         titles.add_widget(&sub);

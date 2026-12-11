@@ -291,7 +291,9 @@ impl ModView {
             let id = a.id.clone();
             b.clicked().connect(move |_| {
                 if let Some(v) = w.upgrade() {
-                    v.emit("", &id, "");
+                    // Le texte du champ accompagne aussi les actions de la vue.
+                    let text = v.input.text();
+                    v.emit("", &id, &text);
                 }
             });
             self.toolbar.add_widget(&b);
@@ -331,6 +333,7 @@ impl ModView {
                         subtitle: (!i.description.is_empty()).then(|| i.description.clone()),
                         icon: i.icon.as_deref().and_then(icon),
                         indent: i.indent,
+                        tint: None,
                     })
                     .collect(),
             );
@@ -388,7 +391,8 @@ impl ModView {
             let (item_id, action_id) = (item.id.clone(), a.id.clone());
             b.clicked().connect(move |_| {
                 if let Some(v) = w.upgrade() {
-                    v.emit(&item_id, &action_id, "");
+                    let text = v.input.text();
+                    v.emit(&item_id, &action_id, &text);
                 }
             });
             self.selection.add_widget(&b);

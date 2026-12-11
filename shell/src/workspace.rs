@@ -13,7 +13,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Dossiers jamais affichés ni parcourus.
-const IGNORED: &[&str] = &[".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out", ".DS_Store"];
+/// (`.settings`, `.classpath`, `.project` : fichiers Eclipse écrits par le
+/// serveur Java ; `.gradle`, `.kotlin` : caches de Gradle et Kotlin.)
+const IGNORED: &[&str] = &[
+    ".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out", ".DS_Store", ".gradle", ".kotlin", ".settings", ".classpath",
+    ".project", ".factorypath",
+];
 
 /// Taille maximale d'un fichier ouvert ou fouillé (les gros fichiers
 /// attendront le moteur d'édition du Core).
@@ -26,6 +31,51 @@ pub struct Row {
     pub depth: u32,
     pub is_dir: bool,
     pub expanded: bool,
+    /// Rôle du dossier dans un projet Maven ou Gradle (couleur de l'icône).
+    pub role: FolderRole,
+}
+
+/// Rôle d'un dossier dans un projet Maven ou Gradle, comme la vue Projet
+/// d'IntelliJ : modules, racines de sources et de tests, ressources,
+/// packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FolderRole {
+    #[default]
+    Plain,
+    /// Dossier avec un pom.xml ou un build.gradle(.kts).
+    Module,
+    Sources,
+    Tests,
+    Resources,
+    TestResources,
+    /// Sous-dossier d'une racine de sources.
+    Package,
+}
+
+const SOURCE_DIRS: &[&str] = &["java", "kotlin", "groovy", "scala"];
+
+pub fn is_module_dir(dir: &Path) -> bool {
+    ["pom.xml", "build.gradle", "build.gradle.kts"].iter().any(|f| dir.join(f).is_file())
+}
+
+/// Rôle d'un dossier d'après les conventions Maven et Gradle
+/// (`src/main/java`, `src/test/kotlin`, `src/main/resources`…).
+pub fn folder_role(dir: &Path) -> FolderRole {
+    if is_module_dir(dir) {
+        return FolderRole::Module;
+    }
+    let name = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (me, parent) = (name(Some(dir)), dir.parent());
+    if name(parent.and_then(Path::parent)) != "src" {
+        return FolderRole::Plain;
+    }
+    let set = name(parent);
+    let test = set == "test" || set.ends_with("Test") || set == "androidTest";
+    match me.as_str() {
+        n if SOURCE_DIRS.contains(&n) => if test { FolderRole::Tests } else { FolderRole::Sources },
+        "resources" => if test { FolderRole::TestResources } else { FolderRole::Resources },
+        _ => FolderRole::Plain,
+    }
 }
 
 /// Arborescence du dossier ouvert, avec les dossiers dépliés.
@@ -97,22 +147,34 @@ impl FileTree {
     /// alphabétique sans tenir compte de la casse.
     pub fn rows(&self) -> Vec<Row> {
         let mut out = Vec::new();
-        self.walk(&self.root, 0, &mut out);
+        self.walk(&self.root, 0, false, &mut out);
         out
     }
 
-    fn walk(&self, dir: &Path, depth: u32, out: &mut Vec<Row>) {
-        for (path, is_dir) in list_dir(dir) {
+    fn walk(&self, dir: &Path, depth: u32, in_sources: bool, out: &mut Vec<Row>) {
+        for (mut path, is_dir) in list_dir(dir) {
+            let mut name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let mut role = if is_dir { folder_role(&path) } else { FolderRole::Plain };
+            if is_dir && in_sources && role == FolderRole::Plain {
+                role = FolderRole::Package;
+                // Packages intermédiaires vides fusionnés : « com.acme.banque ».
+                loop {
+                    let entries = list_dir(&path);
+                    match entries.as_slice() {
+                        [(only, true)] => {
+                            name.push('.');
+                            name.push_str(&only.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                            path = only.clone();
+                        }
+                        _ => break,
+                    }
+                }
+            }
             let expanded = is_dir && self.expanded.contains(&path);
-            out.push(Row {
-                name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                path: path.clone(),
-                depth,
-                is_dir,
-                expanded,
-            });
+            out.push(Row { name, path: path.clone(), depth, is_dir, expanded, role });
             if expanded {
-                self.walk(&path, depth + 1, out);
+                let sources = matches!(role, FolderRole::Sources | FolderRole::Tests | FolderRole::Package);
+                self.walk(&path, depth + 1, sources, out);
             }
         }
     }
@@ -330,6 +392,10 @@ pub fn language_id(path: &Path) -> &'static str {
         Some("scss") => "scss",
         Some("less") => "less",
         Some("xml" | "xaml") => "xml",
+        Some("java") => "java",
+        Some("kt" | "kts") => "kotlin",
+        Some("gradle") => "groovy",
+        Some("properties") => "properties",
         _ => "plaintext",
     }
 }
@@ -356,6 +422,10 @@ pub fn language(path: &Path) -> &'static str {
         Some("html" | "htm") => "HTML",
         Some("css") => "CSS",
         Some("xml" | "xaml") => "XML",
+        Some("java") => "Java",
+        Some("kt" | "kts") => "Kotlin",
+        Some("gradle") => "Groovy",
+        Some("properties") => "Properties",
         _ => "Texte brut",
     }
 }
