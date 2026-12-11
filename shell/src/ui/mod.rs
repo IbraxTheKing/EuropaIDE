@@ -105,6 +105,8 @@ impl Workbench {
         window.set_subtitle(&tree.root_name());
         window.resize(1280, 820);
         window.set_minimum_window_size(640, 420);
+        // Densité compacte, comme les IDE (barres, onglets, listes serrés).
+        window.set_compact(true);
 
         let sidebar = Rc::new(Sidebar::new(tree));
         sidebar::wire(&sidebar);
