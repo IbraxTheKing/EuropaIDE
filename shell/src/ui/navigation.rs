@@ -22,6 +22,8 @@ use crate::workspace;
 pub struct NavState {
     choices: Option<(PathBuf, Vec<Value>)>,
     pub(super) generate: Option<super::generate::GenPick>,
+    /// Menu de l'icône ▶ ouvert pour ce fichier.
+    pub(super) run_menu: Option<PathBuf>,
 }
 
 impl Workbench {
@@ -30,6 +32,12 @@ impl Workbench {
         self.editors.definition_requested.connect(move |(p, pos)| {
             if let Some(me) = me.upgrade() {
                 me.definition_at(p, *pos);
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.editors.run_requested.connect(move |(p, line)| {
+            if let Some(me) = me.upgrade() {
+                me.run_menu(p, *line);
             }
         });
         let me = Rc::downgrade(self);
@@ -235,12 +243,37 @@ impl Workbench {
             let mut actions = actions;
             actions.sort_by_key(|a| (!a.get("isPreferred").and_then(Value::as_bool).unwrap_or(false), action_rank(a)));
             let labels = actions.iter().map(|a| (str_of(a, "title"), kind_label(a))).collect();
+            wb.nav.borrow_mut().run_menu = None;
             wb.nav.borrow_mut().choices = Some((p.clone(), actions));
             e.show_choices(labels);
         });
     }
 
+    /// Icône ▶ : « Exécuter » ou « Déboguer » le point d'entrée du fichier.
+    fn run_menu(&self, path: &Path, line: usize) {
+        let Some(e) = self.editors.editor_for(path) else { return };
+        self.editors.open(path);
+        e.goto(Pos::new(line, 0));
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        {
+            let mut nav = self.nav.borrow_mut();
+            nav.choices = None;
+            nav.generate = None;
+            nav.run_menu = Some(path.to_path_buf());
+        }
+        e.show_choices(vec![
+            (format!("Exécuter « {name} »"), "Ctrl+F5".into()),
+            (format!("Déboguer « {name} »"), "F5".into()),
+        ]);
+    }
+
     fn on_choice(&self, path: &Path, i: usize) {
+        if let Some(p) = self.nav.borrow_mut().run_menu.take() {
+            if p == path {
+                self.debug_start(i == 0);
+            }
+            return;
+        }
         if self.on_generate_choice(path, i) {
             return;
         }

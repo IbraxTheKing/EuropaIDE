@@ -105,6 +105,7 @@ impl Workbench {
                 .iter()
                 .map(|k| (k.get("label").and_then(Value::as_str).unwrap_or_default().to_string(), name.clone()))
                 .collect();
+            wb.nav.borrow_mut().run_menu = None;
             wb.nav.borrow_mut().generate = Some(GenPick::Kinds { path: p.clone(), line, kinds });
             e.show_choices(labels);
         });
