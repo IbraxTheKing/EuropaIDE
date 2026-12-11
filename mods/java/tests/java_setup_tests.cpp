@@ -26,9 +26,12 @@ TEST_CASE("version de JDT LS selon le Java disponible") {
 }
 
 TEST_CASE("adresses de telechargement par plateforme") {
-    CHECK(kotlin_server_url("linux-x64").ends_with("/263.4702.0/kotlin-server-263.4702.0.tar.gz"));
-    CHECK(kotlin_server_url("macos-arm64").ends_with("kotlin-server-263.4702.0-aarch64.sit"));
-    CHECK(kotlin_server_url("windows-x64").ends_with("kotlin-server-263.4702.0.win.zip"));
+    CHECK(kotlin_server_url("linux-x64", "263.4702.0").ends_with("/263.4702.0/kotlin-server-263.4702.0.tar.gz"));
+    CHECK(kotlin_server_url("macos-arm64", "263.4702.0").ends_with("kotlin-server-263.4702.0-aarch64.sit"));
+    CHECK(kotlin_server_url("windows-x64", "271.3588.0") ==
+          "https://download.jetbrains.com/language-server/kotlin-server/271.3588.0/kotlin-server-271.3588.0.win.zip");
+    CHECK(kotlin_version_from_release(R"({"url":"x","tag_name": "kotlin-lsp/v271.3588.0","name":"v271.3588.0"})") == "271.3588.0");
+    CHECK(kotlin_version_from_release("{}").empty());
     CHECK(temurin_url("windows-arm64", 25) == "https://api.adoptium.net/v3/binary/latest/25/ga/windows/aarch64/jdk/hotspot/normal/eclipse");
     CHECK(temurin_url("macos-x64", 25).find("/mac/x64/") != std::string::npos);
     CHECK(java_debug_url().ends_with("com.microsoft.java.debug.plugin-0.53.1.jar"));
