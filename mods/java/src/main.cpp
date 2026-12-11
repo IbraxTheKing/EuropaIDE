@@ -12,6 +12,7 @@
 //    depuis le diagramme (uml.generate), export PlantUML.
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -225,26 +226,56 @@ public:
         if (shown) mod_.progress("java", title, true);
     }
 
+    // Version du serveur Kotlin : parametre kotlinServerVersion, sinon la
+    // derniere publiee (les builds expirent), sinon celle deja installee la
+    // plus recente, sinon la version de repli.
+    std::string kotlin_version() {
+        if (auto v = mod_.setting("kotlinServerVersion"); !v.empty()) return v;
+        if (auto_install()) {
+            auto r = eu::process::run({"curl",
+                                       {"-fsSL", "-m", "10", "-H", "Accept: application/vnd.github+json",
+                                        "https://api.github.com/repos/Kotlin/kotlin-lsp/releases/latest"},
+                                       {},
+                                       {}});
+            if (r && r->exit_code == 0) {
+                if (auto v = kotlin_version_from_release(r->out); !v.empty()) return v;
+            }
+            mod_.log("Kotlin : dernière version introuvable (réseau ?), version installée utilisée.");
+        }
+        std::string best;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(components() / "kotlin-lsp", ec)) {
+            const auto name = e.path().filename().string();
+            if (e.is_directory(ec) && !name.empty() && std::isdigit(static_cast<unsigned char>(name[0])) && name > best) best = name;
+        }
+        return best.empty() ? std::string(kKotlinServerVersion) : best;
+    }
+
     void ensure_kotlin() {
         if (kotlin_ready_ || kotlin_failed_ || mod_.setting("kotlin", "true") == "false") return;
         const std::string title = "Kotlin : préparation du serveur de langage";
         bool shown = false;
         try {
-            const fs::path dir = components() / "kotlin-lsp" / std::string(kKotlinServerVersion);
+            const std::string version = kotlin_version();
+            const fs::path dir = components() / "kotlin-lsp" / version;
             fs::path launcher = fs::exists(dir) ? find_kotlin_launcher(dir, kWindows) : fs::path();
             if (launcher.empty()) {
                 if (!auto_install()) throw std::runtime_error("serveur Kotlin absent et installation automatique désactivée.");
                 shown = true;
                 mod_.progress("kotlin", title, false);
                 const auto platform = mod_.init().value("platform", std::string("linux-x64"));
-                const std::string url = kotlin_server_url(platform);
+                const std::string url = kotlin_server_url(platform, version);
                 const fs::path archive = components() / "kotlin-lsp" / url.substr(url.rfind('/') + 1);
-                download(url, archive, "Kotlin LSP " + std::string(kKotlinServerVersion));
+                download(url, archive, "Kotlin LSP " + version);
                 std::error_code ec;
                 fs::remove_all(dir, ec);
                 extract(archive, dir, "Kotlin LSP");
                 launcher = find_kotlin_launcher(dir, kWindows);
                 if (launcher.empty()) throw std::runtime_error("lanceur du serveur Kotlin introuvable dans " + eu::path_to_utf8(dir));
+                // Anciennes versions (expirees) : supprimees.
+                for (const auto& e : fs::directory_iterator(components() / "kotlin-lsp", ec)) {
+                    if (e.is_directory(ec) && e.path() != dir) fs::remove_all(e.path(), ec);
+                }
             }
             if (!kWindows) {
                 std::error_code ec;

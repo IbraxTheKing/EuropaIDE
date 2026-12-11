@@ -39,8 +39,15 @@ std::string java_debug_url() {
            "/com.microsoft.java.debug.plugin-" + v + ".jar";
 }
 
-std::string kotlin_server_url(std::string_view platform) {
-    const std::string v(kKotlinServerVersion);
+std::string kotlin_version_from_release(std::string_view json) {
+    static const std::regex re(R"re("tag_name"\s*:\s*"(?:kotlin-lsp/)?v?(\d+\.\d+(?:\.\d+)?)")re");
+    std::cmatch m;
+    if (!std::regex_search(json.data(), json.data() + json.size(), m, re)) return {};
+    return m[1].str();
+}
+
+std::string kotlin_server_url(std::string_view platform, std::string_view version) {
+    const std::string v(version);
     const bool arm = platform.ends_with("arm64");
     std::string suffix;
     if (platform.starts_with("windows")) {
@@ -134,7 +141,8 @@ std::string workspace_hash(const fs::path& workspace) {
 
 fs::path find_kotlin_launcher(const fs::path& dir, bool windows) {
     const std::vector<std::string> names =
-        windows ? std::vector<std::string>{"intellij-server.bat", "intellij-server.cmd", "kotlin-lsp.cmd", "kotlin-lsp.bat", "intellij-server.exe"}
+        // kotlin-lsp.cmd est obsolete : intellij-server.exe d'abord.
+        windows ? std::vector<std::string>{"intellij-server.exe", "intellij-server.bat", "intellij-server.cmd", "kotlin-lsp.cmd", "kotlin-lsp.bat"}
                 : std::vector<std::string>{"intellij-server", "kotlin-lsp.sh", "kotlin-lsp"};
     // Le lanceur est dans bin/ du dossier extrait, parfois un niveau plus bas.
     std::vector<fs::path> roots{dir};

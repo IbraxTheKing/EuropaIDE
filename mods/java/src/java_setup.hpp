@@ -30,10 +30,15 @@ struct JdtlsRelease {
 inline constexpr std::string_view kJavaDebugVersion = "0.53.1";
 [[nodiscard]] std::string java_debug_url();
 
-inline constexpr std::string_view kKotlinServerVersion = "263.4702.0";
+// Version de repli : les builds du serveur Kotlin expirent (« This build of
+// kotlin-server has expired »), le Mod prend donc la derniere publiee.
+inline constexpr std::string_view kKotlinServerVersion = "271.3588.0";
+// Version de la reponse de l'API GitHub releases/latest de Kotlin/kotlin-lsp
+// (tag « kotlin-lsp/v271.3588.0 ») ; vide si illisible.
+[[nodiscard]] std::string kotlin_version_from_release(std::string_view github_json);
 // Archive autonome du serveur Kotlin de JetBrains pour `platform`
 // (linux-x64, macos-arm64, windows-x64…).
-[[nodiscard]] std::string kotlin_server_url(std::string_view platform);
+[[nodiscard]] std::string kotlin_server_url(std::string_view platform, std::string_view version = kKotlinServerVersion);
 
 // JDK Temurin telecharge quand aucun Java >= 21 n'est installe.
 inline constexpr int kTemurinMajor = 25;
