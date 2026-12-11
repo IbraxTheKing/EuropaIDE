@@ -38,18 +38,38 @@ pub struct Terminal {
     cwd: RefCell<PathBuf>,
     session: RefCell<Option<Session>>,
     parser: RefCell<vt100::Parser>,
-    incoming: Arc<Mutex<Vec<u8>>>,
-    exited: Arc<AtomicBool>,
+    /// Sortie et fin du shell en cours (neufs à chaque démarrage : le fil
+    /// de lecture d'un shell arrêté ne touche plus au suivant).
+    incoming: RefCell<Arc<Mutex<Vec<u8>>>>,
+    exited: RefCell<Arc<AtomicBool>>,
     ended: Cell<bool>,
     timer: Timer,
     size: Cell<(u16, u16)>,
     appearance: Cell<CanvasAppearance>,
     weak: RefCell<Weak<Self>>,
+    profiles: Vec<Profile>,
+    profile: Cell<usize>,
 }
 
 impl Terminal {
     pub fn new(cwd: PathBuf) -> Rc<Self> {
         let root = VBoxLayout::with_spacing(0);
+        // Choix du terminal, au-dessus de l'écran.
+        let profiles = detect_profiles();
+        let bar = HBoxLayout::with_spacing(6);
+        bar.set_contents_margins(6, 2, 6, 2);
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        let chooser = ComboBox::new(&names);
+        chooser.set_current_index(Some(0));
+        chooser.set_tool_tip("Terminal à utiliser");
+        bar.add_widget(&chooser);
+        let restart = PushButton::new("");
+        restart.set_icon(StandardIcon::Refresh);
+        restart.set_style(ButtonStyle::Flat);
+        restart.set_tool_tip("Relancer le terminal");
+        bar.add_widget(&restart);
+        bar.add_stretch();
+        root.add_widget(&bar);
         let canvas = Canvas::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
@@ -64,14 +84,29 @@ impl Terminal {
             cwd: RefCell::new(cwd),
             session: RefCell::new(None),
             parser: RefCell::new(vt100::Parser::new(nz(24), nz(80), SCROLLBACK)),
-            incoming: Arc::new(Mutex::new(Vec::new())),
-            exited: Arc::new(AtomicBool::new(false)),
+            incoming: RefCell::new(Arc::new(Mutex::new(Vec::new()))),
+            exited: RefCell::new(Arc::new(AtomicBool::new(false))),
             ended: Cell::new(false),
             timer: Timer::with_interval(30),
             size: Cell::new((24, 80)),
             weak: RefCell::new(Weak::new()),
+            profile: Cell::new(0),
+            profiles,
         });
         *me.weak.borrow_mut() = Rc::downgrade(&me);
+        let w = Rc::downgrade(&me);
+        chooser.current_index_changed().connect(move |i| {
+            if let (Some(me), Some(i)) = (w.upgrade(), *i) {
+                me.profile.set(i);
+                me.restart();
+            }
+        });
+        let w = Rc::downgrade(&me);
+        restart.clicked().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.restart();
+            }
+        });
         let w = Rc::downgrade(&me);
         me.timer.timeout().connect(move |_| {
             if let Some(me) = w.upgrade() {
@@ -135,12 +170,23 @@ impl Terminal {
         self.canvas.set_focus();
     }
 
+    /// Arrête le shell en cours et en démarre un (autre terminal choisi).
+    fn restart(&self) {
+        if let Some(mut s) = self.session.borrow_mut().take() {
+            let _ = s.child.kill();
+        }
+        self.timer.stop();
+        self.ended.set(false);
+        self.parser.borrow_mut().process(b"\x1b[0m\x1b[2J\x1b[3J\x1b[H");
+        self.activate();
+    }
+
     fn start(&self) -> Result<(), String> {
         let (rows, cols) = self.size.get();
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| e.to_string())?;
-        let mut cmd = shell_command();
+        let mut cmd = shell_command(self.profiles.get(self.profile.get()));
         cmd.cwd(self.cwd.borrow().as_os_str());
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -149,8 +195,9 @@ impl Terminal {
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let (incoming, exited) = (self.incoming.clone(), self.exited.clone());
-        exited.store(false, Ordering::SeqCst);
+        let (incoming, exited) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        *self.incoming.borrow_mut() = incoming.clone();
+        *self.exited.borrow_mut() = exited.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
@@ -165,6 +212,14 @@ impl Terminal {
         self.ended.set(false);
         self.timer.start();
         Ok(())
+    }
+
+    /// Réponse du terminal au programme (pas une frappe).
+    fn send_raw(&self, bytes: &[u8]) {
+        if let Some(s) = self.session.borrow_mut().as_mut() {
+            let _ = s.writer.write_all(bytes);
+            let _ = s.writer.flush();
+        }
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -281,12 +336,29 @@ impl Terminal {
     }
 
     fn poll(&self) {
-        let data = std::mem::take(&mut *self.incoming.lock().unwrap_or_else(|e| e.into_inner()));
+        let incoming = self.incoming.borrow().clone();
+        let data = std::mem::take(&mut *incoming.lock().unwrap_or_else(|e| e.into_inner()));
         if !data.is_empty() {
-            self.parser.borrow_mut().process(&data);
+            // Les demandes de position du curseur (ESC [ 6 n) reçoivent une
+            // réponse, comme dans un vrai terminal : ConPTY attend celle du
+            // démarrage avant d'afficher quoi que ce soit.
+            let mut start = 0;
+            for at in find_all(&data, b"\x1b[6n") {
+                let end = at + 4;
+                self.parser.borrow_mut().process(&data[start..end]);
+                start = end;
+                let (r, c) = self.parser.borrow().screen().cursor_position();
+                self.send_raw(format!("\x1b[{};{}R", r + 1, c + 1).as_bytes());
+            }
+            for at in find_all(&data, b"\x1b[c") {
+                let _ = at;
+                self.send_raw(b"\x1b[?1;2c");
+            }
+            self.parser.borrow_mut().process(&data[start..]);
             self.redraw();
         }
-        if self.exited.load(Ordering::SeqCst) && !self.ended.get() && self.incoming.lock().map(|v| v.is_empty()).unwrap_or(true) {
+        let exited = self.exited.borrow().load(Ordering::SeqCst);
+        if exited && !self.ended.get() && incoming.lock().map(|v| v.is_empty()).unwrap_or(true) {
             if let Some(s) = self.session.borrow_mut().as_mut() {
                 let _ = s.child.try_wait();
             }
@@ -384,18 +456,72 @@ impl Drop for Terminal {
     }
 }
 
+fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    hay.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle).map(|(i, _)| i).collect()
+}
+
 fn nz(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n.max(1)).unwrap_or(NonZeroU16::MIN)
 }
 
-/// Shell de l'utilisateur : PowerShell sous Windows, $SHELL ailleurs.
-fn shell_command() -> CommandBuilder {
+/// Terminal proposé dans la liste : nom affiché, programme et arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// Terminaux disponibles : PowerShell, PowerShell 7, Invite de commandes,
+/// WSL et Git Bash sous Windows ; le shell de l'utilisateur puis bash, zsh
+/// et fish ailleurs. Le premier est celui par défaut.
+pub fn detect_profiles() -> Vec<Profile> {
+    let mut out = Vec::new();
+    let mut add = |name: &str, program: Option<PathBuf>, args: &[&str]| {
+        if let Some(program) = program {
+            if !out.iter().any(|p: &Profile| p.program == program) {
+                out.push(Profile { name: name.into(), program, args: args.iter().map(|a| a.to_string()).collect() });
+            }
+        }
+    };
     if cfg!(windows) {
-        let mut c = CommandBuilder::new("powershell.exe");
-        c.arg("-NoLogo");
-        c
+        add("PowerShell", find_in_path("powershell.exe").or_else(|| Some(PathBuf::from("powershell.exe"))), &["-NoLogo"]);
+        add("PowerShell 7", find_in_path("pwsh.exe"), &["-NoLogo"]);
+        add("Invite de commandes", find_in_path("cmd.exe").or_else(|| Some(PathBuf::from("cmd.exe"))), &[]);
+        add("WSL", find_in_path("wsl.exe"), &[]);
+        let git_bash = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|d| [PathBuf::from(&d).join("Git").join("bin").join("bash.exe"), PathBuf::from(&d).join("Programs").join("Git").join("bin").join("bash.exe")])
+            .find(|p| p.is_file());
+        add("Git Bash", git_bash, &["--login", "-i"]);
     } else {
-        CommandBuilder::new_default_prog()
+        if let Some(sh) = std::env::var_os("SHELL").map(PathBuf::from).filter(|p| p.is_file()) {
+            let name = sh.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "shell".into());
+            add(&name, Some(sh), &[]);
+        }
+        for name in ["bash", "zsh", "fish", "sh"] {
+            add(name, find_in_path(name), &[]);
+        }
+    }
+    out
+}
+
+fn shell_command(profile: Option<&Profile>) -> CommandBuilder {
+    match profile {
+        Some(p) => {
+            let mut c = CommandBuilder::new(&p.program);
+            for a in &p.args {
+                c.arg(a);
+            }
+            c
+        }
+        None => CommandBuilder::new_default_prog(),
     }
 }
 
