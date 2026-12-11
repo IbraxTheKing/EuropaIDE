@@ -71,7 +71,13 @@ const VIEWS: [(View, StandardIcon, &str); 5] = [
 
 pub struct Sidebar {
     pub root: VBoxLayout,
-    bar: HBoxLayout,
+    /// Barre d'activité verticale (vues), à gauche de la barre latérale ;
+    /// elle reste visible quand la barre latérale est masquée.
+    pub bar: VBoxLayout,
+    current: Cell<usize>,
+    /// Clic sur la vue déjà affichée, ou sur une vue quand la barre est
+    /// masquée : afficher ou masquer la barre latérale.
+    pub toggle_requested: Signal<()>,
     buttons: RefCell<Vec<PushButton>>,
     titles: RefCell<Vec<String>>,
     pages: StackedWidget,
@@ -126,8 +132,9 @@ impl Sidebar {
         root.set_minimum_size(180, -1);
 
         // Sélecteur de vue.
-        let bar = HBoxLayout::with_spacing(2);
-        bar.set_contents_margins(6, 4, 6, 4);
+        let bar = VBoxLayout::with_spacing(2);
+        bar.set_contents_margins(4, 6, 2, 6);
+        bar.set_alignment(Align::Center, Align::Start);
         let buttons: Vec<PushButton> = VIEWS
             .iter()
             .map(|(_, icon, tip)| {
@@ -140,8 +147,6 @@ impl Sidebar {
             })
             .collect();
         let titles = VIEWS.iter().map(|(_, _, t)| t.to_string()).collect();
-        root.add_widget(&bar);
-        root.add_widget(&Separator::new());
 
         // Titre de la vue, avec les actions de l'explorateur à droite
         // (comme l'en-tête de l'explorateur de VS Code ou de Xcode).
@@ -228,6 +233,8 @@ impl Sidebar {
         let s = Self {
             root,
             bar,
+            current: Cell::new(0),
+            toggle_requested: Signal::new(),
             buttons: RefCell::new(buttons),
             titles: RefCell::new(titles),
             pages,
@@ -285,6 +292,7 @@ impl Sidebar {
 
     /// Affiche la page `i` (vues intégrées, puis conteneurs des Mods).
     pub fn show_page(&self, i: usize) {
+        self.current.set(i);
         for (n, b) in self.buttons.borrow().iter().enumerate() {
             b.set_checked(n == i);
         }
@@ -419,7 +427,7 @@ impl Sidebar {
         let w = Rc::downgrade(self);
         b.clicked().connect(move |_| {
             if let Some(me) = w.upgrade() {
-                me.show_page(index);
+                me.on_activity(index);
             }
         });
         // L'ordre des boutons et celui des pages diffèrent (Mods reste le
@@ -476,6 +484,19 @@ impl Sidebar {
             }
             None => false,
         }
+    }
+
+    /// Clic dans la barre d'activité : même vue -> masquer ; barre masquée
+    /// -> l'afficher sur cette vue.
+    fn on_activity(&self, i: usize) {
+        if self.visible.get() && self.current.get() == i {
+            self.toggle_requested.emit(&());
+            return;
+        }
+        if !self.visible.get() {
+            self.toggle_requested.emit(&());
+        }
+        self.show_page(i);
     }
 
     pub fn is_visible(&self) -> bool {
@@ -780,7 +801,7 @@ pub fn wire(s: &Rc<Sidebar>) {
         let me = Rc::downgrade(s);
         b.clicked().connect(move |_| {
             if let Some(me) = me.upgrade() {
-                me.show(VIEWS[n].0);
+                me.on_activity(n);
             }
         });
     }

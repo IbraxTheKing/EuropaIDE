@@ -136,8 +136,13 @@ impl Workbench {
         side_split.set_vexpand(true);
         side_split.set_hexpand(true);
 
+        // Barre d'activité verticale à gauche, toujours visible.
+        let main_row = HBoxLayout::with_spacing(0);
+        main_row.add_widget(&sidebar.bar);
+        main_row.add_widget(&side_split);
+        main_row.set_vexpand(true);
         let root = VBoxLayout::with_spacing(0);
-        root.add_widget(&side_split);
+        root.add_widget(&main_row);
         root.add_widget(&Separator::new());
         root.add_widget(&status.root);
         window.set_central_widget(&root);
@@ -182,6 +187,12 @@ impl Workbench {
         wb.install_actions();
         wb.wire_navigation();
         wb.wire_generate();
+        let me = Rc::downgrade(&wb);
+        wb.sidebar.toggle_requested.connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.toggle_sidebar();
+            }
+        });
         let me = Rc::downgrade(&wb);
         wb.panel.page_changed.connect(move |i| {
             if let (Some(me), true) = (me.upgrade(), *i == panel::TERMINAL) {
@@ -919,8 +930,8 @@ pub struct DocInfo {
 
 impl StatusBar {
     fn new() -> Self {
-        let root = HBoxLayout::with_spacing(16);
-        root.set_contents_margins(10, 3, 10, 3);
+        let root = HBoxLayout::with_spacing(12);
+        root.set_contents_margins(8, 0, 8, 0);
         let branch_icon = Icon::sized(StandardIcon::Branch, 14);
         let branch = Label::styled("", TextStyle::Caption);
         let message = Label::styled("", TextStyle::Caption);
@@ -935,6 +946,12 @@ impl StatusBar {
         left.add_widget(&branch_icon);
         left.add_widget(&branch);
         let mod_box = HBoxLayout::with_spacing(4);
+        // Tout est centré verticalement sur une même ligne de base.
+        for w in [&branch_icon as &dyn Widget, &branch, &message, &position, &language, &encoding, &eol, &core] {
+            w.set_alignment(Align::Start, Align::Center);
+        }
+        left.set_alignment(Align::Start, Align::Center);
+        mod_box.set_alignment(Align::Start, Align::Center);
         root.add_widget(&left);
         root.add_widget(&mod_box);
         root.add_widget(&message);
@@ -985,6 +1002,8 @@ impl StatusBar {
             None => {
                 let b = PushButton::new("");
                 b.set_style(ButtonStyle::Flat);
+                b.set_compact(true);
+                b.set_alignment(Align::Start, Align::Center);
                 self.mod_box.add_widget(&b);
                 let me = Rc::downgrade(wb);
                 let item_id = id.clone();
