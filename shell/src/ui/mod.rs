@@ -29,6 +29,7 @@ mod mod_views;
 mod navigation;
 mod panel;
 mod sidebar;
+mod terminal;
 mod templates;
 mod uml;
 mod welcome;
@@ -71,6 +72,8 @@ pub struct Workbench {
     /// Hôte des Mods du Core (absent si le Core n'a pas pu le créer).
     mod_host: RefCell<Option<ModHost>>,
     mod_timer: Timer,
+    /// Terminal intégré, créé au premier affichage de sa page.
+    terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
     mod_commands: RefCell<Vec<(String, String, String)>>,
     next_request: Cell<u64>,
@@ -154,6 +157,7 @@ impl Workbench {
             core_version,
             mod_host: RefCell::new(None),
             mod_timer: Timer::with_interval(40),
+            terminal: RefCell::new(None),
             mod_commands: RefCell::new(Vec::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
@@ -178,6 +182,12 @@ impl Workbench {
         wb.install_actions();
         wb.wire_navigation();
         wb.wire_generate();
+        let me = Rc::downgrade(&wb);
+        wb.panel.page_changed.connect(move |i| {
+            if let (Some(me), true) = (me.upgrade(), *i == panel::TERMINAL) {
+                me.open_terminal();
+            }
+        });
         wb.wire_debug();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
@@ -604,6 +614,30 @@ fn uml_label(cmd: &str) -> &'static str {
 
 impl Workbench {
 
+    /// Affiche le terminal (créé et démarré au premier appel).
+    pub fn open_terminal(&self) {
+        if !self.panel.is_visible() {
+            self.toggle_panel();
+        }
+        // Assez de lignes pour travailler dans le terminal.
+        if self.panel_height.get() < 240 {
+            self.panel_height.set(240);
+        }
+        self.panel_split.set_position(self.panel_height.get());
+        let term = self.terminal.borrow().clone();
+        let term = match term {
+            Some(t) => t,
+            None => {
+                let t = terminal::Terminal::new(self.sidebar.root());
+                self.panel.terminal_page.add_widget(&t.root);
+                *self.terminal.borrow_mut() = Some(t.clone());
+                self.panel.show_terminal();
+                t
+            }
+        };
+        term.activate();
+    }
+
     /// Déclenche l'action d'id `id` (page d'accueil, palette…).
     pub fn trigger_action(&self, id: &str) {
         let a = self.actions.borrow().iter().find(|a| a.id() == id).cloned();
@@ -724,6 +758,7 @@ impl Workbench {
             }
             w.panel.show_problems();
         });
+        let terminal = self.action("view.terminal", "Terminal", Some("Alt+F12"), |w| w.open_terminal()).with_icon(StandardIcon::Terminal);
         let refresh = self.action("view.refresh", "Actualiser l'explorateur", None, |w| w.sidebar.refresh_tree());
 
         // Navigation et refactorisation (serveurs de langage).
@@ -810,6 +845,7 @@ impl Workbench {
                 .action(&sidebar)
                 .action(&panel)
                 .action(&problems)
+                .action(&terminal)
                 .separator()
                 .action(&refresh),
             Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
