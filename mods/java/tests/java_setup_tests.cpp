@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -64,4 +65,41 @@ TEST_CASE("parametres de JDT LS fusionnes avec ceux de l'utilisateur") {
     CHECK(init["workspaceFolders"][0] == "file:///tmp/mon%20projet");
     CHECK(workspace_hash("/tmp/a") != workspace_hash("/tmp/b"));
     CHECK(workspace_hash("/tmp/a") == workspace_hash("/tmp/a"));
+}
+
+TEST_CASE("JDK installes reconnus par leur fichier release") {
+    auto r = parse_jdk_release("IMPLEMENTOR=\"Eclipse Adoptium\"\r\nJAVA_VERSION=\"21.0.5\"\r\n");
+    REQUIRE(r);
+    CHECK(r->major == 21);
+    CHECK(r->version == "21.0.5");
+    CHECK(r->vendor == "Eclipse Adoptium");
+    CHECK(parse_jdk_release("JAVA_VERSION=\"1.8.0_402\"")->major == 8);
+    CHECK_FALSE(parse_jdk_release("OS_NAME=\"Linux\""));
+
+    const fs::path d = fs::temp_directory_path() / "europa-jdk-scan-test";
+    fs::remove_all(d);
+    fs::create_directories(d / "temurin-17.jdk" / "Contents" / "Home" / "bin");
+    std::ofstream(d / "temurin-17.jdk" / "Contents" / "Home" / "bin" / "java") << "";
+    std::ofstream(d / "temurin-17.jdk" / "Contents" / "Home" / "release") << "JAVA_VERSION=\"17.0.12\"\n";
+    const auto jdk = read_jdk(d / "temurin-17.jdk", false);
+    REQUIRE(jdk);
+    CHECK(jdk->major == 17);
+    CHECK(jdk->home == d / "temurin-17.jdk" / "Contents" / "Home");
+    CHECK_FALSE(read_jdk(d, false));
+    fs::remove_all(d);
+
+    const auto win = jdk_search_dirs("windows-x64", "C:/Users/a", {"C:/Program Files"});
+    CHECK(std::find(win.begin(), win.end(), fs::path("C:/Program Files") / "Eclipse Adoptium") != win.end());
+    CHECK(std::find(win.begin(), win.end(), fs::path("C:/Users/a") / ".jdks") != win.end());
+    const auto lin = jdk_search_dirs("linux-x64", "/home/a", {});
+    CHECK(lin.front() == fs::path("/usr/lib/jvm"));
+
+    eu::Json s = jdtls_settings(eu::Json::object());
+    apply_project_jdk(s, JdkInfo{"/usr/lib/jvm/java-17", "17.0.12", 17, ""});
+    CHECK(s["java"]["configuration"]["runtimes"][0]["name"] == "JavaSE-17");
+    CHECK(s["java"]["configuration"]["runtimes"][0]["default"] == true);
+    CHECK(s["java"]["configuration"]["updateBuildConfiguration"] == "automatic");
+    CHECK(s["java"]["import"]["gradle"]["java"]["home"] == "/usr/lib/jvm/java-17");
+    CHECK(s["java"]["import"]["gradle"]["enabled"] == true);
+    CHECK(execution_environment(8) == "JavaSE-1.8");
 }

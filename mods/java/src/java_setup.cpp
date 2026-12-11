@@ -1,5 +1,8 @@
 #include "java_setup.hpp"
 
+#include <fstream>
+#include <iterator>
+
 #include <cctype>
 #include <cstdint>
 #include <regex>
@@ -163,6 +166,83 @@ Json jdtls_settings(const Json& user) {
     // Parametres de l'utilisateur ({"java": {...}}) par-dessus les notres.
     if (user.is_object() && user.contains("java") && user["java"].is_object()) java.merge_patch(user["java"]);
     return Json{{"java", java}};
+}
+
+std::optional<JdkInfo> parse_jdk_release(std::string_view text) {
+    auto value = [&](std::string_view key) -> std::string {
+        std::size_t pos = 0;
+        while (pos < text.size()) {
+            auto end = text.find('\n', pos);
+            if (end == std::string_view::npos) end = text.size();
+            auto line = text.substr(pos, end - pos);
+            pos = end + 1;
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (!line.starts_with(key) || line.size() <= key.size() || line[key.size()] != '=') continue;
+            auto v = line.substr(key.size() + 1);
+            if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
+            return std::string(v);
+        }
+        return {};
+    };
+    JdkInfo info;
+    info.version = value("JAVA_VERSION");
+    if (info.version.empty()) return std::nullopt;
+    info.vendor = value("IMPLEMENTOR");
+    info.major = java_major("version \"" + info.version + "\"");
+    if (info.major == 0) return std::nullopt;
+    return info;
+}
+
+std::optional<JdkInfo> read_jdk(const fs::path& dir, bool windows) {
+    std::error_code ec;
+    for (const auto& home : {dir, dir / "Contents" / "Home"}) {
+        if (!fs::exists(home / "bin" / (windows ? "java.exe" : "java"), ec)) continue;
+        std::ifstream in(home / "release", std::ios::binary);
+        if (!in) continue;
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        auto info = parse_jdk_release(text);
+        if (!info) continue;
+        info->home = home;
+        return info;
+    }
+    return std::nullopt;
+}
+
+std::vector<fs::path> jdk_search_dirs(std::string_view platform, const fs::path& home, const std::vector<fs::path>& program_files) {
+    std::vector<fs::path> dirs;
+    if (platform.starts_with("windows")) {
+        for (const auto& pf : program_files) {
+            for (const char* vendor : {"Java", "Eclipse Adoptium", "Eclipse Foundation", "Microsoft", "Zulu", "Amazon Corretto", "BellSoft",
+                                       "Semeru", "OpenJDK", "RedHat", "GraalVM"}) {
+                dirs.push_back(pf / vendor);
+            }
+        }
+    } else if (platform.starts_with("macos")) {
+        dirs.push_back("/Library/Java/JavaVirtualMachines");
+        if (!home.empty()) dirs.push_back(home / "Library" / "Java" / "JavaVirtualMachines");
+        dirs.push_back("/opt/homebrew/opt");
+    } else {
+        dirs.push_back("/usr/lib/jvm");
+        dirs.push_back("/usr/java");
+        dirs.push_back("/opt/java");
+    }
+    if (!home.empty()) {
+        dirs.push_back(home / ".jdks");
+        dirs.push_back(home / ".sdkman" / "candidates" / "java");
+        dirs.push_back(home / ".asdf" / "installs" / "java");
+    }
+    return dirs;
+}
+
+std::string execution_environment(int major) {
+    return major <= 8 ? "JavaSE-1." + std::to_string(major) : "JavaSE-" + std::to_string(major);
+}
+
+void apply_project_jdk(Json& settings, const JdkInfo& jdk) {
+    Json& java = settings["java"];
+    const std::string home = path_to_utf8(jdk.home);
+    java["configuration"]["runtimes"] = Json::array({Json{{"name", execution_environment(jdk.major)}, {"path", home}, {"default", true}}});
+    java["import"]["gradle"]["java"]["home"] = home;
 }
 
 fs::path default_components_dir() {

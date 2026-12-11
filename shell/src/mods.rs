@@ -113,14 +113,21 @@ pub fn default_mod_dirs() -> Vec<PathBuf> {
 }
 
 /// Nom de l'édition installée (« EuropaIDE Core », « EuropaIDE Café »…),
-/// lu dans `edition.json` des dossiers de Mods ; « EuropaIDE » sinon.
+/// lu dans `edition.json` des dossiers de Mods. Sans ce fichier (build de
+/// développement avec tous les Mods), la présence du Mod Java donne
+/// « EuropaIDE Café » ; « EuropaIDE » sinon.
 pub fn edition_name(mod_dirs: &[PathBuf]) -> String {
     mod_dirs
         .iter()
         .filter_map(|d| std::fs::read_to_string(d.join("edition.json")).ok())
         .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        // id vide : build de développement avec tous les Mods.
+        .filter(|v| v.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty()))
         .find_map(|v| v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string))
-        .unwrap_or_else(|| "EuropaIDE".to_string())
+        .unwrap_or_else(|| {
+            let java = mod_dirs.iter().any(|d| d.join("com.europaide.java").join("mod.json").is_file() || d.join("java").join("mod.json").is_file());
+            if java { "EuropaIDE Café" } else { "EuropaIDE" }.to_string()
+        })
 }
 
 /// Paramètres de l'utilisateur : `settings.json` dans le dossier de
@@ -230,6 +237,16 @@ mod tests {
         assert_eq!(edition_name(&[a.0.clone(), b.0.clone()]), "EuropaIDE");
         std::fs::write(b.0.join("edition.json"), r#"{"id":"com.europaide.edition.cafe","name":"EuropaIDE Café"}"#).unwrap();
         assert_eq!(edition_name(&[a.0.clone(), b.0.clone()]), "EuropaIDE Café");
+    }
+
+    #[test]
+    fn development_build_is_named_after_its_mods() {
+        let a = TempDir::new();
+        std::fs::write(a.0.join("edition.json"), r#"{"id":"","name":"EuropaIDE","mods":[]}"#).unwrap();
+        assert_eq!(edition_name(&[a.0.clone()]), "EuropaIDE");
+        std::fs::create_dir_all(a.0.join("com.europaide.java")).unwrap();
+        std::fs::write(a.0.join("com.europaide.java").join("mod.json"), "{}").unwrap();
+        assert_eq!(edition_name(&[a.0.clone()]), "EuropaIDE Café");
     }
 
     #[test]
