@@ -12,6 +12,7 @@ use nativeui::prelude::*;
 
 const PROBLEMS: usize = 0;
 const OUTPUT: usize = 1;
+pub const TERMINAL: usize = 2;
 const RESULTS: usize = 3;
 const DEBUG: usize = 4;
 /// Lignes gardées dans la sortie.
@@ -38,6 +39,10 @@ pub struct Panel {
     pub result_activated: Signal<(PathBuf, usize, usize)>,
     /// Page « Débogage », remplie par l'interface du débogueur.
     pub debug_page: VBoxLayout,
+    /// Page « Terminal », remplie par le terminal intégré.
+    pub terminal_page: VBoxLayout,
+    /// Page du panneau affichée (indice).
+    pub page_changed: Signal<usize>,
 }
 
 /// Une ligne de la page « Références ».
@@ -92,10 +97,7 @@ impl Panel {
         out_box.set_contents_margins(12, 8, 12, 8);
         out_box.add_widget(&output);
         out_scroll.set_widget(&out_box);
-        let terminal = page(&[
-            Label::new("Le terminal intégré arrivera avec la surface de dessin de NativeUI."),
-            dim("Il s'appuiera sur le pseudo-terminal de l'OS (ConPTY sous Windows, PTY sous Linux et macOS)."),
-        ]);
+        let terminal = VBoxLayout::with_spacing(0);
 
         let results_title = Label::styled("", TextStyle::Caption);
         results_title.set_tone(Tone::Dim);
@@ -128,6 +130,8 @@ impl Panel {
             results: RefCell::new(Vec::new()),
             result_activated: Signal::new(),
             debug_page,
+            terminal_page: terminal,
+            page_changed: Signal::new(),
         };
         p.show_output();
         p
@@ -139,6 +143,7 @@ impl Panel {
         self.switcher.current_index_changed().connect(move |i| {
             if let (Some(me), Some(i)) = (me.upgrade(), *i) {
                 me.pages.set_current_index(i);
+                me.page_changed.emit(&i);
             }
         });
         let me = Rc::downgrade(self);
@@ -243,6 +248,12 @@ impl Panel {
             lines.drain(..n - MAX_LINES);
         }
         self.output.set_text(lines.join("\n"));
+    }
+
+    pub fn show_terminal(&self) {
+        self.switcher.set_current_index(Some(TERMINAL));
+        self.pages.set_current_index(TERMINAL);
+        self.page_changed.emit(&TERMINAL);
     }
 
     pub fn show_output(&self) {
