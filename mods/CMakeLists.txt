@@ -1,4 +1,5 @@
-# Mods officiels, presents dans toutes les editions (editions/).
+# Mods officiels. Les editions (editions/*.edition.json) en choisissent une
+# partie : voir cmake/EuropaEdition.cmake et EUROPA_EDITION.
 #
 # Chaque Mod est construit dans <build>/mods/<id>/ : mod.json, ressources et
 # bin/<executable>. Le shell cherche les Mods dans mods/ a cote de son
@@ -24,6 +25,24 @@ function(europa_add_mod exe)
     add_custom_command(TARGET ${exe} POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/resources ${out}/resources
       VERBATIM)
+  endif()
+  # Hors de l'edition choisie (EUROPA_EDITION) : ni construit par defaut ni
+  # installe (ses tests eventuels le construisent quand meme).
+  europa_mod_in_edition(${ARG_ID} _in_edition)
+  if(NOT _in_edition)
+    set_target_properties(${exe} PROPERTIES EXCLUDE_FROM_ALL ON)
+    return()
+  endif()
+  set_property(GLOBAL APPEND PROPERTY EUROPA_MODS_BUILT ${ARG_ID})
+  # Dossier du Mod tel qu'il est dans l'arbre de build (mod.json, ressources,
+  # copies faites apres la construction comme les schemas du Mod Web).
+  install(DIRECTORY ${out}/ DESTINATION ${EUROPA_INSTALL_MODSDIR}/${ARG_ID}
+    USE_SOURCE_PERMISSIONS
+    PATTERN "*.pdb" EXCLUDE PATTERN "*.ilk" EXCLUDE)
+  # Windows : runtime MSVC a cote de chaque executable (pas d'installation
+  # du redistribuable Visual C++ requise).
+  if(EUROPA_MSVC_RUNTIME_DLLS)
+    install(FILES ${EUROPA_MSVC_RUNTIME_DLLS} DESTINATION ${EUROPA_INSTALL_MODSDIR}/${ARG_ID}/bin)
   endif()
   # Le shell est construit apres les Mods : ils sont la au premier lancement.
   if(TARGET europa_mods_all)

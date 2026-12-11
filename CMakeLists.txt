@@ -11,6 +11,8 @@ include(EuropaOptions)
 include(EuropaWarnings)
 include(EuropaSanitizers)
 include(EuropaAddLibrary)
+include(EuropaEdition)
+include(EuropaInstallLayout)
 
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
 
@@ -25,8 +27,11 @@ add_subdirectory(sdk)
 
 if(EUROPA_BUILD_MODS)
   add_subdirectory(mods)
+  europa_check_edition_mods()
 endif()
 
 if(EUROPA_BUILD_SHELL)
   add_subdirectory(shell)
 endif()
+
+include(EuropaPackaging)
