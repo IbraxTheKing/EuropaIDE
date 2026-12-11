@@ -631,8 +631,11 @@ impl Sidebar {
         };
         let mut menu = Menu::new("");
         if self.jvm.get() {
-            let in_sources = std::iter::successors(Some(dir.as_path()), |p| p.parent())
-                .take_while(|p| p.starts_with(&root))
+            // Sans borne sur la racine : sous Windows elle peut s'écrire
+            // autrement (\\?\, casse) que le dossier cliqué.
+            let in_sources = dir
+                .ancestors()
+                .take(12)
                 .any(|p| matches!(workspace::folder_role(p), FolderRole::Sources | FolderRole::Tests));
             if in_sources {
                 menu = menu.action(&act("ctx.new_class", "Nouvelle classe Java ou Kotlin…", ExplorerCommand::NewClass(dir.clone())));
