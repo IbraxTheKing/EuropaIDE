@@ -112,6 +112,17 @@ pub fn default_mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Nom de l'édition installée (« EuropaIDE Core », « EuropaIDE Café »…),
+/// lu dans `edition.json` des dossiers de Mods ; « EuropaIDE » sinon.
+pub fn edition_name(mod_dirs: &[PathBuf]) -> String {
+    mod_dirs
+        .iter()
+        .filter_map(|d| std::fs::read_to_string(d.join("edition.json")).ok())
+        .filter_map(|t| serde_json::from_str::<Value>(&t).ok())
+        .find_map(|v| v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "EuropaIDE".to_string())
+}
+
 /// Paramètres de l'utilisateur : `settings.json` dans le dossier de
 /// configuration (`%APPDATA%\EuropaIDE`, `~/Library/Application Support/EuropaIDE`,
 /// `$XDG_CONFIG_HOME/europaide`), surchargé par `.europaide/settings.json`
@@ -212,6 +223,14 @@ pub fn disabled_mods(settings: &Value) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn edition_name_comes_from_the_first_mod_dir_that_has_one() {
+        let (a, b) = (TempDir::new(), TempDir::new());
+        assert_eq!(edition_name(&[a.0.clone(), b.0.clone()]), "EuropaIDE");
+        std::fs::write(b.0.join("edition.json"), r#"{"id":"com.europaide.edition.cafe","name":"EuropaIDE Café"}"#).unwrap();
+        assert_eq!(edition_name(&[a.0.clone(), b.0.clone()]), "EuropaIDE Café");
+    }
 
     #[test]
     fn jsonc_comments_are_removed_outside_strings() {

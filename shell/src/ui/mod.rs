@@ -81,7 +81,7 @@ impl Workbench {
     pub fn new(root: PathBuf, core_version: String) -> Rc<Self> {
         let window = MainWindow::new();
         let tree = FileTree::new(root);
-        window.set_window_title("EuropaIDE");
+        window.set_window_title(&mods::edition_name(&mods::default_mod_dirs()));
         window.set_subtitle(&tree.root_name());
         window.resize(1280, 820);
         window.set_minimum_window_size(640, 420);

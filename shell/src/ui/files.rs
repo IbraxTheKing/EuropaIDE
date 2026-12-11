@@ -324,7 +324,7 @@ mod tests {
         let d = TempDir::new();
         let wb = Workbench::new(d.0.clone(), "0.1.0".into());
         wb.register_file_template("java", |file, root| {
-            let pkg = file.parent().and_then(|p| p.strip_prefix(root).ok()).map(|p| p.to_string_lossy().replace('/', ".")).unwrap_or_default();
+            let pkg = file.parent().and_then(|p| p.strip_prefix(root).ok()).map(|p| p.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(".")).unwrap_or_default();
             format!("package {pkg};\n")
         });
         wb.run_explorer_command(ExplorerCommand::NewFile(d.0.clone()));

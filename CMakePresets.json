@@ -48,6 +48,24 @@
       "architecture": { "value": "x64", "strategy": "external" },
       "toolset": { "value": "host=x64", "strategy": "external" },
       "cacheVariables": { "CMAKE_C_COMPILER": "cl", "CMAKE_CXX_COMPILER": "cl", "CMAKE_BUILD_TYPE": "RelWithDebInfo" }
+    },
+    {
+      "name": "linux-release",
+      "displayName": "Linux, GCC, Release et paquets .tar.gz/.deb (EUROPA_EDITION=core|cafe)",
+      "inherits": "linux-gcc",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
+    },
+    {
+      "name": "macos-release",
+      "displayName": "macOS, Release et paquet .dmg (EUROPA_EDITION=core|cafe)",
+      "inherits": "macos-clang",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
+    },
+    {
+      "name": "windows-release",
+      "displayName": "Windows, MSVC, Release et paquets ZIP/NSIS (EUROPA_EDITION=core|cafe)",
+      "inherits": "windows-msvc",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
     }
   ],
   "buildPresets": [
@@ -55,7 +73,10 @@
     { "name": "linux-clang", "configurePreset": "linux-clang" },
     { "name": "linux-gcc-asan", "configurePreset": "linux-gcc-asan" },
     { "name": "macos-clang", "configurePreset": "macos-clang" },
-    { "name": "windows-msvc", "configurePreset": "windows-msvc" }
+    { "name": "windows-msvc", "configurePreset": "windows-msvc" },
+    { "name": "linux-release", "configurePreset": "linux-release" },
+    { "name": "macos-release", "configurePreset": "macos-release" },
+    { "name": "windows-release", "configurePreset": "windows-release" }
   ],
   "testPresets": [
     { "name": "base", "hidden": true, "output": { "outputOnFailure": true }, "execution": { "noTestsAction": "error" } },
@@ -64,5 +85,10 @@
     { "name": "linux-gcc-asan", "inherits": "base", "configurePreset": "linux-gcc-asan" },
     { "name": "macos-clang", "inherits": "base", "configurePreset": "macos-clang" },
     { "name": "windows-msvc", "inherits": "base", "configurePreset": "windows-msvc" }
+  ],
+  "packagePresets": [
+    { "name": "linux-release", "configurePreset": "linux-release" },
+    { "name": "macos-release", "configurePreset": "macos-release" },
+    { "name": "windows-release", "configurePreset": "windows-release" }
   ]
 }
