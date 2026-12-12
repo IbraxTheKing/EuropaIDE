@@ -211,7 +211,11 @@ public:
                         {"command", eu::path_to_utf8(java)},
                         {"args", jdtls_args(jdtls, jdtls / jdtls_config_dir(platform), data)},
                         {"initializationOptions", jdtls_initialization_options(mod_.workspace(), bundles, settings)},
-                        {"settings", settings}};
+                        {"settings", settings},
+                        // Analyse de tout l'espace de travail sans attendre
+                        // l'ouverture d'un fichier : erreurs de tous les
+                        // fichiers dans « Problemes », pom.xml compris.
+                        {"start", true}};
             mod_.register_language_server(std::move(server));
             java_ready_ = true;
             debug_available_ = !bundles.empty();
@@ -294,7 +298,7 @@ public:
                 args.insert(args.begin(), "/c");
                 command = "cmd.exe";
             }
-            mod_.register_language_server(Json{{"id", "kotlin"}, {"languages", {"kotlin"}}, {"command", command}, {"args", args}});
+            mod_.register_language_server(Json{{"id", "kotlin"}, {"languages", {"kotlin"}}, {"command", command}, {"args", args}, {"start", true}});
             kotlin_ready_ = true;
             mod_.log("Serveur Kotlin prêt : " + eu::path_to_utf8(launcher));
         } catch (const std::exception& e) {
@@ -307,6 +311,24 @@ public:
     void on_document(const fs::path& path, const std::string& language) {
         if (language == "java") ensure_java();
         if (language == "kotlin" && path.extension() == ".kt") ensure_kotlin();
+    }
+
+    // Un fichier d'extension `ext` dans l'espace de travail (hors build/,
+    // target/, node_modules/, dossiers caches ; profondeur limitee).
+    bool workspace_has(std::string_view ext) const {
+        std::error_code ec;
+        fs::recursive_directory_iterator it(mod_.workspace(), fs::directory_options::skip_permission_denied, ec), end;
+        int seen = 0;
+        for (; it != end && seen < 20000; it.increment(ec), ++seen) {
+            if (ec) break;
+            const auto name = it->path().filename().string();
+            if (it->is_directory(ec)) {
+                if (it.depth() > 8 || name.starts_with(".") || name == "build" || name == "target" || name == "node_modules" || name == "out") it.disable_recursion_pending();
+                continue;
+            }
+            if (it->path().extension() == ext) return true;
+        }
+        return false;
     }
 
     // ── JDK du projet ──
@@ -1167,9 +1189,12 @@ int main(int argc, char** argv) {
         java.refresh_projects();
         // Un projet Java ouvert : le serveur demarre tout de suite, l'import
         // Maven/Gradle prend du temps.
-        bool any_java = false;
-        for (const auto& n : java.projects_) any_java = any_java || !n.kotlin;
-        if (any_java) java.ensure_java();
+        // Tout projet Maven ou Gradle, Kotlin compris : JDT LS analyse aussi
+        // pom.xml et les sources Java d'un projet Kotlin.
+        bool any_kotlin = false;
+        for (const auto& n : java.projects_) any_kotlin = any_kotlin || n.kotlin;
+        if (!java.projects_.empty() || java.workspace_has(".java")) java.ensure_java();
+        if (any_kotlin || java.workspace_has(".kt")) java.ensure_kotlin();
     });
     mod.on_did_open([&](const fs::path& path, const std::string& language) { java.on_document(path, language); });
     mod.on_did_save([&](const fs::path& path) {
