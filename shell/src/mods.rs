@@ -211,15 +211,16 @@ fn strip_comments(text: &str) -> String {
 }
 
 /// Mods désactivés : `"mods.disabled": [...]` dans les paramètres, et
-/// l'Intelligence tant que `"com.europaide.intelligence": {"enabled": true}`
-/// n'y figure pas (IA facultative, désactivée par défaut).
+/// l'Intelligence si `"com.europaide.intelligence": {"enabled": false}` y
+/// figure. Sans modèle, l'Intelligence ne fait aucune requête : sa vue
+/// propose de télécharger un petit modèle local (à la demande seulement).
 pub fn disabled_mods(settings: &Value) -> Vec<String> {
     let mut out: Vec<String> = settings
         .get("mods.disabled")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let ai = settings.get("com.europaide.intelligence").and_then(|s| s.get("enabled")).and_then(Value::as_bool).unwrap_or(false);
+    let ai = settings.get("com.europaide.intelligence").and_then(|s| s.get("enabled")).and_then(Value::as_bool).unwrap_or(true);
     if !ai && !out.iter().any(|m| m == "com.europaide.intelligence") {
         out.push("com.europaide.intelligence".into());
     }
@@ -258,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_settings_override_and_ai_is_off_by_default() {
+    fn workspace_settings_override_and_ai_can_be_turned_off() {
         let d = TempDir::new();
         std::fs::create_dir_all(d.0.join(".europaide")).unwrap();
         std::fs::write(d.0.join(".europaide/settings.json"), r#"{"com.europaide.git": {"path": "/opt/git"}, "mods.disabled": ["com.europaide.docker"]}"#).unwrap();
@@ -266,9 +267,9 @@ mod tests {
         assert_eq!(s["com.europaide.git"]["path"], "/opt/git");
         let disabled = disabled_mods(&s);
         assert!(disabled.contains(&"com.europaide.docker".to_string()));
-        assert!(disabled.contains(&"com.europaide.intelligence".to_string()));
-        let on = json!({"com.europaide.intelligence": {"enabled": true}});
-        assert!(disabled_mods(&on).is_empty());
+        assert!(!disabled.contains(&"com.europaide.intelligence".to_string()));
+        let off = json!({"com.europaide.intelligence": {"enabled": false}});
+        assert_eq!(disabled_mods(&off), ["com.europaide.intelligence"]);
     }
 
     #[test]

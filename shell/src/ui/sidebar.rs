@@ -292,6 +292,16 @@ impl Sidebar {
         self.show_page(i);
     }
 
+    /// Affiche la page d'un conteneur de Mod (« intelligence »…) ;
+    /// `false` s'il n'existe pas (Mod désactivé).
+    pub fn show_container(&self, id: &str) -> bool {
+        let i = self.containers.borrow().iter().find(|c| c.id == id).map(|c| c.page_index);
+        if let Some(i) = i {
+            self.show_page(i);
+        }
+        i.is_some()
+    }
+
     /// Affiche la page `i` (vues intégrées, puis conteneurs des Mods).
     pub fn show_page(&self, i: usize) {
         self.current.set(i);

@@ -3,7 +3,7 @@
 //! Chaque document est un [`CodeEditor`] : vue dessinée sur le `Canvas` de
 //! NativeUI, texte dans le tampon du Core (`eu::text::TextBuffer`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -88,6 +88,20 @@ pub struct Editors {
     pub generate_requested: Signal<PathBuf>,
     /// Éléments cochés dans une liste de `CodeEditor::show_checklist`.
     pub choices_checked: Signal<(PathBuf, Vec<usize>)>,
+    /// Pause de frappe dans un document : proposition de l'IA possible.
+    pub inline_requested: Signal<PathBuf>,
+    /// Modèle d'IA disponible : complétion en ligne et entrées « Assistant »
+    /// du menu contextuel.
+    ai: Cell<AiMenu>,
+}
+
+/// Ce que l'IA propose dans l'éditeur.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct AiMenu {
+    /// Entrées « Commenter / Expliquer / Discuter » du menu contextuel.
+    pub menu: bool,
+    /// Propositions en gris pendant la frappe.
+    pub inline: bool,
 }
 
 impl Editors {
@@ -117,6 +131,8 @@ impl Editors {
             hover_requested: Signal::new(),
             generate_requested: Signal::new(),
             choices_checked: Signal::new(),
+            inline_requested: Signal::new(),
+            ai: Cell::new(AiMenu::default()),
         });
 
         let w = Rc::downgrade(&me);
@@ -289,6 +305,15 @@ impl Editors {
                 me.generate_requested.emit(&p);
             }
         });
+        editor.set_inline_enabled(self.ai.get().inline);
+        let w = Rc::downgrade(self);
+        let ew = Rc::downgrade(&editor);
+        editor.inline_requested.connect(move |_| {
+            let (Some(me), Some(e)) = (w.upgrade(), ew.upgrade()) else { return };
+            if let Some(p) = me.path_of_editor(&e) {
+                me.inline_requested.emit(&p);
+            }
+        });
         let w = Rc::downgrade(self);
         editor.unhandled_key.connect(move |k| {
             if let Some(me) = w.upgrade() {
@@ -330,7 +355,21 @@ impl Editors {
                 });
                 a
             };
-            let menu = Menu::new("")
+            let mut menu = Menu::new("");
+            if me.ai.get().menu {
+                // Assistant d'IA : sur la sélection, sinon la fonction au curseur.
+                let what = if e.selected_text().is_empty() { "la fonction" } else { "la sélection" };
+                // Entrées à plat (les sous-menus des menus contextuels ne sont
+                // pas rendus pareil sur toutes les plateformes).
+                menu = menu
+                    .action(&command("ai.document_function", "IA : commenter la fonction"))
+                    .action(&command("ai.document_file", "IA : commenter tout le fichier"))
+                    .action(&command("ai.explain", &format!("IA : expliquer {what}")))
+                    .action(&command("ai.discuss", &format!("IA : discuter de {what}…")))
+                    .action(&command("ai.discuss_file", "IA : discuter du fichier…"))
+                    .separator();
+            }
+            let menu = menu
                 .action(&command("nav.definition", "Aller à la définition"))
                 .action(&command("nav.references", "Rechercher toutes les références"))
                 .action(&command("nav.rename", "Renommer le symbole"))
@@ -407,6 +446,16 @@ impl Editors {
     }
 
     /// Éditeur qui affiche `path`.
+    /// Modèle d'IA prêt (ou plus) : met à jour tous les éditeurs.
+    pub fn set_ai(&self, ai: AiMenu) {
+        if self.ai.replace(ai) == ai {
+            return;
+        }
+        for (_, e) in self.open_documents() {
+            e.set_inline_enabled(ai.inline);
+        }
+    }
+
     pub fn editor_for(&self, path: &Path) -> Option<Rc<CodeEditor>> {
         self.docs.borrow().iter().find_map(|d| match (&d.page, &d.path) {
             (Page::Editor(e, _), Some(p)) if p == path => Some(e.clone()),
