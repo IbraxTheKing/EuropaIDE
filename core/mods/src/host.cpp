@@ -1,6 +1,7 @@
 #include "europa/mods/host.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -53,6 +54,9 @@ struct ModRuntime {
     int restarts = 0;
     bool stopping = false;
     std::vector<Outgoing> queued;
+    // Pourquoi le Mod a ete active : « pom.xml », « onStartup », « java »
+    // (langage d'un fichier ouvert), « commande »… (vide : pas encore).
+    std::string activated_by;
 };
 
 // Serveur de langage declare par un Mod (manifeste ou languageServers/register).
@@ -102,6 +106,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     DebugState debug;
     // Points d'arret par fichier (chemin UTF-8) : [{line, condition}].
     std::map<std::string, Json> breakpoints;
+    // Fichiers de l'espace de travail (parcouru au demarrage et quand les
+    // dossiers changent), pour les activations workspaceContains.
+    WorkspaceIndex ws_index;
 
     std::thread worker;
     std::mutex task_mutex;
@@ -110,6 +117,22 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     bool quitting = false;
 
     explicit Impl(HostConfig c) : config(std::move(c)) {}
+
+    // Tous les dossiers de l'espace de travail, le principal en premier.
+    std::vector<std::filesystem::path> roots() const {
+        std::lock_guard lock(mutex);
+        std::vector<std::filesystem::path> r{config.workspace};
+        for (const auto& f : config.folders) {
+            if (!f.empty() && std::find(r.begin(), r.end(), f) == r.end()) r.push_back(f);
+        }
+        return r;
+    }
+
+    Json workspace_json() const {
+        Json folders = Json::array();
+        for (const auto& r : roots()) folders.push_back(path_to_utf8(r));
+        return Json{{"root", path_to_utf8(config.workspace)}, {"folders", std::move(folders)}};
+    }
 
     // ── Evenements vers l'interface ──
 
@@ -133,6 +156,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                {"contributes", m.manifest.contributes},
                {"dir", path_to_utf8(m.manifest.dir)}};
         if (!m.error.empty()) j["error"] = m.error;
+        if (!m.activated_by.empty()) j["activatedBy"] = m.activated_by;
         return j;
     }
 
@@ -186,8 +210,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         task_cv.notify_one();
     }
 
-    // Active le Mod i (sur le fil de travail).
-    void activate(std::size_t i) {
+    // Active le Mod i (sur le fil de travail) ; `reason` : voir activated_by.
+    void activate(std::size_t i, std::string reason = {}) {
         process::Spec spec;
         std::uint64_t generation = 0;
         std::string id;
@@ -196,6 +220,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             auto& m = mods[i];
             if (m.state == State::Starting || m.state == State::Running || m.state == State::Disabled) return;
             id = m.manifest.id;
+            if (!reason.empty() || m.activated_by.empty()) m.activated_by = reason.empty() ? std::string("demande") : reason;
             if (!m.manifest.process) {
                 // Mod declaratif (grammaires, serveurs de langage) : rien a lancer.
                 m.state = State::Running;
@@ -248,7 +273,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         Json init{{"modApi", kModApi},
                   {"core", {{"version", config.core_version}}},
                   {"mod", {{"id", id}, {"dir", spec.env[1].second}}},
-                  {"workspace", {{"root", path_to_utf8(config.workspace)}}},
+                  {"workspace", workspace_json()},
                   {"platform", current_platform()},
                   {"settings", config.settings.value(id, Json::object())}};
         c->peer().request("initialize", std::move(init), [weak, i, generation](rpc::Result r) {
@@ -308,7 +333,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!self) return Json::object();
             return Json{{"modApi", kModApi},
                         {"core", {{"version", self->config.core_version}}},
-                        {"workspace", {{"root", path_to_utf8(self->config.workspace)}}}};
+                        {"workspace", self->workspace_json()}};
         });
     }
 
@@ -610,7 +635,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!ok) self->message("error", "Serveur de langage " + sid + " : " + error);
             self->emit_servers();
         };
-        auto session = LspSession::start(spec, config.workspace, std::move(cb));
+        auto session = LspSession::start(spec, roots(), std::move(cb));
         if (!session) {
             {
                 std::lock_guard lock(mutex);
@@ -1048,7 +1073,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 }
             }
         }
-        for (auto i : matching) activate(i);
+        const auto colon = event.find(':');
+        const std::string reason(colon == std::string_view::npos ? event : event.substr(colon + 1));
+        for (auto i : matching) activate(i, reason);
     }
 
     void handle(const Json& msg) {
@@ -1129,6 +1156,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!language.empty()) {
                 for (auto& session : sessions_for(language, false)) session->did_save(path_from_utf8(path));
             }
+        } else if (type == "setFolders") {
+            set_folders(msg);
+        } else if (type == "rescan") {
+            scan_workspace();
         } else if (type == "focus") {
             broadcast("window/focus", msg);
         } else if (type == "enable" || type == "disable") {
@@ -1151,21 +1182,77 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
     }
 
-    // Active le Mod i si un de ses evenements de demarrage correspond.
+    // Active le Mod i si un de ses evenements de demarrage correspond
+    // (index de l'espace de travail : aucun nouveau parcours du disque).
     void activate_for_workspace(std::size_t i) {
         std::vector<std::string> activation;
         {
             std::lock_guard lock(mutex);
             activation = mods[i].manifest.activation;
         }
+        constexpr std::string_view prefix = "workspaceContains:";
         for (const auto& a : activation) {
-            if (a == "onStartup" ||
-                (a.starts_with("workspaceContains:") &&
-                 workspace_contains(config.workspace, std::string_view(a).substr(std::string_view("workspaceContains:").size())))) {
-                activate(i);
+            if (a == "onStartup") {
+                activate(i, "onStartup");
                 return;
             }
+            if (a.starts_with(prefix)) {
+                auto found = ws_index.find(std::string_view(a).substr(prefix.size()));
+                if (!found.empty()) {
+                    activate(i, std::move(found));
+                    return;
+                }
+            }
         }
+    }
+
+    // Parcourt tout l'espace de travail, puis active les Mods qu'il demande.
+    void scan_workspace() {
+        const auto r = roots();
+        const auto started_at = std::chrono::steady_clock::now();
+        auto fresh = WorkspaceIndex::scan(r);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at).count();
+        emit(Json{{"type", "workspaceScanned"}, {"files", fresh.size()}, {"truncated", fresh.truncated()}, {"folders", r.size()}, {"ms", ms}});
+        ws_index = std::move(fresh);
+        std::size_t n;
+        {
+            std::lock_guard lock(mutex);
+            n = mods.size();
+        }
+        for (std::size_t i = 0; i < n; ++i) activate_for_workspace(i);
+    }
+
+    // Dossiers de l'espace de travail modifies (ajout, retrait) : nouveau
+    // parcours, Mods et serveurs de langage prevenus.
+    void set_folders(const Json& msg) {
+        const auto before = roots();
+        {
+            std::lock_guard lock(mutex);
+            config.folders.clear();
+            for (const auto& f : msg.value("folders", Json::array())) {
+                if (f.is_string()) config.folders.push_back(path_from_utf8(f.get<std::string>()));
+            }
+        }
+        const auto after = roots();
+        Json added = Json::array(), removed = Json::array();
+        for (const auto& f : after) {
+            if (std::find(before.begin(), before.end(), f) == before.end()) added.push_back(Json{{"uri", path_to_uri(f)}, {"name", path_to_utf8(f.filename())}});
+        }
+        for (const auto& f : before) {
+            if (std::find(after.begin(), after.end(), f) == after.end()) removed.push_back(Json{{"uri", path_to_uri(f)}, {"name", path_to_utf8(f.filename())}});
+        }
+        if (added.empty() && removed.empty()) return;
+        std::vector<std::shared_ptr<LspSession>> sessions;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& e : servers) {
+                if (e.session) sessions.push_back(e.session);
+            }
+        }
+        const Json event{{"event", {{"added", added}, {"removed", removed}}}};
+        for (auto& s : sessions) s->notify("workspace/didChangeWorkspaceFolders", event);
+        broadcast("workspace/didChangeFolders", workspace_json());
+        scan_workspace();
     }
 
     void start() {
@@ -1211,12 +1298,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         for (auto& [i, spec] : declared) register_server(i, std::move(spec));
         emit_list();
-        std::size_t n;
-        {
-            std::lock_guard lock(mutex);
-            n = mods.size();
-        }
-        for (std::size_t i = 0; i < n; ++i) activate_for_workspace(i);
+        scan_workspace();
     }
 
     void shutdown() {
