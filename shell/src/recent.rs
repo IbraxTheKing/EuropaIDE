@@ -29,7 +29,8 @@ fn file() -> Option<PathBuf> {
     config_dir().map(|d| d.join("recent.json"))
 }
 
-/// Dossiers récents qui existent encore, le plus récent d'abord.
+/// Dossiers (et fichiers d'espace de travail) récents qui existent encore,
+/// le plus récent d'abord.
 pub fn folders() -> Vec<PathBuf> {
     let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -39,7 +40,7 @@ pub fn folders() -> Vec<PathBuf> {
         .flatten()
         .filter_map(Value::as_str)
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() || (p.is_file() && crate::workspace::WorkspaceSpec::is_workspace_file(p)))
         .collect()
 }
 

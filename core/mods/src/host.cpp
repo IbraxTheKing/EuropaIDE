@@ -157,6 +157,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                {"dir", path_to_utf8(m.manifest.dir)}};
         if (!m.error.empty()) j["error"] = m.error;
         if (!m.activated_by.empty()) j["activatedBy"] = m.activated_by;
+        j["activation"] = m.manifest.activation;
         return j;
     }
 

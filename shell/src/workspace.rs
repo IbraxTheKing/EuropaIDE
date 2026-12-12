@@ -78,33 +78,59 @@ pub fn folder_role(dir: &Path) -> FolderRole {
     }
 }
 
-/// Arborescence du dossier ouvert, avec les dossiers dépliés.
+/// Arborescence de l'espace de travail (un ou plusieurs dossiers), avec les
+/// dossiers dépliés. Avec plusieurs dossiers, chacun est une ligne de
+/// premier niveau (dépliée par défaut), comme les espaces de travail
+/// multi-racines de VS Code.
 pub struct FileTree {
-    root: PathBuf,
+    roots: Vec<PathBuf>,
     expanded: BTreeSet<PathBuf>,
+    /// Dossiers racines repliés (plusieurs dossiers seulement).
+    collapsed_roots: BTreeSet<PathBuf>,
 }
 
 impl FileTree {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), expanded: BTreeSet::new() }
+        Self { roots: vec![root.into()], expanded: BTreeSet::new(), collapsed_roots: BTreeSet::new() }
     }
 
+    /// Dossier principal (le premier).
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.roots[0]
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Remplace les dossiers de l'espace de travail (le premier reste le
+    /// principal) ; les dossiers dépliés sont gardés.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        if !roots.is_empty() {
+            self.roots = roots;
+        }
+    }
+
+    /// Dossier de l'espace de travail qui contient `path`.
+    pub fn root_of(&self, path: &Path) -> Option<&Path> {
+        self.roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count()).map(PathBuf::as_path)
+    }
+
+    pub fn is_root(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| r == path)
     }
 
     pub fn root_name(&self) -> String {
-        self.root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.root.display().to_string())
+        folder_name(self.root())
     }
 
     /// Déplie les dossiers qui mènent à `path` (fichier ouvert).
     pub fn reveal(&mut self, path: &Path) {
+        let Some(root) = self.root_of(path).map(Path::to_path_buf) else { return };
+        self.collapsed_roots.remove(&root);
         let mut p = path.parent();
         while let Some(dir) = p {
-            if !dir.starts_with(&self.root) || dir == self.root {
+            if !dir.starts_with(&root) || dir == root {
                 break;
             }
             self.expanded.insert(dir.to_path_buf());
@@ -119,6 +145,10 @@ impl FileTree {
 
     pub fn collapse_all(&mut self) {
         self.expanded.clear();
+    }
+
+    pub fn is_multi_root(&self) -> bool {
+        self.roots.len() > 1
     }
 
     /// Suit un renommage : les dossiers dépliés sous `from` passent sous `to`.
@@ -138,6 +168,12 @@ impl FileTree {
     }
 
     pub fn toggle(&mut self, dir: &Path) {
+        if self.is_multi_root() && self.is_root(dir) {
+            if !self.collapsed_roots.remove(dir) {
+                self.collapsed_roots.insert(dir.to_path_buf());
+            }
+            return;
+        }
         if !self.expanded.remove(dir) {
             self.expanded.insert(dir.to_path_buf());
         }
@@ -147,7 +183,18 @@ impl FileTree {
     /// alphabétique sans tenir compte de la casse.
     pub fn rows(&self) -> Vec<Row> {
         let mut out = Vec::new();
-        self.walk(&self.root, 0, false, &mut out);
+        if !self.is_multi_root() {
+            self.walk(&self.roots[0], 0, false, &mut out);
+            return out;
+        }
+        for root in &self.roots {
+            let expanded = !self.collapsed_roots.contains(root);
+            let role = if is_module_dir(root) { FolderRole::Module } else { FolderRole::Plain };
+            out.push(Row { path: root.clone(), name: folder_name(root), depth: 0, is_dir: true, expanded, role });
+            if expanded {
+                self.walk(root, 1, false, &mut out);
+            }
+        }
         out
     }
 
@@ -180,6 +227,10 @@ impl FileTree {
     }
 }
 
+fn folder_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
 /// Les fichiers cachés (`.gitignore`, `.github`…) restent visibles : on les
 /// crée et on les modifie dans l'IDE.
 fn is_ignored(name: &str) -> bool {
@@ -204,6 +255,98 @@ fn list_dir(dir: &Path) -> Vec<(PathBuf, bool)> {
         })
     });
     v
+}
+
+// ── Espaces de travail ───────────────────────────────────────────────────
+
+/// Extension des fichiers d'espace de travail.
+pub const WORKSPACE_EXT: &str = "europa-workspace";
+
+/// Espace de travail : un dossier seul, ou un fichier
+/// `nom.europa-workspace` qui liste plusieurs dossiers (chemins relatifs au
+/// fichier) :
+///
+/// ```json
+/// { "folders": [{ "path": "api" }, { "path": "../site-web" }] }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSpec {
+    /// Fichier de l'espace de travail ; `None` : un dossier ouvert seul.
+    pub file: Option<PathBuf>,
+    /// Dossiers, le principal en premier (jamais vide).
+    pub folders: Vec<PathBuf>,
+}
+
+impl WorkspaceSpec {
+    pub fn folder(dir: &Path) -> Self {
+        Self { file: None, folders: vec![dir.to_path_buf()] }
+    }
+
+    pub fn is_workspace_file(p: &Path) -> bool {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case(WORKSPACE_EXT))
+    }
+
+    /// Lit un fichier d'espace de travail ; les dossiers absents sont
+    /// ignorés. Sans dossier valide, le dossier du fichier sert de racine.
+    pub fn load(file: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(file).map_err(|e| format!("lecture de {} impossible : {e}", file.display()))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} n'est pas un espace de travail valide (JSON : {e})", file.display()))?;
+        let base = file.parent().unwrap_or(Path::new("."));
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for f in v.get("folders").and_then(|f| f.as_array()).into_iter().flatten() {
+            let Some(p) = f.get("path").and_then(|p| p.as_str()).or_else(|| f.as_str()) else { continue };
+            let p = PathBuf::from(p);
+            let p = canonical(&if p.is_absolute() { p } else { base.join(p) });
+            if p.is_dir() && !folders.contains(&p) {
+                folders.push(p);
+            }
+        }
+        if folders.is_empty() {
+            folders.push(canonical(base));
+        }
+        Ok(Self { file: Some(canonical(file)), folders })
+    }
+
+    /// Enregistre les dossiers dans `self.file` (chemins relatifs quand le
+    /// dossier est sous celui du fichier, ou à côté) ; les autres clés du
+    /// fichier sont gardées.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(file) = &self.file else { return Err("aucun fichier d'espace de travail".into()) };
+        let base = file.parent().map(canonical).unwrap_or_default();
+        let mut v: serde_json::Value = fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+        let folders: Vec<serde_json::Value> = self.folders.iter().map(|f| serde_json::json!({ "path": relative_to(&base, f) })).collect();
+        if !v.is_object() {
+            v = serde_json::json!({});
+        }
+        v["folders"] = serde_json::Value::Array(folders);
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default() + "\n";
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        fs::write(file, text).map_err(|e| format!("écriture de {} impossible : {e}", file.display()))
+    }
+
+    /// Nom affiché : celui du fichier (sans extension) ou du dossier.
+    pub fn name(&self) -> String {
+        match &self.file {
+            Some(f) => f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            None => folder_name(&self.folders[0]),
+        }
+    }
+}
+
+/// `target` relatif à `base` (« api », « ../site »), absolu sinon.
+fn relative_to(base: &Path, target: &Path) -> String {
+    if let Ok(rest) = target.strip_prefix(base) {
+        let r = rest.to_string_lossy().replace('\\', "/");
+        return if r.is_empty() { ".".into() } else { r };
+    }
+    if let Some(parent) = base.parent() {
+        if let Ok(rest) = target.strip_prefix(parent) {
+            return format!("../{}", rest.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    target.display().to_string()
 }
 
 // ── Opérations de fichiers ───────────────────────────────────────────────
@@ -481,6 +624,33 @@ mod tests {
         assert_eq!(git_branch(&d.0).as_deref(), Some("phase1/shell"));
         assert_eq!(language(Path::new("a/CMakeLists.txt")), "CMake");
         assert_eq!(language(Path::new("x.HPP")), "C++");
+    }
+
+    #[test]
+    fn multi_root_tree_and_workspace_file() {
+        let a = sample();
+        let b = TempDir::new();
+        fs::write(b.0.join("pom.xml"), "<project/>").unwrap();
+        let ws_file = a.0.join("equipe.europa-workspace");
+        let spec = WorkspaceSpec { file: Some(ws_file.clone()), folders: vec![canonical(&a.0), canonical(&b.0)] };
+        spec.save().unwrap();
+        let loaded = WorkspaceSpec::load(&ws_file).unwrap();
+        assert_eq!(loaded.folders, spec.folders);
+        assert_eq!(loaded.name(), "equipe");
+        let text = fs::read_to_string(&ws_file).unwrap();
+        assert!(text.contains("\"path\": \".\""), "{text}");
+
+        let mut t = FileTree::new(loaded.folders[0].clone());
+        t.set_roots(loaded.folders.clone());
+        let rows = t.rows();
+        // Chaque dossier est une ligne de premier niveau, dépliée.
+        assert_eq!(rows.iter().filter(|r| r.depth == 0).count(), 2);
+        assert!(rows[0].expanded && rows[0].is_dir);
+        let second = rows.iter().position(|r| r.depth == 0 && r.path == loaded.folders[1]).unwrap();
+        assert_eq!(rows[second].role, FolderRole::Module);
+        t.toggle(&loaded.folders[1]);
+        assert!(!t.rows().iter().any(|r| r.name == "pom.xml"));
+        assert_eq!(t.root_of(&loaded.folders[1].join("x/y")), Some(loaded.folders[1].as_path()));
     }
 
     #[test]
