@@ -35,7 +35,7 @@
     { "id": "secrets", "scope": { "keys": ["${setting:apiKeyEnv}"] }, "optional": true, "reason": "Lire la clé d'API d'un service distant." }
   ],
   "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
-  "activation": ["onStartup"],
+  "activation": ["onView:intelligence.chat", "onCommand:intelligence.status"],
   "entryPoints": {
     "process": { "executable": "bin/europa-mod-intelligence${exe}" }
   },
@@ -50,6 +50,7 @@
       { "id": "intelligence.newChat", "title": "Nouvelle conversation", "category": "Assistant" },
       { "id": "intelligence.checkConnection", "title": "Tester la connexion au modèle", "category": "Assistant" },
       { "id": "intelligence.downloadModel", "title": "Télécharger un petit modèle local", "category": "Assistant" },
+      { "id": "intelligence.status", "title": "État du modèle", "category": "Assistant", "menu": false },
       { "id": "intelligence.ask", "title": "Poser une question", "category": "Assistant", "menu": false },
       { "id": "intelligence.discuss", "title": "Discuter d'un extrait de code", "category": "Assistant", "menu": false },
       { "id": "intelligence.complete", "title": "Compléter le code au curseur", "category": "Assistant", "menu": false },

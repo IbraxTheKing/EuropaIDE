@@ -100,7 +100,7 @@ TEST_CASE("un Mod onStartup demarre, publie sa vue et repond aux commandes", "[m
 
 TEST_CASE("un Mod sans activation demarre a sa premiere commande", "[mods]") {
     const auto dir = make_mods("europa-host-2", {});
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("inactive")));
     h.post(Json{{"type", "command"}, {"command", "test.echo"}, {"args", {"ok"}}, {"requestId", 1}});
@@ -111,7 +111,7 @@ TEST_CASE("un Mod sans activation demarre a sa premiere commande", "[mods]") {
 
 TEST_CASE("un Mod qui plante est relance, puis abandonne", "[mods]") {
     const auto dir = make_mods("europa-host-3", {"onStartup"});
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 1});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 1, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("running")));
     h.post(Json{{"type", "command"}, {"command", "test.crash"}, {"requestId", 1}});
@@ -132,14 +132,14 @@ TEST_CASE("un Mod qui plante est relance, puis abandonne", "[mods]") {
 TEST_CASE("desactiver arrete le Mod, un Mod desactive ne demarre pas", "[mods]") {
     const auto dir = make_mods("europa-host-4", {"onStartup"});
     {
-        Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3});
+        Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}});
         h.start();
         REQUIRE(wait_for(h, mod_state("running")));
         h.post(Json{{"type", "disable"}, {"id", "com.europaide.test"}});
         REQUIRE(wait_for(h, mod_state("disabled")));
         CHECK(h.list()[0]["state"] == "disabled");
     }
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {"com.europaide.test"}, Json::object(), "0.1.0", 3});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {"com.europaide.test"}, Json::object(), "0.1.0", 3, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("disabled")));
     h.post(Json{{"type", "command"}, {"command", "test.echo"}, {"requestId", 1}});
@@ -158,7 +158,7 @@ TEST_CASE("session de debogage : resolution par le Mod, points d'arret, arret et
         std::ofstream(dir / "test" / "mod.json") << m.dump(2);
     }
     Json settings{{"com.europaide.test", {{"dap", eu::path_to_utf8(EUROPA_TEST_DAP)}}}};
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, settings, "0.1.0", 3});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, settings, "0.1.0", 3, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("running")));
     h.post(Json{{"type", "debug"}, {"action", "setBreakpoints"}, {"path", "/tmp/a.txt"}, {"breakpoints", {{{"line", 4}}}}});
@@ -186,4 +186,31 @@ TEST_CASE("session de debogage : resolution par le Mod, points d'arret, arret et
     auto r = wait_for(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 9; });
     REQUIRE(r);
     CHECK(r->contains("error"));
+}
+
+TEST_CASE("l'espace de travail est parcouru une fois et active les Mods qu'il demande", "[mods]") {
+    const auto dir = make_mods("europa-host-ws", {"workspaceContains:**/pom.xml"});
+    const auto a = std::filesystem::temp_directory_path() / "europa-host-ws-a";
+    const auto b = std::filesystem::temp_directory_path() / "europa-host-ws-b";
+    std::filesystem::remove_all(a);
+    std::filesystem::remove_all(b);
+    std::filesystem::create_directories(a);
+    std::filesystem::create_directories(b / "service");
+    HostConfig c;
+    c.mod_dirs = {dir};
+    c.workspace = a;
+    Host h(c);
+    h.start();
+    REQUIRE(wait_for(h, mod_state("inactive")));
+    auto scanned = wait_for(h, type_is("workspaceScanned"));
+    REQUIRE(scanned);
+    CHECK((*scanned)["folders"] == 1);
+
+    // Un second dossier qui contient un projet Maven : le Mod s'active et
+    // dit pourquoi.
+    std::ofstream(b / "service" / "pom.xml") << "<project/>";
+    h.post(Json{{"type", "setFolders"}, {"folders", {eu::path_to_utf8(b)}}});
+    auto running = wait_for(h, mod_state("running"));
+    REQUIRE(running);
+    CHECK((*running)["mods"][0]["activatedBy"] == "service/pom.xml");
 }

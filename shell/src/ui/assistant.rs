@@ -34,6 +34,31 @@ pub(super) struct AiState {
     inline_again: Option<PathBuf>,
     /// Commentaires du fichier en cours de rédaction (« Commenter le fichier »).
     documenting: bool,
+    /// État du modèle déjà demandé au Mod (qui démarre à cette demande).
+    probed: bool,
+}
+
+/// Dossier des composants téléchargés par les Mods (même règle que le Core).
+fn components_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("EuropaIDE").join("components"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/EuropaIDE/components"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|x| !x.is_empty())
+            .map(|x| PathBuf::from(x).join("europaide"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/europaide")))
+            .map(|d| d.join("components"))
+    }
+}
+
+/// Un modèle est installé ou réglé : le Mod Intelligence vaut d'être démarré
+/// (sinon il ne démarre qu'à l'ouverture de sa vue).
+pub(super) fn ai_configured(settings: &Value) -> bool {
+    let s = settings.get("com.europaide.intelligence");
+    let set = |k: &str| s.and_then(|s| s.pointer(k)).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+    set("/endpoint") || set("/server/model") || components_dir().is_some_and(|d| d.join("intelligence").join("state.json").is_file())
 }
 
 /// Coupe `s` à au plus `max` octets, côté gauche (garde la fin) ou droit.
@@ -83,6 +108,12 @@ impl Workbench {
                 me.request_inline(p);
             }
         });
+        let me = Rc::downgrade(self);
+        self.editors.opened.connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.probe_ai();
+            }
+        });
         let w = Rc::downgrade(self);
         let act = move |id: &str, title: &str, f: fn(&Rc<Workbench>)| {
             let w = w.clone();
@@ -107,6 +138,22 @@ impl Workbench {
         let ready = !e.get("text").and_then(Value::as_str).unwrap_or_default().is_empty();
         let inline = ready && e.get("inline").and_then(Value::as_bool).unwrap_or(true);
         self.editors.set_ai(AiMenu { menu: ready, inline });
+    }
+
+    /// Premier fichier ouvert avec un modèle installé : démarre le Mod et
+    /// active la complétion selon sa réponse.
+    fn probe_ai(&self) {
+        if self.ai.borrow().probed || !ai_configured(&crate::mods::load_settings(&self.sidebar.root())) {
+            return;
+        }
+        self.ai.borrow_mut().probed = true;
+        self.run_mod_command("intelligence.status", json!([]), |w, r| {
+            if let Ok(v) = r {
+                let ready = v.get("ready").and_then(Value::as_bool).unwrap_or(false);
+                let inline = ready && v.get("inline").and_then(Value::as_bool).unwrap_or(false);
+                w.editors.set_ai(AiMenu { menu: ready, inline });
+            }
+        });
     }
 
     pub(super) fn show_assistant(&self) {
@@ -366,6 +413,12 @@ mod tests {
         assert_eq!(suffix, "\nb\n");
         let (p, s, r) = fim_context("foo()", Pos::new(0, 4));
         assert_eq!((p.as_str(), s.as_str(), r.as_str()), ("foo(", ")", ")"));
+    }
+
+    #[test]
+    fn ai_is_configured_by_settings_or_a_downloaded_model() {
+        assert!(ai_configured(&json!({"com.europaide.intelligence": {"endpoint": "http://127.0.0.1:11434/v1"}})));
+        assert!(ai_configured(&json!({"com.europaide.intelligence": {"server": {"model": "/m/q.gguf"}}})));
     }
 
     #[test]

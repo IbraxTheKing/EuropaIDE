@@ -30,6 +30,12 @@ pub enum ExplorerCommand {
     NewClass(PathBuf),
     /// Module Maven ou Gradle du projet.
     NewModule,
+    /// Ajouter un dossier à l'espace de travail.
+    AddFolder,
+    /// Retirer un dossier de l'espace de travail (rien n'est supprimé).
+    RemoveFolder(PathBuf),
+    /// Fichier lancé ou débogué par F5 (configuration d'exécution).
+    SetRunTarget(PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +67,10 @@ pub struct ModInfo {
     pub description: String,
     pub state: String,
     pub error: String,
+    /// Raison de l'activation (« pom.xml », « java »…).
+    pub activated_by: String,
+    /// Évènements d'activation du manifeste.
+    pub activation: Vec<String>,
 }
 
 const VIEWS: [(View, StandardIcon, &str); 5] = [
@@ -95,6 +105,8 @@ pub struct Sidebar {
     /// Dernier élément choisi dans l'explorateur (cible de « Nouveau
     /// fichier », de F2…).
     focus: RefCell<Option<PathBuf>>,
+    /// Nom de l'espace de travail (titre de l'explorateur).
+    workspace_name: RefCell<String>,
     /// Relecture périodique du disque (fichiers créés hors de l'IDE).
     watch: Timer,
     // Recherche
@@ -119,6 +131,9 @@ pub struct Sidebar {
     pub file_created: Signal<PathBuf>,
     /// Mod Java et Kotlin présent : classes et modules dans l'explorateur.
     jvm: Cell<bool>,
+    /// Reconnaît les fichiers lançables (« Choisir comme fichier à exécuter »).
+    /// (langages qui ont un débogueur).
+    pub runnable_languages: RefCell<Vec<String>>,
     module_button: RefCell<Option<PushButton>>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
@@ -126,6 +141,14 @@ pub struct Sidebar {
     pub view_opened: Signal<String>,
     /// Activer (true) ou désactiver un Mod.
     pub mod_enabled: Signal<(String, bool)>,
+    /// Page « Exécution et débogage », remplie par le workbench.
+    pub run_page: VBoxLayout,
+    /// Page affichée (indice).
+    pub page_shown: Signal<usize>,
+    /// Élément de l'arborescence glissé sur un dossier : (élément, dossier).
+    pub row_dropped: Signal<(PathBuf, PathBuf)>,
+    /// Fichiers du système déposés sur l'arborescence : (dossier, fichiers).
+    pub files_dropped: Signal<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Sidebar {
@@ -169,6 +192,7 @@ impl Sidebar {
         // Explorateur.
         let explorer = ListWidget::new();
         explorer.set_compact(true);
+        explorer.set_drag_and_drop(true);
         let scroll = ScrollArea::new();
         scroll.set_widget(&explorer);
         scroll.set_vexpand(true);
@@ -208,13 +232,9 @@ impl Sidebar {
         pages.add_widget(&scm_scroll);
 
         // Exécution et débogage.
-        let run = VBoxLayout::with_spacing(8);
-        run.set_contents_margins(12, 4, 12, 8);
-        run.add_widget(&note("Aucune configuration d'exécution. Les Mods de langage (C++, .NET…) fourniront les cibles à construire, exécuter et déboguer (DAP)."));
-        let start = PushButton::with_icon(StandardIcon::Play, "Démarrer le débogage");
-        start.set_enabled(false);
-        run.add_widget(&start);
-        run.add_stretch();
+        // (contenu posé par le workbench : fichiers à exécuter, ui/run_targets.rs).
+        let run = VBoxLayout::with_spacing(6);
+        run.set_contents_margins(10, 4, 10, 8);
         pages.add_widget(&run);
 
         // Mods : ceux que l'hôte a trouvés, avec leur état.
@@ -248,6 +268,7 @@ impl Sidebar {
             filter: RefCell::new(String::new()),
             explorer,
             focus: RefCell::new(None),
+            workspace_name: RefCell::new(String::new()),
             watch: Timer::with_interval(2000),
             query,
             search_results,
@@ -272,7 +293,12 @@ impl Sidebar {
             view_action: Signal::new(),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
+            run_page: run,
+            page_shown: Signal::new(),
+            row_dropped: Signal::new(),
+            files_dropped: Signal::new(),
             jvm: Cell::new(false),
+            runnable_languages: RefCell::new(Vec::new()),
             module_button: RefCell::new(None),
         };
         s.show(View::Explorer);
@@ -281,6 +307,51 @@ impl Sidebar {
 
     pub fn root(&self) -> PathBuf {
         self.tree.borrow().root().to_path_buf()
+    }
+
+    /// Tous les dossiers de l'espace de travail, le principal en premier.
+    pub fn roots(&self) -> Vec<PathBuf> {
+        self.tree.borrow().roots().to_vec()
+    }
+
+    /// Nom lisible d'un Mod (« Java et Kotlin ») d'après son identifiant.
+    pub fn mod_name(&self, id: &str) -> Option<String> {
+        self.mods.borrow().iter().find(|m| m.id == id).map(|m| m.name.clone()).filter(|n| !n.is_empty())
+    }
+
+    pub fn is_root(&self, p: &Path) -> bool {
+        self.tree.borrow().is_root(p)
+    }
+
+    /// Change les dossiers de l'espace de travail.
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        self.tree.borrow_mut().set_roots(roots);
+        self.refresh_tree();
+        if self.current.get() == 0 {
+            self.show_page(0);
+        }
+    }
+
+    /// Nom affiché en tête de l'explorateur (espace de travail).
+    pub fn set_workspace_name(&self, name: &str) {
+        *self.workspace_name.borrow_mut() = name.to_string();
+        if self.current.get() == 0 {
+            self.show_page(0);
+        }
+    }
+
+    /// Chemin affiché de `p` : relatif à son dossier, précédé du nom du
+    /// dossier quand l'espace de travail en a plusieurs.
+    pub fn display_path(&self, p: &Path) -> String {
+        let t = self.tree.borrow();
+        let Some(root) = t.root_of(p) else { return p.display().to_string() };
+        let r = rel(root, p);
+        if t.is_multi_root() {
+            let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if r.is_empty() { name } else { format!("{name}/{r}") }
+        } else {
+            r
+        }
     }
 
     pub fn branch(&self) -> Option<String> {
@@ -309,7 +380,12 @@ impl Sidebar {
             b.set_checked(n == i);
         }
         self.pages.set_current_index(i);
-        let title = if i == 0 { self.tree.borrow().root_name() } else { self.titles.borrow().get(i).cloned().unwrap_or_default() };
+        let title = if i == 0 {
+            let name = self.workspace_name.borrow().clone();
+            if name.is_empty() { self.tree.borrow().root_name() } else { name }
+        } else {
+            self.titles.borrow().get(i).cloned().unwrap_or_default()
+        };
         self.title.set_text(title.to_uppercase());
         self.explorer_tools.set_visible(i == 0);
         if i == 2 {
@@ -325,6 +401,7 @@ impl Sidebar {
         for v in opened {
             self.view_opened.emit(&v);
         }
+        self.page_shown.emit(&i);
     }
 
     // ── Mods ──
@@ -348,6 +425,8 @@ impl Sidebar {
                 description: str_of(m, "description"),
                 state: str_of(m, "state"),
                 error: str_of(m, "error"),
+                activated_by: str_of(m, "activatedBy"),
+                activation: m.get("activation").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             })
             .collect();
         if *self.mods.borrow() != infos {
@@ -394,6 +473,8 @@ impl Sidebar {
         match row.and_then(|r| mods.get(r)) {
             Some(m) => {
                 let mut text = m.description.clone();
+                text.push_str("\n\n");
+                text.push_str(&activation_text(m));
                 if !m.error.is_empty() {
                     text = format!("{text}\n\nErreur : {}", m.error);
                 }
@@ -529,12 +610,13 @@ impl Sidebar {
         } else {
             // « Aller au fichier » : liste à plat des fichiers dont le chemin
             // contient le texte.
-            let root = self.root();
-            workspace::all_files(&root, 20_000)
-                .into_iter()
-                .filter(|p| rel(&root, p).to_lowercase().contains(&filter))
+            self.roots()
+                .iter()
+                .flat_map(|root| workspace::all_files(root, 20_000))
+                .map(|p| (self.display_path(&p), p))
+                .filter(|(shown, _)| shown.to_lowercase().contains(&filter))
                 .take(500)
-                .map(|p| Row { name: rel(&root, &p), path: p, depth: 0, is_dir: false, expanded: false, role: FolderRole::Plain })
+                .map(|(name, path)| Row { name, path, depth: 0, is_dir: false, expanded: false, role: FolderRole::Plain })
                 .collect()
         };
         self.explorer.set_items(
@@ -591,7 +673,7 @@ impl Sidebar {
 
     /// Déplie `dir` dans l'arborescence.
     pub fn expand(&self, dir: &Path) {
-        if dir != self.root() {
+        if !self.is_root(dir) {
             self.tree.borrow_mut().expand(dir);
         }
     }
@@ -622,7 +704,9 @@ impl Sidebar {
     /// Menu contextuel de l'explorateur sur la ligne `row` (ou le vide).
     fn show_context_menu(self: &Rc<Self>, row: Option<usize>, x: f32, y: f32) {
         let target = row.and_then(|i| self.rows.borrow().get(i).cloned());
-        let root = self.root();
+        let root = target.as_ref().and_then(|t| self.tree.borrow().root_of(&t.path).map(Path::to_path_buf)).unwrap_or_else(|| self.root());
+        let multi = self.tree.borrow().is_multi_root();
+        let on_root = target.as_ref().is_some_and(|t| self.is_root(&t.path));
         let (path, is_dir) = match &target {
             Some(r) => (r.path.clone(), r.is_dir),
             None => (root.clone(), true),
@@ -658,6 +742,9 @@ impl Sidebar {
             .separator();
         if target.as_ref().is_some_and(|r| !r.is_dir) {
             menu = menu.action(&act("ctx.open", "Ouvrir", ExplorerCommand::Open(path.clone())));
+            if self.runnable_languages.borrow().iter().any(|l| l == workspace::language_id(&path)) {
+                menu = menu.action(&act("ctx.run_target", "Choisir comme fichier à exécuter (F5)", ExplorerCommand::SetRunTarget(path.clone())));
+            }
         }
         menu = menu.action(&act("ctx.reveal", reveal_label(), ExplorerCommand::Reveal(path.clone()))).separator();
         let copy = |id: &str, title: &str, text: String| {
@@ -667,7 +754,10 @@ impl Sidebar {
         };
         menu = menu.action(&copy("ctx.copy_path", "Copier le chemin", path.display().to_string()));
         menu = menu.action(&copy("ctx.copy_rel", "Copier le chemin relatif", rel(&root, &path)));
-        if target.is_some() {
+        if on_root && multi {
+            menu = menu.separator().action(&act("ctx.remove_folder", "Retirer de l'espace de travail", ExplorerCommand::RemoveFolder(path.clone())));
+        }
+        if target.is_some() && !on_root {
             let rename = act("ctx.rename", "Renommer…", ExplorerCommand::Rename(path.clone())).with_shortcut("F2");
             menu = menu
                 .separator()
@@ -683,6 +773,9 @@ impl Sidebar {
                 }
             });
             menu = menu.separator().action(&refresh);
+        }
+        if target.is_none() || on_root {
+            menu = menu.action(&act("ctx.add_folder", "Ajouter un dossier à l'espace de travail…", ExplorerCommand::AddFolder));
         }
         if target.is_some() {
             *self.focus.borrow_mut() = Some(path);
@@ -762,13 +855,23 @@ impl Sidebar {
     // ── Recherche ──
 
     fn run_search(&self, q: &str) {
-        let hits = if q.trim().chars().count() < 2 { Vec::new() } else { workspace::search(&self.root(), q, 300) };
-        let root = self.root();
+        let hits: Vec<SearchHit> = if q.trim().chars().count() < 2 {
+            Vec::new()
+        } else {
+            let mut all = Vec::new();
+            for root in self.roots() {
+                all.extend(workspace::search(&root, q, 300 - all.len()));
+                if all.len() >= 300 {
+                    break;
+                }
+            }
+            all
+        };
         self.search_results.set_items(
             hits.iter()
                 .map(|h| ListItem {
                     title: h.text.clone(),
-                    subtitle: Some(format!("{}:{}", rel(&root, &h.path), h.line)),
+                    subtitle: Some(format!("{}:{}", self.display_path(&h.path), h.line)),
                     icon: None,
                     indent: 0,
                     tint: None,
@@ -785,6 +888,24 @@ impl Sidebar {
     }
 }
 
+impl Sidebar {
+    /// Dossier visé par un dépôt sur la ligne `row` : la ligne si c'est un
+    /// dossier, sinon son dossier parent ; hors des lignes, la racine de
+    /// l'élément glissé (ou la racine principale).
+    fn drop_dir(&self, row: Option<usize>, source: Option<&Path>) -> PathBuf {
+        if let Some(r) = row.and_then(|i| self.rows.borrow().get(i).cloned()) {
+            if r.is_dir {
+                return r.path;
+            }
+            if let Some(p) = r.path.parent() {
+                return p.to_path_buf();
+            }
+        }
+        let tree = self.tree.borrow();
+        source.and_then(|s| tree.root_of(s)).unwrap_or(tree.root()).to_path_buf()
+    }
+}
+
 /// Branche les signaux internes de la barre latérale.
 pub fn wire(s: &Rc<Sidebar>) {
     s.add_explorer_tools();
@@ -792,6 +913,23 @@ pub fn wire(s: &Rc<Sidebar>) {
     s.explorer.context_menu_requested().connect(move |&(row, x, y)| {
         if let Some(me) = me.upgrade() {
             me.show_context_menu(row, x, y);
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.explorer.rows_dropped().connect(move |&(from, to)| {
+        if let Some(me) = me.upgrade() {
+            let from = me.rows.borrow().get(from).map(|r| r.path.clone());
+            if let Some(from) = from {
+                let dir = me.drop_dir(to, Some(&from));
+                me.row_dropped.emit(&(from, dir));
+            }
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.explorer.files_dropped().connect(move |(row, paths)| {
+        if let Some(me) = me.upgrade() {
+            let dir = me.drop_dir(*row, None);
+            me.files_dropped.emit(&(dir, paths.clone()));
         }
     });
     let me = Rc::downgrade(s);
@@ -895,6 +1033,30 @@ pub fn reveal_label() -> &'static str {
 
 pub(crate) fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+/// Pourquoi le Mod tourne, ou ce qui le démarrera.
+fn activation_text(m: &ModInfo) -> String {
+    if matches!(m.state.as_str(), "running" | "starting") {
+        return format!("Actif{}.", super::workspaces::activation_reason(&m.activated_by));
+    }
+    if m.state == "disabled" {
+        return "Désactivé : il ne démarrera pas.".into();
+    }
+    let files: Vec<&str> = m.activation.iter().filter_map(|a| a.strip_prefix("workspaceContains:")).map(|p| p.trim_start_matches("**/")).collect();
+    let langs: Vec<&str> = m.activation.iter().filter_map(|a| a.strip_prefix("onLanguage:")).collect();
+    let mut parts = Vec::new();
+    if !files.is_empty() {
+        parts.push(format!("si l'espace de travail contient {}", files.join(", ")));
+    }
+    if !langs.is_empty() {
+        parts.push(format!("à l'ouverture d'un fichier {}", langs.join(", ")));
+    }
+    if parts.is_empty() {
+        "Inactif : il démarrera à sa première utilisation (vue ou commande).".into()
+    } else {
+        format!("Inactif : il démarrera {}, ou à sa première utilisation.", parts.join(" ou "))
+    }
 }
 
 fn str_of(v: &Value, k: &str) -> String {

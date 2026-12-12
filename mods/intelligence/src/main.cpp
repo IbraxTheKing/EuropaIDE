@@ -191,8 +191,12 @@ public:
             state_.last_opened = p;
         }
         publish(false);
-        // Un fichier ouvert : le modele local se charge pendant la lecture,
-        // la premiere proposition arrive sans attente.
+        warm();
+    }
+
+    // Un fichier ouvert : le modele local se charge pendant la lecture, la
+    // premiere proposition arrive sans attente.
+    void warm() {
         if (settings_.inline_completion && backend().kind == BackendKind::LocalServer && !warming_.exchange(true)) {
             if (warm_thread_.joinable()) warm_thread_.join();
             warm_thread_ = std::thread([this] {
@@ -200,6 +204,11 @@ public:
                 (void)ensure_server(error);
             });
         }
+    }
+
+    Json status() const {
+        const Backend b = backend();
+        return Json{{"ready", b.kind != BackendKind::None}, {"inline", settings_.inline_completion && b.kind != BackendKind::None}, {"model", b.label}};
     }
 
     void toggle_models() {
@@ -1004,6 +1013,12 @@ int main() {
     mod.command("intelligence.ask", [&](const Json& args) {
         if (args.is_array() && !args.empty() && args[0].is_string()) ai.ask(args[0].get<std::string>());
         return Json();
+    });
+    // Etat (l'interface l'appelle a l'ouverture d'un fichier quand un modele
+    // est installe : c'est ce qui demarre le Mod).
+    mod.command("intelligence.status", [&](const Json&) {
+        ai.warm();
+        return ai.status();
     });
     mod.command("intelligence.discuss", [&](const Json& args) {
         if (args.is_array() && !args.empty() && args[0].is_object()) ai.discuss(args[0]);

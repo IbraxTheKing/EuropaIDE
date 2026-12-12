@@ -270,7 +270,9 @@ impl Workbench {
     fn on_choice(&self, path: &Path, i: usize) {
         if let Some(p) = self.nav.borrow_mut().run_menu.take() {
             if p == path {
-                self.debug_start(i == 0);
+                // Lancer depuis ▶ en fait le fichier de F5 (comme IntelliJ).
+                self.set_run_target(Some(p.clone()));
+                self.debug_start_file(i == 0, Some(p));
             }
             return;
         }

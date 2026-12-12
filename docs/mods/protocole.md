@@ -25,7 +25,7 @@ déclare l'exécutable et ce que le Mod apporte :
 {
   "manifestVersion": 1,
   "id": "com.europaide.git",
-  "activation": ["onStartup"],
+  "activation": ["workspaceContains:.git", "onView:git.changes"],
   "entryPoints": { "process": { "executable": "bin/europa-mod-git${exe}" } },
   "contributes": {
     "views": [{ "id": "git.changes", "title": "Contrôle de code source", "location": "sidebar", "container": "scm" }],
@@ -40,7 +40,13 @@ déclare l'exécutable et ce que le Mod apporte :
 - Activation : `onStartup`, `workspaceContains:<motif>` (`**/Dockerfile`,
   `.git`…), `onLanguage:<id>`, `onCommand:<id>`, `onView:<id>`. Sans
   évènement correspondant, le Mod démarre à sa première commande ou quand sa
-  vue s'affiche.
+  vue s'affiche. À l'ouverture d'un espace de travail, l'hôte parcourt **une
+  seule fois** tous ses dossiers (12 niveaux, 100 000 entrées au plus ;
+  `.git`, `node_modules`, `build`, `target`… non parcourus) et active les
+  Mods dont un motif `workspaceContains` correspond ; aucun Mod officiel
+  n'utilise `onStartup`, si bien qu'un dossier vide ne démarre aucun Mod. La
+  liste `mods` donne la raison de chaque activation (`activatedBy` : chemin
+  trouvé, langage, `demande`…).
 - `views[].container` : `scm` (page Contrôle de code source) ou un conteneur
   de `viewContainers`, qui ajoute un bouton à la barre latérale.
 - `commands[].menu: false` : la commande attend des arguments et n'apparaît
@@ -55,7 +61,7 @@ l'exécutable de l'IDE ou dans son dossier parent (`build/<preset>/mods`).
 
 | Sens | Message | Rôle |
 | --- | --- | --- |
-| hôte → Mod | requête `initialize` | `{modApi, core: {version}, mod: {id, dir}, workspace: {root}, platform, settings}` |
+| hôte → Mod | requête `initialize` | `{modApi, core: {version}, mod: {id, dir}, workspace: {root, folders}, platform, settings}` (`folders` : tous les dossiers de l'espace de travail, `root` en premier) |
 | hôte → Mod | notification `initialized` | le Mod peut publier ses vues |
 | hôte → Mod | requête `shutdown` | arrêt demandé : terminer le travail en cours |
 | hôte → Mod | notification `exit` | le Mod se termine (sinon il est tué après 1,5 s) |
@@ -77,6 +83,7 @@ Variables d'environnement du Mod : `EUROPA_MOD_ID`, `EUROPA_MOD_DIR`,
 | notification `workspace/didOpen` | `{path, language}` ; aussi envoyée juste après `initialized` pour chaque document déjà ouvert |
 | notification `workspace/didSave` | `{path}` |
 | notification `window/focus` | — |
+| notification `workspace/didChangeFolders` | `{root, folders}` : dossiers ajoutés ou retirés de l'espace de travail |
 
 ## Du Mod vers l'hôte
 
@@ -176,9 +183,13 @@ messages JSON. Elle envoie :
   [{line, condition}]}` (gardés entre les sessions) et requêtes DAP
   `{"type": "dap", "requestId", "command", "arguments"}` (`continue`, `next`,
   `stackTrace`, `scopes`, `variables`, `evaluate`…) ;
-- `{"type": "enable" | "disable", "id"}`.
+- `{"type": "enable" | "disable", "id"}` ;
+- espace de travail : `{"type": "setFolders", "folders": [...]}` (dossiers en
+  plus du principal : nouveau parcours, Mods et serveurs de langage prévenus
+  par `workspace/didChangeWorkspaceFolders`), `{"type": "rescan"}`.
 
-Elle reçoit : `mods` (liste et état des Mods, avec leurs contributions),
+Elle reçoit : `mods` (liste et état des Mods, avec leurs contributions et
+`activatedBy`), `workspaceScanned` (`{files, folders, ms, truncated}`),
 `view`, `status`, `output`, `log` (stderr d'un Mod), `message`, `open`,
 `progress`, `result` (`{requestId, result}` ou `{requestId, error}`),
 `diagnostics` (`{server, path, diagnostics}`, positions LSP),

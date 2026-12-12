@@ -21,7 +21,9 @@
 mod assistant;
 mod code_editor;
 mod debug;
+mod drops;
 mod editors;
+mod errors;
 mod files;
 mod generate;
 mod jdk;
@@ -30,11 +32,13 @@ mod language;
 mod mod_views;
 mod navigation;
 mod panel;
+mod run_targets;
 mod sidebar;
 mod terminal;
 mod templates;
 mod uml;
 mod welcome;
+mod workspaces;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -46,7 +50,7 @@ use serde_json::{json, Value};
 
 use crate::mods::{self, ModHost};
 use crate::recent;
-use crate::workspace::FileTree;
+use crate::workspace::{FileTree, WorkspaceSpec};
 
 pub use editors::Editors;
 pub use panel::Panel;
@@ -96,6 +100,14 @@ pub struct Workbench {
     key_forwarding: Cell<KeySource>,
     /// Assistant d'IA : complétion en ligne et commentaires en cours.
     ai: RefCell<assistant::AiState>,
+    /// Espace de travail ouvert (dossier seul ou fichier .europa-workspace).
+    workspace: RefCell<WorkspaceSpec>,
+    /// Fichier lancé par F5 (voir ui/run_targets.rs).
+    debug_target: RefCell<Option<PathBuf>>,
+    run_candidates: RefCell<Vec<PathBuf>>,
+    run_view: RefCell<Option<Rc<run_targets::RunView>>>,
+    /// Mods déjà signalés comme actifs (pour dire quand un Mod démarre).
+    activated: RefCell<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,9 +117,15 @@ enum KeySource {
 }
 
 impl Workbench {
+    #[cfg(test)]
     pub fn new(root: PathBuf, core_version: String) -> Rc<Self> {
+        Self::with_workspace(WorkspaceSpec::folder(&root), core_version)
+    }
+
+    pub fn with_workspace(spec: WorkspaceSpec, core_version: String) -> Rc<Self> {
         let window = MainWindow::new();
-        let tree = FileTree::new(root);
+        let mut tree = FileTree::new(spec.folders[0].clone());
+        tree.set_roots(spec.folders.clone());
         window.set_window_title(&mods::edition_name(&mods::default_mod_dirs()));
         window.set_subtitle(&tree.root_name());
         window.resize(1280, 820);
@@ -180,13 +198,26 @@ impl Workbench {
             last_trigger: RefCell::new(None),
             key_forwarding: Cell::new(KeySource::None),
             ai: RefCell::new(assistant::AiState::default()),
+            workspace: RefCell::new(spec),
+            activated: RefCell::new(Vec::new()),
+            debug_target: RefCell::new(None),
+            run_candidates: RefCell::new(Vec::new()),
+            run_view: RefCell::new(None),
         });
         *wb.weak_self.borrow_mut() = Rc::downgrade(&wb);
         if !cfg!(test) {
-            recent::add_folder(&wb.sidebar.root());
+            let spec = wb.workspace.borrow().clone();
+            recent::add_folder(spec.file.as_ref().unwrap_or(&spec.folders[0]));
         }
-        wb.editors.set_root(&wb.sidebar.root(), &recent_others(&wb.sidebar.root()));
+        wb.refresh_workspace_title();
+        wb.editors.set_root(&wb.sidebar.root(), &recent_others(&wb.current_location()));
         wb.connect();
+        let me = Rc::downgrade(&wb);
+        wb.status.run_target.clicked().connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.trigger_action("run.choose_target");
+            }
+        });
         wb.wire_files();
         wb.register_language_templates();
         wb.install_actions();
@@ -206,12 +237,22 @@ impl Workbench {
             }
         });
         wb.wire_debug();
+        wb.wire_run_targets();
+        wb.wire_drops();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("CARGO_PKG_VERSION"), wb.core_version));
-        wb.panel.log(&format!("Dossier ouvert : {}", wb.sidebar.root().display()));
+        for f in wb.sidebar.roots() {
+            wb.panel.log(&format!("Dossier ouvert : {}", f.display()));
+        }
         wb.start_mods();
         wb
+    }
+
+    /// Fichier de l'espace de travail, ou dossier ouvert seul.
+    fn current_location(&self) -> PathBuf {
+        let ws = self.workspace.borrow();
+        ws.file.clone().unwrap_or_else(|| ws.folders[0].clone())
     }
 
     // ── Mods ──
@@ -225,6 +266,7 @@ impl Workbench {
             mod_dirs: mods::default_mod_dirs(),
             disabled: mods::disabled_mods(&settings),
             workspace: root,
+            folders: self.extra_folders(),
             settings,
         };
         let dirs: Vec<String> = config.mod_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -284,6 +326,7 @@ impl Workbench {
             "mods" => {
                 let list = e.get("mods").and_then(Value::as_array).cloned().unwrap_or_default();
                 self.sidebar.set_mods(&list);
+                self.report_activations(&list);
                 self.install_mod_commands(&list);
                 self.on_languages_changed(&list);
                 self.on_debuggers_changed(&list);
@@ -305,16 +348,19 @@ impl Workbench {
             "message" => {
                 let level = text("level");
                 let m = text("text");
-                self.status.set_message(&m);
-                self.panel.log(&format!("[{short}] {}{m}", if level == "error" { "erreur : " } else { "" }));
                 if level == "error" {
-                    self.panel.show_output();
+                    let name = self.sidebar.mod_name(&source).unwrap_or_else(|| if short.is_empty() { "EuropaIDE".into() } else { short.clone() });
+                    self.show_mod_error(&name, &m);
+                } else {
+                    self.status.set_message(&m);
+                    self.panel.log(&format!("[{short}] {}{m}", if level == "warning" { "attention : " } else { "" }));
                 }
             }
             "progress" => {
                 let done = e.get("done").and_then(Value::as_bool).unwrap_or(true);
                 self.status.set_message(&if done { String::new() } else { format!("{}…", text("title")) });
             }
+            "workspaceScanned" => self.on_workspace_scanned(e),
             "diagnostics" => self.on_diagnostics(e),
             "languageServers" => self.on_language_servers(e),
             "open" => {
@@ -713,8 +759,32 @@ impl Workbench {
                 me.open_folder_dialog();
             }
         });
+        let w2 = weak.clone();
+        let ws_new = self.action("workspace.new", "Nouvel espace de travail…", None, move |_| {
+            if let Some(me) = w2() {
+                me.new_workspace_dialog();
+            }
+        });
+        let w2 = weak.clone();
+        let ws_open = self.action("workspace.open", "Ouvrir un espace de travail…", None, move |_| {
+            if let Some(me) = w2() {
+                me.open_workspace_dialog();
+            }
+        });
+        let w2 = weak.clone();
+        let ws_add = self.action("workspace.add_folder", "Ajouter un dossier à l'espace de travail…", None, move |_| {
+            if let Some(me) = w2() {
+                me.add_folder_dialog();
+            }
+        });
+        let w2 = weak.clone();
+        let ws_save = self.action("workspace.save_as", "Enregistrer l'espace de travail sous…", None, move |_| {
+            if let Some(me) = w2() {
+                me.save_workspace_as();
+            }
+        });
         let mut recent_menu = Menu::new("Ouvrir récent");
-        for (n, dir) in recent_others(&self.sidebar.root()).into_iter().take(8).enumerate() {
+        for (n, dir) in recent_others(&self.current_location()).into_iter().take(8).enumerate() {
             let w2 = weak.clone();
             let title = dir.display().to_string();
             let a = self.action(&format!("file.recent.{n}"), &title, None, move |_| {
@@ -818,6 +888,11 @@ impl Workbench {
         let step_over = self.action("run.step_over", "Pas à pas principal", Some("F8"), |w| w.debug_step("next"));
         let step_into = self.action("run.step_into", "Pas à pas détaillé", Some("F7"), |w| w.debug_step("stepIn"));
         let step_out = self.action("run.step_out", "Pas à pas sortant", Some("Shift+F8"), |w| w.debug_step("stepOut"));
+        let choose_target = self.action("run.choose_target", "Choisir le fichier à exécuter…", None, |w| {
+            w.show_view(View::Run);
+            w.refresh_run_candidates();
+        });
+        let target_current = self.action("run.target_current", "Exécuter le document courant (oublier le choix)", None, |w| w.set_run_target(None));
         let breakpoint = self.action("run.toggle_breakpoint", "Basculer le point d'arrêt", Some("F9"), |w| w.toggle_breakpoint());
 
         let about = self.action("help.about", "À propos d'EuropaIDE", None, |w| {
@@ -837,6 +912,11 @@ impl Workbench {
                 .action(&open_file)
                 .action(&open_folder)
                 .submenu(recent_menu)
+                .separator()
+                .action(&ws_new)
+                .action(&ws_open)
+                .action(&ws_add)
+                .action(&ws_save)
                 .separator()
                 .action(&save)
                 .action(&save_all)
@@ -882,6 +962,9 @@ impl Workbench {
                 .action(&start)
                 .action(&start_nodebug)
                 .action(&stop)
+                .separator()
+                .action(&choose_target)
+                .action(&target_current)
                 .separator()
                 .action(&pause)
                 .action(&step_over)
@@ -937,6 +1020,8 @@ pub struct StatusBar {
     eol: Label,
     core: Label,
     mod_commands: RefCell<HashMap<String, String>>,
+    /// Fichier lancé par F5 (clic : vue Exécution et débogage).
+    pub run_target: PushButton,
 }
 
 /// Ce que la barre d'état montre du document courant.
@@ -964,6 +1049,13 @@ impl StatusBar {
         left.add_widget(&branch_icon);
         left.add_widget(&branch);
         let mod_box = HBoxLayout::with_spacing(4);
+        let run_target = PushButton::new("");
+        run_target.set_icon(StandardIcon::Play);
+        run_target.set_style(ButtonStyle::Flat);
+        run_target.set_compact(true);
+        run_target.set_tool_tip("Fichier exécuté par F5 et Ctrl+F5 (cliquer pour en choisir un autre)");
+        run_target.set_visible(false);
+        run_target.set_alignment(Align::Start, Align::Center);
         // Tout est centré verticalement sur une même ligne de base.
         for w in [&branch_icon as &dyn Widget, &branch, &message, &position, &language, &encoding, &eol, &core] {
             w.set_alignment(Align::Start, Align::Center);
@@ -972,6 +1064,7 @@ impl StatusBar {
         mod_box.set_alignment(Align::Start, Align::Center);
         root.add_widget(&left);
         root.add_widget(&mod_box);
+        root.add_widget(&run_target);
         root.add_widget(&message);
         root.add_stretch();
         for l in [&position, &language, &encoding, &eol, &core] {
@@ -990,6 +1083,18 @@ impl StatusBar {
             eol,
             core,
             mod_commands: RefCell::new(HashMap::new()),
+            run_target,
+        }
+    }
+
+    /// Nom du fichier lancé par F5 (masqué sans choix).
+    pub fn set_run_target(&self, name: Option<String>) {
+        match name {
+            Some(n) => {
+                self.run_target.set_text(n);
+                self.run_target.set_visible(true);
+            }
+            None => self.run_target.set_visible(false),
         }
     }
 

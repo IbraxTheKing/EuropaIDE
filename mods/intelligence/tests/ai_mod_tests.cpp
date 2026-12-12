@@ -129,10 +129,15 @@ TEST_CASE("le Mod Intelligence complete le code et redige la documentation", "[a
     fs::create_directories(ws);
     eu::mods::Host h(config(ws, "http://127.0.0.1:8080/v1"));
     h.start();
-    // Barre d'etat : modele pret, completion en ligne active.
+    // Demarre a la demande de l'interface (fichier ouvert, modele regle) ;
+    // barre d'etat : modele pret, completion en ligne active.
+    h.post(Json{{"type", "command"}, {"command", "intelligence.status"}, {"requestId", 6}});
     auto st = wait_event(h, [](const Json& e) { return e.value("type", "") == "status" && e.value("id", "") == "intelligence.model"; });
     REQUIRE(st);
     CHECK((*st)["inline"] == true);
+    auto ready = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 6; });
+    REQUIRE(ready);
+    CHECK((*ready)["result"]["ready"] == true);
     CHECK((*st)["command"] == "workbench:ai.chat");
 
     h.post(Json{{"type", "command"},

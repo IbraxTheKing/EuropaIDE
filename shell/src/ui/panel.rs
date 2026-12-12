@@ -97,6 +97,8 @@ impl Panel {
         out_box.set_contents_margins(12, 8, 12, 8);
         out_box.add_widget(&output);
         out_scroll.set_widget(&out_box);
+        // Sortie : la dernière ligne reste visible tant qu'on n'a pas remonté.
+        out_scroll.set_follow_end(true);
         let terminal = VBoxLayout::with_spacing(0);
 
         let results_title = Label::styled("", TextStyle::Caption);
