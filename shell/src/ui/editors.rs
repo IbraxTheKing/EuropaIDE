@@ -334,6 +334,7 @@ impl Editors {
         let w = Rc::downgrade(self);
         editor.canvas.context_menu_requested().connect(move |&(x, y)| {
             let (Some(e), Some(me)) = (ew.upgrade(), w.upgrade()) else { return };
+            e.place_cursor_for_menu(x, y);
             let command = |id: &str, title: &str| {
                 let a = Action::new(&format!("ed.{id}"), title);
                 let w = Rc::downgrade(&me);

@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -82,6 +83,7 @@ public:
     void start() {
         settings_ = parse_settings(mod_.settings());
         resolve();
+        launcher_ = std::thread([this] { launcher_loop(); });
         complete_thread_ = std::thread([this] { completion_loop(); });
         doc_thread_ = std::thread([this] { doc_loop(); });
         publish(false);
@@ -257,6 +259,7 @@ public:
             if (!state_.setup.downloading.empty()) return;
             state_.setup.downloading = m->id;
             state_.setup.progress = "Préparation…";
+            state_.setup.error.clear();
         }
         publish(false);
         if (download_thread_.joinable()) download_thread_.join();
@@ -289,6 +292,12 @@ public:
         if (doc_thread_.joinable()) doc_thread_.join();
         if (download_thread_.joinable()) download_thread_.join();
         if (warm_thread_.joinable()) warm_thread_.join();
+        {
+            std::lock_guard lock(launch_mutex_);
+            launch_quit_ = true;
+        }
+        launch_cv_.notify_all();
+        if (launcher_.joinable()) launcher_.join();
         std::lock_guard lock(server_mutex_);
         if (server_) {
             server_->kill();
@@ -617,6 +626,34 @@ private:
 
     // ── Serveur llama.cpp lance par le Mod ──
 
+    // Le serveur est lance depuis un fil qui vit autant que le Mod : sous
+    // Linux, un enfant meurt avec le fil qui l'a cree (PR_SET_PDEATHSIG).
+    void launcher_loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock lock(launch_mutex_);
+                launch_cv_.wait(lock, [&] { return launch_quit_ || !launch_tasks_.empty(); });
+                if (launch_tasks_.empty()) return;
+                task = std::move(launch_tasks_.front());
+                launch_tasks_.pop_front();
+            }
+            task();
+        }
+    }
+
+    bool on_launcher(const std::function<bool()>& f) {
+        auto done = std::make_shared<std::promise<bool>>();
+        auto result = done->get_future();
+        {
+            std::lock_guard lock(launch_mutex_);
+            if (launch_quit_) return false;
+            launch_tasks_.push_back([done, &f] { done->set_value(f()); });
+        }
+        launch_cv_.notify_one();
+        return result.get();
+    }
+
     // Lance le serveur au premier besoin et attend qu'il reponde.
     bool ensure_server(std::string& error) {
         const Backend b = backend();
@@ -632,7 +669,7 @@ private:
             server_readers_.clear();
         }
         if (server_ && server_ready_) return true;
-        if (!server_ && !launch_server(b, error)) return false;
+        if (!server_ && !on_launcher([&] { return launch_server(b, error); })) return false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
         mod_.progress("intelligence", "Chargement du modèle", false);
         while (std::chrono::steady_clock::now() < deadline) {
@@ -761,7 +798,7 @@ private:
         while (!(code = child->try_wait())) {
             std::error_code ec;
             const auto got = fs::exists(file, ec) ? fs::file_size(file, ec) : 0;
-            std::string p = what + " : " + human_size(got);
+            std::string p = "Téléchargement de " + what + " : " + human_size(got);
             if (expected > 0) {
                 p += " / " + human_size(expected) + " (" + std::to_string(std::min<std::uint64_t>(99, got * 100 / expected)) + " %)";
             }
@@ -779,7 +816,7 @@ private:
         }
         if (*code != 0) {
             while (!err.empty() && (err.back() == '\n' || err.back() == '\r')) err.pop_back();
-            error = what + " impossible : " + (err.empty() ? "curl, code " + std::to_string(*code) : err);
+            error = "Téléchargement de " + what + " impossible : " + (err.empty() ? "curl, code " + std::to_string(*code) : err);
             return false;
         }
         return true;
@@ -799,7 +836,7 @@ private:
         const fs::path tmp = components_dir() / "llama.cpp" / "download";
         fs::create_directories(tmp, ec);
         const fs::path file = tmp / archive->file;
-        if (!fetch(archive->url, file, 0, "Téléchargement de llama.cpp", error)) return false;
+        if (!fetch(archive->url, file, 0, "llama.cpp", error)) return false;
         set_progress("Installation de llama.cpp…");
         const fs::path out = tmp / "extract";
         fs::remove_all(out, ec);
@@ -844,7 +881,7 @@ private:
             const fs::path final_file = models_dir() / m.file;
             const fs::path part = models_dir() / (m.file + ".part");
             if (!looks_like_gguf(final_file, m.bytes)) {
-                ok = fetch(m.url, part, m.bytes, "Téléchargement de " + m.label, error);
+                ok = fetch(m.url, part, m.bytes, m.label, error);
                 if (ok && !looks_like_gguf(part, m.bytes)) {
                     ok = false;
                     error = "Le fichier téléchargé n'est pas un modèle GGUF complet ; réessayez.";
@@ -881,6 +918,7 @@ private:
             {
                 std::lock_guard lock(mutex_);
                 state_.status = error;
+                state_.setup.error = download_cancel_ ? std::string() : error;
             }
             if (!download_cancel_) mod_.show_message("error", "Assistant : " + error);
         }
@@ -905,6 +943,11 @@ private:
     std::string server_log_;
     std::atomic<bool> warming_{false};
     std::thread warm_thread_;
+    std::thread launcher_;
+    std::mutex launch_mutex_;
+    std::condition_variable launch_cv_;
+    std::deque<std::function<void()>> launch_tasks_;
+    bool launch_quit_ = false;
 
     std::mutex complete_mutex_;
     std::condition_variable complete_cv_;

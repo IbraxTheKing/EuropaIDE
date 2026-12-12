@@ -183,12 +183,12 @@ TEST_CASE("vue : installation d'un modele", "[ai]") {
     st.setup.needed = true;
     auto v = build_view(st, false);
     CHECK_FALSE(v.contains("input"));
-    CHECK(v["message"].get<std::string>().find("Téléchargez") != std::string::npos);
+    CHECK(v["message"].get<std::string>().find("Télécharger") != std::string::npos);
     const auto& items = v["sections"][0]["items"];
     REQUIRE(items.size() == catalog().size());
     CHECK(items[0]["id"] == "model:qwen2.5-coder-0.5b");
     CHECK(items[0]["actions"][0]["id"] == "download");
-    CHECK(items[0]["open"] == true);
+    CHECK(items[0]["open"] == false);  // pas de telechargement sur un simple clic
 
     st.setup.downloading = "qwen2.5-coder-0.5b";
     st.setup.progress = "Téléchargement : 10 %";

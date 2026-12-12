@@ -196,6 +196,7 @@ struct SetupState {
     std::string downloading;    // id du modele en cours de telechargement
     std::string progress;       // ligne de progression
     std::string installed;      // id du modele installe
+    std::string error;          // echec du dernier telechargement
 };
 
 struct ChatState {

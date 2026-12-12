@@ -1308,6 +1308,25 @@ impl CodeEditor {
         st.buf.line(a.line)[a.column..b.column].to_string()
     }
 
+    /// Clic droit en (x, y) : le curseur s'y place (sauf dans la sélection),
+    /// pour que le menu contextuel agisse sur ce qui est sous le pointeur.
+    pub fn place_cursor_for_menu(&self, x: f32, y: f32) {
+        {
+            let mut st = self.st.borrow_mut();
+            if x < st.gutter_width() {
+                return;
+            }
+            let p = st.hit(x, y);
+            let (a, b) = st.selection();
+            if st.has_selection() && a <= p && p <= b {
+                return;
+            }
+            st.ghost = None;
+            st.set_cursor(p, false);
+        }
+        self.after_change(false);
+    }
+
     /// Active les propositions de l'IA (signal `inline_requested`).
     pub fn set_inline_enabled(&self, on: bool) {
         self.inline_enabled.set(on);

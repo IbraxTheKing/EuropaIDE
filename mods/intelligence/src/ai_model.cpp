@@ -265,11 +265,11 @@ std::vector<std::string> wrap(std::string_view text, std::size_t width) {
 
 const std::vector<CatalogModel>& catalog() {
     static const std::vector<CatalogModel> models = {
-        {"qwen2.5-coder-0.5b", "Qwen2.5-Coder 0.5B", "Très petit et très rapide, même sans carte graphique.",
+        {"qwen2.5-coder-0.5b", "Qwen2.5-Coder 0.5B", "très rapide",
          "qwen2.5-coder-0.5b-instruct-q8_0.gguf",
          "https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q8_0.gguf",
          676'000'000},
-        {"qwen2.5-coder-1.5b", "Qwen2.5-Coder 1.5B", "Petit, plus juste ; un peu plus lent sur un processeur seul.",
+        {"qwen2.5-coder-1.5b", "Qwen2.5-Coder 1.5B", "plus juste, plus lent",
          "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
          "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
          1'120'000'000},
@@ -336,7 +336,9 @@ Backend resolve_backend(const Settings& s, const std::optional<std::filesystem::
         b.kind = BackendKind::LocalServer;
         b.server = server();
         b.model = s.server.model;
-        b.label = path_to_utf8(path_from_utf8(s.server.model).filename());
+        const std::string file = path_to_utf8(path_from_utf8(s.server.model).filename());
+        const auto* m = find_model(file);
+        b.label = m ? m->label : file;
     } else if (s.endpoint_set) {
         b.kind = BackendKind::Endpoint;
         b.label = s.model;
@@ -506,6 +508,7 @@ Json models_section(const SetupState& setup) {
         Json actions = Json::array();
         if (setup.downloading == m.id) {
             desc = setup.progress.empty() ? std::string("Téléchargement…") : setup.progress;
+            if (auto colon = desc.find(" : "); colon != std::string::npos && desc.starts_with("Téléchargement de ")) desc = desc.substr(colon + 3);
             actions.push_back({{"id", "cancelDownload"}, {"title", "Annuler"}, {"icon", "stop"}, {"destructive", true}});
         } else if (setup.installed == m.id) {
             desc = "Installé · " + desc;
@@ -513,7 +516,7 @@ Json models_section(const SetupState& setup) {
             actions.push_back({{"id", "download"}, {"title", "Télécharger"}, {"icon", "down"}});
         }
         items.push_back({{"id", "model:" + m.id}, {"label", m.label}, {"description", desc}, {"icon", "ai"},
-                         {"open", setup.downloading.empty() && setup.installed != m.id}, {"actions", std::move(actions)}});
+                         {"open", false}, {"actions", std::move(actions)}});
     }
     return Json{{"title", "Modèles locaux (hors ligne)"}, {"items", std::move(items)}};
 }
@@ -526,9 +529,9 @@ Json build_view(const ChatState& st, bool clear_input) {
     if (st.busy) view["message"] = std::string("Réponse en cours…");
     else if (!st.setup.downloading.empty()) view["message"] = st.setup.progress.empty() ? std::string("Téléchargement…") : st.setup.progress;
     else if (st.setup.needed)
-        view["message"] = std::string(
-            "Aucun modèle d'IA. Téléchargez un petit modèle : il tourne sur votre machine, sans compte ni connexion, "
-            "et rien de votre code ne quitte l'ordinateur. Sélectionnez-en un puis « Télécharger ».");
+        view["message"] = (st.setup.error.empty() ? std::string() : st.setup.error + "\n\n") + std::string(
+            "Aucun modèle d'IA. Sélectionnez un petit modèle puis « Télécharger » : il tourne sur votre machine, "
+            "hors ligne, sans rien envoyer de votre code.");
     else view["message"] = st.status;
     Json input{{"placeholder", st.snippet ? "Question sur " + st.snippet->title + "…" : std::string("Demander à l'assistant…")},
                {"action", "ask"},
