@@ -301,15 +301,17 @@ impl Workbench {
             None => json!({"triggerKind": 1}),
         };
         let version = editor.version();
+        let ticket = editor.next_completion_ticket();
         let p = path.to_path_buf();
         self.lsp_request(path, "textDocument/completion", json!({"position": lsp::from_pos(pos, &line), "context": context}), move |wb, r| {
             let Ok(v) = r else { return };
             let Some(e) = wb.editors.editor_for(&p) else { return };
-            // Le texte a changé depuis : la frappe suivante redemandera.
-            if e.cursor_pos().line != pos.line || e.version() < version {
+            // Une demande plus récente est partie, ou le curseur a changé de
+            // ligne : cette réponse est périmée.
+            if !e.is_current_completion(ticket) || e.cursor_pos().line != pos.line || e.version() < version {
                 return;
             }
-            e.show_completion(lsp::parse_completion(&v), e.word_start());
+            e.show_completion_list(lsp::parse_completion(&v), e.word_start(), lsp::completion_incomplete(&v));
         });
     }
 
