@@ -159,6 +159,7 @@ europa_mod_host* europa_mods_new(const char* config_json) {
         eu::mods::HostConfig c;
         for (const auto& d : j.value("modDirs", eu::Json::array())) c.mod_dirs.push_back(eu::path_from_utf8(d.get<std::string>()));
         c.workspace = eu::path_from_utf8(j.value("workspace", std::string()));
+        for (const auto& f : j.value("folders", eu::Json::array())) c.folders.push_back(eu::path_from_utf8(f.get<std::string>()));
         for (const auto& d : j.value("disabled", eu::Json::array())) c.disabled.push_back(d.get<std::string>());
         c.settings = j.value("settings", eu::Json::object());
         c.core_version = j.value("coreVersion", std::string(EUROPA_VERSION_STRING));

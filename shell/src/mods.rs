@@ -32,6 +32,8 @@ pub struct ModHost {
 pub struct Config {
     pub mod_dirs: Vec<PathBuf>,
     pub workspace: PathBuf,
+    /// Autres dossiers de l'espace de travail.
+    pub folders: Vec<PathBuf>,
     pub disabled: Vec<String>,
     pub settings: Value,
 }
@@ -41,6 +43,7 @@ impl ModHost {
         let cfg = json!({
             "modDirs": config.mod_dirs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "workspace": config.workspace.to_string_lossy(),
+            "folders": config.folders.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "disabled": config.disabled,
             "settings": config.settings,
         });
@@ -274,7 +277,7 @@ mod tests {
     #[test]
     fn host_starts_with_an_empty_mod_dir() {
         let d = TempDir::new();
-        let h = ModHost::new(&Config { mod_dirs: vec![d.0.clone()], workspace: d.0.clone(), disabled: vec![], settings: json!({}) }).unwrap();
+        let h = ModHost::new(&Config { mod_dirs: vec![d.0.clone()], workspace: d.0.clone(), folders: vec![], disabled: vec![], settings: json!({}) }).unwrap();
         h.start();
         // Premier évènement : la liste (vide) des Mods.
         let mut got = None;

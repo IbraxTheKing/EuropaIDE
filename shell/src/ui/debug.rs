@@ -60,6 +60,12 @@ pub struct DebugState {
     view: Option<Rc<DebugView>>,
 }
 
+impl DebugState {
+    pub fn debuggers(&self) -> &[Value] {
+        &self.debuggers
+    }
+}
+
 impl Workbench {
     pub(super) fn wire_debug(self: &Rc<Self>) {
         let view = Rc::new(self.build_debug_view());
@@ -188,6 +194,7 @@ impl Workbench {
         }
         self.debug.borrow_mut().debuggers = list;
         self.refresh_debug_view();
+        self.refresh_run_candidates();
     }
 
     /// Débogueur du langage de `path`.
@@ -201,9 +208,13 @@ impl Workbench {
             .cloned()
     }
 
-    /// Fichier à lancer : le document courant s'il a un débogueur, sinon le
-    /// premier document ouvert qui en a un.
+    /// Fichier à lancer : celui choisi (vue Exécution, explorateur, ▶),
+    /// sinon le document courant s'il a un débogueur, sinon le premier
+    /// document ouvert qui en a un.
     fn launch_target(&self) -> Option<PathBuf> {
+        if let Some(t) = self.run_target().filter(|p| self.debugger_for(p).is_some()) {
+            return Some(t);
+        }
         let cur = self.editors.current_path().filter(|p| self.debugger_for(p).is_some());
         cur.or_else(|| self.editors.open_documents().into_iter().map(|(p, _)| p).find(|p| self.debugger_for(p).is_some()))
     }
@@ -255,11 +266,26 @@ impl Workbench {
     }
 
     pub fn debug_start(&self, no_debug: bool) {
+        self.debug_start_file(no_debug, None);
+    }
+
+    /// Lance `file` (▶ de la gouttière) ou, sans fichier, celui de
+    /// [`Self::launch_target`].
+    pub fn debug_start_file(&self, no_debug: bool, file: Option<PathBuf>) {
         if self.debug.borrow().active || self.debug.borrow().starting {
+            self.status.set_message("Une exécution est déjà en cours : arrêtez-la d'abord (Maj+F5).");
             return;
         }
-        let Some(path) = self.launch_target() else {
-            self.status.set_message("Aucun débogueur pour ce fichier : ouvrez un fichier d'un langage pris en charge (Java…).");
+        let Some(path) = file.or_else(|| self.launch_target()) else {
+            let languages = self.launchable_languages();
+            self.show_error(
+                "Rien à exécuter",
+                &if languages.is_empty() {
+                    "Aucun Mod actif ne sait exécuter ou déboguer de fichier. Ouvrez un projet Java ou Kotlin : le Mod Java s'active tout seul.".to_string()
+                } else {
+                    format!("Choisissez le fichier à exécuter dans la vue Exécution et débogage (Ctrl+Maj+D), ou ouvrez un fichier {} avec une méthode main.", languages.join(" ou "))
+                },
+            );
             return;
         };
         // Le débogueur compile depuis le disque.

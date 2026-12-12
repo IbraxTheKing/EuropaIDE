@@ -1,7 +1,7 @@
 //! Point d'entrée d'EuropaIDE : vérifie le Core C++, puis ouvre la fenêtre.
 //!
 //! ```text
-//! europa-shell [dossier [fichier…]]   ouvre le dossier (par défaut : dossier
+//! europa-shell [dossier|x.europa-workspace [fichier…]]   ouvre le dossier (par défaut : dossier
 //!                                     courant) et les fichiers donnés
 //! europa-shell --selftest    vérifie le lien avec le Core, sans fenêtre
 //! ```
@@ -45,13 +45,25 @@ fn main() -> ExitCode {
     let mut paths = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from);
     let root = paths.next().unwrap_or_else(default_root);
     let root = workspace::canonical(&root);
-    if !root.is_dir() {
-        eprintln!("{} n'est pas un dossier", root.display());
+    // Un fichier .europa-workspace ouvre un espace de travail multi-dossiers.
+    let spec = if workspace::WorkspaceSpec::is_workspace_file(&root) && root.is_file() {
+        match workspace::WorkspaceSpec::load(&root) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else if root.is_dir() {
+        workspace::WorkspaceSpec::folder(&root)
+    } else {
+        eprintln!("{} n'est ni un dossier ni un espace de travail (.{})", root.display(), workspace::WORKSPACE_EXT);
         return ExitCode::from(2);
-    }
+    };
+    let root = spec.folders[0].clone();
 
     let app = nativeui::Application::new("org.europaide.EuropaIDE");
-    let workbench = ui::Workbench::new(root.clone(), core_version);
+    let workbench = ui::Workbench::with_workspace(spec, core_version);
     for f in paths {
         let f = if f.is_absolute() { f } else { root.join(f) };
         workbench.open(&f);
