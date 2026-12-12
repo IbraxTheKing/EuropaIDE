@@ -27,7 +27,7 @@
     { "id": "network", "reason": "Tirer et pousser vers les dépôts distants." }
   ],
   "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
-  "activation": ["onStartup"],
+  "activation": ["workspaceContains:.git", "onView:git.changes", "onCommand:git.init"],
   "entryPoints": {
     "process": { "executable": "bin/europa-mod-git${exe}" }
   },

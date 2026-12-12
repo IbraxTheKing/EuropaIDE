@@ -103,6 +103,13 @@ TEST_CASE("hors d'un depot, le Mod Git propose de l'initialiser", "[git][integra
     c.workspace = dir;
     eu::mods::Host h(c);
     h.start();
+    // Pas de .git : le Mod ne demarre pas tout seul (dossier vide = aucun Mod).
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    for (const auto& m : h.list()) {
+        if (m["id"] == "com.europaide.git") CHECK(m["state"] == "inactive");
+    }
+    // La vue Controle de code source affichee l'active.
+    h.post(Json{{"type", "viewOpened"}, {"view", "git.changes"}});
     REQUIRE(wait_view(h, [](const Json& x) { return x["actions"][0]["id"] == "init"; }));
     h.post(Json{{"type", "viewAction"}, {"view", "git.changes"}, {"action", "init"}});
     REQUIRE(wait_view(h, [](const Json& x) { return x.contains("input"); }));

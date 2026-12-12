@@ -109,10 +109,12 @@ Json client_capabilities() {
 
 }  // namespace
 
-Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, const std::filesystem::path& root, Callbacks callbacks) {
+Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, const std::vector<std::filesystem::path>& roots, Callbacks callbacks) {
+    const std::filesystem::path root = roots.empty() ? std::filesystem::path() : roots.front();
     auto conn = rpc::ChildConnection::spawn(spec.process);
     if (!conn) return std::unexpected(conn.error());
     std::shared_ptr<LspSession> s(new LspSession(std::move(spec), std::move(*conn)));
+    for (const auto& r : roots) s->folders_.push_back(Json{{"uri", path_to_uri(r)}, {"name", path_to_utf8(r.filename())}});
     s->install_handlers(callbacks);
     std::weak_ptr<LspSession> weak = s;
     auto on_notification = callbacks.on_notification;
@@ -132,7 +134,11 @@ Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, cons
                 {"clientInfo", {{"name", "EuropaIDE"}}},
                 {"rootUri", root_uri},
                 {"rootPath", path_to_utf8(root)},
-                {"workspaceFolders", Json::array({{{"uri", root_uri}, {"name", path_to_utf8(root.filename())}}})},
+                {"workspaceFolders", [&] {
+                     Json folders = Json::array();
+                     for (const auto& r : roots) folders.push_back(Json{{"uri", path_to_uri(r)}, {"name", path_to_utf8(r.filename())}});
+                     return folders;
+                 }()},
                 {"capabilities", client_capabilities()},
                 {"initializationOptions", s->spec_.initialization_options}};
     auto on_ready = callbacks.on_ready;
@@ -189,11 +195,33 @@ void LspSession::install_handlers(const Callbacks& callbacks) {
         show_document(params);
         return Json{{"success", true}};
     });
-    p.on_request("workspace/workspaceFolders", [](const Json&) -> rpc::Result { return nullptr; });
-    p.on_request("workspace/diagnostic/refresh", [this](const Json&) -> rpc::Result {
-        pull_all_diagnostics();
+    std::weak_ptr<LspSession> weak = weak_from_this();
+    p.on_request("workspace/workspaceFolders", [weak](const Json&) -> rpc::Result {
+        auto self = weak.lock();
+        if (!self) return nullptr;
+        std::lock_guard lock(self->mutex_);
+        return self->folders_;
+    });
+    p.on_request("workspace/diagnostic/refresh", [weak](const Json&) -> rpc::Result {
+        if (auto self = weak.lock()) self->pull_all_diagnostics();
         return nullptr;
     });
+}
+
+void LspSession::notify(const std::string& method, Json params) {
+    if (method == "workspace/didChangeWorkspaceFolders") {
+        std::lock_guard lock(mutex_);
+        const auto& ev = params.value("event", Json::object());
+        Json kept = Json::array();
+        for (const auto& f : folders_) {
+            bool gone = false;
+            for (const auto& r : ev.value("removed", Json::array())) gone = gone || r.value("uri", std::string()) == f.value("uri", std::string());
+            if (!gone) kept.push_back(f);
+        }
+        for (const auto& a : ev.value("added", Json::array())) kept.push_back(a);
+        folders_ = std::move(kept);
+    }
+    send_or_queue([this, method, params = std::move(params)]() mutable { conn_->peer().notify(method, std::move(params)); });
 }
 
 bool LspSession::ready() const {

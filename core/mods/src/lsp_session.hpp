@@ -51,7 +51,9 @@ public:
         std::function<void(const Json& params)> on_show_document;
     };
 
-    static Expected<std::shared_ptr<LspSession>> start(LspServerSpec spec, const std::filesystem::path& root, Callbacks callbacks);
+    // `roots` : dossiers de l'espace de travail, le principal en premier
+    // (rootUri) ; tous sont annonces en workspaceFolders.
+    static Expected<std::shared_ptr<LspSession>> start(LspServerSpec spec, const std::vector<std::filesystem::path>& roots, Callbacks callbacks);
     ~LspSession();
 
     [[nodiscard]] const LspServerSpec& spec() const { return spec_; }
@@ -63,6 +65,8 @@ public:
     void did_save(const std::filesystem::path& path);
     void did_close(const std::filesystem::path& path);
     void request(const std::string& method, Json params, rpc::Peer::ResponseCallback callback);
+    // Notification libre (workspace/didChangeWorkspaceFolders…), apres l'initialisation.
+    void notify(const std::string& method, Json params);
 
     // shutdown puis exit, puis arret du processus.
     void stop();
@@ -90,6 +94,8 @@ private:
     std::function<void(const std::string& method, const Json& params)> on_notification_;
     std::set<std::string> open_uris_;
     std::map<std::string, std::uint64_t> pull_seq_;  // derniere demande par document
+    // Dossiers annonces (workspace/workspaceFolders).
+    Json folders_ = Json::array();
 };
 
 }  // namespace eu::mods

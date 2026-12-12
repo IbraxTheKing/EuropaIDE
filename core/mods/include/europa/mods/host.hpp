@@ -31,6 +31,9 @@ struct HostConfig {
     std::string core_version;
     // Relances apres un arret anormal (runtime.restartPolicy = on-failure).
     int max_restarts = 3;
+    // Autres dossiers de l'espace de travail (multi-racine), apres
+    // `workspace` qui reste le dossier principal (cwd des Mods…).
+    std::vector<std::filesystem::path> folders;
 };
 
 class Host {
@@ -41,8 +44,9 @@ public:
     Host(const Host&) = delete;
     Host& operator=(const Host&) = delete;
 
-    // Decouvre les Mods et active ceux dont l'activation correspond
-    // (onStartup, workspaceContains:…).
+    // Decouvre les Mods, parcourt une fois tout l'espace de travail et
+    // active ceux dont l'activation correspond (onStartup,
+    // workspaceContains:…) ; la raison est dans « activatedBy ».
     void start();
 
     // Message de l'interface (voir docs/mods/protocole.md, « Interface »).

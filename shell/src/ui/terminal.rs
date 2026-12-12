@@ -354,8 +354,14 @@ impl Terminal {
                 let _ = at;
                 self.send_raw(b"\x1b[?1;2c");
             }
-            self.parser.borrow_mut().process(&data[start..]);
-            self.redraw();
+            let mut parser = self.parser.borrow_mut();
+            parser.process(&data[start..]);
+            // Nouvelle sortie : toujours montrer la dernière ligne, même si
+            // l'historique était remonté.
+            parser.screen_mut().set_scrollback(0);
+            drop(parser);
+            // Réajuste la taille au passage (redimensionnement manqué).
+            self.fit();
         }
         let exited = self.exited.borrow().load(Ordering::SeqCst);
         if exited && !self.ended.get() && incoming.lock().map(|v| v.is_empty()).unwrap_or(true) {
@@ -384,8 +390,18 @@ impl Terminal {
         let (rows, cols) = (rows.get(), cols.get());
         let (cr, cc) = screen.cursor_position();
         let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0 && !self.ended.get();
-        for r in 0..rows {
-            let y = PAD + r as f32 * m.line_height;
+        // Si le canvas montre moins de lignes que l'écran du terminal (taille
+        // pas encore ajustée, panneau réduit), on garde le bas visible : la
+        // ligne du curseur, ou la dernière ligne non vide.
+        let fits = (((h - 2.0 * PAD) / m.line_height).floor().max(1.0)) as u16;
+        let first = if fits < rows {
+            let last_used = (0..rows).rev().find(|&r| (0..cols).any(|c| screen.cell(r, c).is_some_and(|x| !x.contents().trim().is_empty()))).unwrap_or(0);
+            (cr.max(last_used) + 1).saturating_sub(fits).min(rows - fits)
+        } else {
+            0
+        };
+        for r in first..rows {
+            let y = PAD + (r - first) as f32 * m.line_height;
             // Fonds, puis texte par plages de même style.
             let mut run = String::new();
             let mut run_start = 0u16;
@@ -444,7 +460,7 @@ impl Terminal {
         }
         drop(p);
         self.canvas.draw(ops);
-        self.canvas.set_caret_rect(PAD + cc as f32 * m.char_width, PAD + cr as f32 * m.line_height, 2.0, m.line_height);
+        self.canvas.set_caret_rect(PAD + cc as f32 * m.char_width, PAD + cr.saturating_sub(first) as f32 * m.line_height, 2.0, m.line_height);
     }
 }
 

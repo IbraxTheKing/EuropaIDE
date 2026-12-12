@@ -304,6 +304,111 @@ struct Completion {
     choice: bool,
     /// Choix multiple (cases à cocher, Espace) : signalé par `choices_checked`.
     checked: Option<Vec<bool>>,
+    /// Liste incomplète (`isIncomplete`) : la frappe redemande au serveur.
+    incomplete: bool,
+}
+
+impl Completion {
+    /// Liste visible : quand plus rien ne correspond, elle reste ouverte mais
+    /// cachée tant que le curseur est dans le mot (Retour arrière la ramène).
+    fn visible(&self) -> bool {
+        !self.shown.is_empty()
+    }
+}
+
+thread_local! {
+    /// Éléments choisis récemment (le plus récent d'abord), tous éditeurs
+    /// confondus : ils remontent en tête de liste.
+    static RECENT: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_recent(label: &str) {
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|l| l != label);
+        r.insert(0, label.to_string());
+        r.truncate(64);
+    });
+}
+
+fn recent_rank(label: &str) -> usize {
+    RECENT.with(|r| r.borrow().iter().position(|l| l == label).unwrap_or(usize::MAX))
+}
+
+/// Mot du fichier proposé par la complétion (genre LSP « Text »).
+const LOCAL_WORD_KIND: u64 = 1;
+
+/// Mots du texte (identifiants d'au moins 3 caractères), les plus proches de
+/// `around` d'abord, sans doublon.
+fn buffer_words(buf: &TextBuffer, around: usize, skip: &str) -> Vec<String> {
+    let n = buf.line_count();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut lines = Vec::with_capacity(n.min(4001));
+    lines.push(around.min(n.saturating_sub(1)));
+    for d in 1..=2000 {
+        if around >= d {
+            lines.push(around - d);
+        }
+        if around + d < n {
+            lines.push(around + d);
+        }
+    }
+    for l in lines {
+        if l >= n {
+            continue;
+        }
+        let line = buf.line(l);
+        let mut word = String::new();
+        for ch in line.chars().chain(std::iter::once(' ')) {
+            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                word.push(ch);
+                continue;
+            }
+            if word.chars().count() >= 3 && !word.starts_with(|c: char| c.is_ascii_digit()) && word != skip && seen.insert(word.clone()) {
+                out.push(std::mem::take(&mut word));
+                if out.len() >= 2000 {
+                    return out;
+                }
+            }
+            word.clear();
+        }
+    }
+    out
+}
+
+fn local_word(w: String) -> CompletionItem {
+    CompletionItem { filter: w.clone(), sort: String::new(), insert: w.clone(), label: w, detail: String::new(), kind: LOCAL_WORD_KIND, snippet: false, edit: None }
+}
+
+/// Repère du genre d'un élément de complétion (colonne de gauche).
+fn kind_marker(kind: u64) -> &'static str {
+    match kind {
+        2..=4 => "ƒ",
+        5 | 10 => "◇",
+        6 => "v",
+        7 | 22 => "C",
+        8 => "I",
+        9 | 19 => "▤",
+        13 | 20 => "E",
+        14 => "k",
+        15 => "⌁",
+        21 => "π",
+        1 => "≡",
+        _ => " ",
+    }
+}
+
+/// Place de la liste ouverte, en pixels du canvas.
+#[derive(Clone, Copy, Debug)]
+struct PopupGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    rows: usize,
+    label_w: usize,
+    detail_w: usize,
 }
 
 /// Documentation affichée au survol (lignes), ancrée à une position.
@@ -546,14 +651,73 @@ impl State {
             return;
         }
         let c = self.completion.as_mut().unwrap();
-        let mut scored: Vec<(u32, usize)> =
-            c.items.iter().enumerate().filter_map(|(i, it)| lsp::fuzzy_score(&query, &it.filter).map(|s| (s, i))).collect();
-        scored.sort_by_key(|&(s, i)| (s, i));
-        c.shown = scored.into_iter().map(|(_, i)| i).collect();
-        c.selected = 0;
+        // Le même élément reste sélectionné pendant la frappe s'il est encore là.
+        let was = c.shown.get(c.selected).map(|&i| c.items[i].label.clone());
+        let mut scored: Vec<(u32, usize, bool, usize)> = c
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| {
+                let s = lsp::fuzzy_score(&query, &it.filter)?;
+                // Les mots du fichier passent après les propositions du serveur
+                // de même qualité ; les choix récents avant tout le reste.
+                Some((s, if query.is_empty() { usize::MAX } else { recent_rank(&it.label) }, it.kind == LOCAL_WORD_KIND, i))
+            })
+            .collect();
+        scored.sort_unstable();
+        c.shown = scored.into_iter().map(|(.., i)| i).collect();
+        // Un seul élément, identique à ce qui est déjà tapé : rien à proposer.
+        if let [only] = c.shown[..] {
+            let it = &c.items[only];
+            if it.filter == query && (it.insert.is_empty() || it.insert == query) {
+                c.shown.clear();
+            }
+        }
+        c.selected = was.and_then(|l| c.shown.iter().position(|&i| c.items[i].label == l).filter(|&p| p < COMPLETION_ROWS)).unwrap_or(0);
         c.top = 0;
-        if c.shown.is_empty() {
-            self.completion = None;
+    }
+
+    /// Place de la liste de complétion ou de choix : sous le mot, au-dessus
+    /// s'il n'y a pas la place (dessin et clics).
+    fn popup_geometry(&self) -> Option<PopupGeometry> {
+        let c = self.completion.as_ref().filter(|c| c.visible())?;
+        let m = self.m();
+        let lh = m.line_height;
+        let (w, h) = if self.size.0 > 0.0 { self.size } else { (800.0, 600.0) };
+        let rows = c.shown.len().min(COMPLETION_ROWS);
+        let labels = c.shown.iter().map(|&i| &c.items[i]);
+        let extra = if c.checked.is_some() || !c.choice { 2 } else { 0 };
+        let label_w = labels.clone().map(|it| it.label.chars().count() + extra).max().unwrap_or(0).clamp(12, 60);
+        let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
+        let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
+        let pw = cols as f32 * m.char_width;
+        let ph = rows as f32 * lh + 4.0;
+        let line_text = self.buf.line(c.start.line);
+        let mut px = self.text_x() + display_col(line_text, c.start.column) as f32 * m.char_width - self.scroll_x - m.char_width;
+        px = px.min(w - pw - SCROLLBAR).max(self.gutter_width());
+        let below = (c.start.line + 1) as f32 * lh - self.scroll_y;
+        let py = if below + ph > h && below - lh - ph >= 0.0 { below - lh - ph } else { below };
+        Some(PopupGeometry { x: px, y: py, width: pw, height: ph, rows, label_w, detail_w })
+    }
+
+    /// Ligne de la liste (indice dans `shown`) sous le point (x, y), ou
+    /// `Some(None)` si le point est dans la liste mais hors des lignes.
+    fn popup_row_at(&self, x: f32, y: f32) -> Option<Option<usize>> {
+        let g = self.popup_geometry()?;
+        let c = self.completion.as_ref()?;
+        if x < g.x || x > g.x + g.width || y < g.y || y > g.y + g.height {
+            return None;
+        }
+        let r = ((y - g.y - 2.0) / self.m().line_height).floor();
+        Some((r >= 0.0 && (r as usize) < g.rows).then(|| c.top + r as usize).filter(|&i| i < c.shown.len()))
+    }
+
+    /// Fait défiler la liste ouverte de `lines` lignes.
+    fn scroll_popup(&mut self, lines: i64) {
+        if let Some(c) = self.completion.as_mut() {
+            let max = c.shown.len().saturating_sub(COMPLETION_ROWS) as i64;
+            c.top = (c.top as i64 + lines).clamp(0, max) as usize;
+            c.selected = c.selected.clamp(c.top, (c.top + COMPLETION_ROWS - 1).min(c.shown.len().saturating_sub(1)));
         }
     }
 
@@ -851,6 +1015,8 @@ pub struct CodeEditor {
     hover_timer: Timer,
     weak: RefCell<Weak<CodeEditor>>,
     redraw_pending: Cell<bool>,
+    /// Numéro de la dernière demande de complétion (réponses périmées ignorées).
+    completion_ticket: Cell<u64>,
     hl: RefCell<Option<Highlighter>>,
     trigger_chars: RefCell<Vec<char>>,
 }
@@ -908,6 +1074,7 @@ impl CodeEditor {
             choices_checked: Signal::new(),
             weak: RefCell::new(Weak::new()),
             redraw_pending: Cell::new(false),
+            completion_ticket: Cell::new(0),
             hl: RefCell::new(None),
             trigger_chars: RefCell::new(Vec::new()),
         });
@@ -998,6 +1165,15 @@ impl CodeEditor {
             if let Some(me) = w.upgrade() {
                 let mut st = me.st.borrow_mut();
                 st.hover = None;
+                // La molette fait défiler la liste ouverte plutôt que le texte.
+                if st.completion.as_ref().is_some_and(|c| c.shown.len() > COMPLETION_ROWS) && dy != 0.0 {
+                    let lh = st.m().line_height.max(1.0);
+                    let lines = (dy / lh).round() as i64;
+                    st.scroll_popup(if lines == 0 { dy.signum() as i64 } else { lines });
+                    drop(st);
+                    me.redraw();
+                    return;
+                }
                 st.scroll_x += dx;
                 st.scroll_y += dy;
                 st.clamp_scroll();
@@ -1157,18 +1333,72 @@ impl CodeEditor {
     }
 
     /// Ouvre la liste de complétion ; `start` : début du mot complété.
+    #[cfg(test)]
     pub fn show_completion(&self, items: Vec<CompletionItem>, start: Pos) {
+        self.show_completion_list(items, start, false);
+    }
+
+    /// Ouvre (ou remplace) la liste avec les propositions du serveur,
+    /// complétées par les mots du fichier ; `incomplete` : la frappe
+    /// redemandera au serveur.
+    pub fn show_completion_list(&self, mut items: Vec<CompletionItem>, start: Pos, incomplete: bool) {
         {
             let mut st = self.st.borrow_mut();
             let c = st.cursor;
-            if items.is_empty() || start.line != c.line || start.column > c.column {
+            if start.line != c.line || start.column > c.column {
                 st.completion = None;
                 return;
             }
-            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start, choice: false, checked: None });
+            let typed = st.buf.line(c.line)[start.column..c.column].to_string();
+            let known: std::collections::HashSet<String> = items.iter().map(|i| i.filter.clone()).collect();
+            let at_word = {
+                let (a, b) = st.word_at(c);
+                st.buf.line(c.line)[a.column..b.column].to_string()
+            };
+            for w in buffer_words(&st.buf, c.line, &at_word) {
+                if !known.contains(&w) && w != typed {
+                    items.push(local_word(w));
+                }
+            }
+            if items.is_empty() {
+                st.completion = None;
+                return;
+            }
+            st.completion = Some(Completion { items, shown: Vec::new(), selected: 0, top: 0, start, choice: false, checked: None, incomplete });
             st.filter_completion();
         }
         self.redraw();
+    }
+
+    /// Le curseur est dans un commentaire (pas de complétion automatique).
+    fn in_comment(&self) -> bool {
+        let st = self.st.borrow();
+        let c = st.cursor;
+        let Some(h) = self.hl.borrow_mut().as_mut().map(|h| h.line(c.line, |i| st.buf.line(i))) else { return false };
+        let at = c.column.saturating_sub(1);
+        h.iter().any(|sp| sp.token == Token::Comment && sp.start <= at && at < sp.end)
+    }
+
+    /// Nouvelle demande de complétion : les réponses aux demandes
+    /// précédentes, arrivées en retard, seront ignorées.
+    pub fn next_completion_ticket(&self) -> u64 {
+        let t = self.completion_ticket.get() + 1;
+        self.completion_ticket.set(t);
+        t
+    }
+
+    pub fn is_current_completion(&self, ticket: u64) -> bool {
+        self.completion_ticket.get() == ticket
+    }
+
+    /// Mots du fichier commençant comme le mot tapé, affichés tout de suite
+    /// en attendant le serveur de langage (et seuls s'il n'y en a pas).
+    fn show_local_words(&self) {
+        let start = self.word_start();
+        if self.cursor_pos().column == start.column {
+            return;
+        }
+        self.show_completion_list(Vec::new(), start, true);
     }
 
     /// Liste de choix sous le curseur (actions rapides, imports…) ; le choix
@@ -1195,7 +1425,7 @@ impl CodeEditor {
                 .collect();
             let shown = (0..items.len()).collect();
             let start = st.cursor;
-            st.completion = Some(Completion { items, shown, selected: 0, top: 0, start, choice: true, checked: None });
+            st.completion = Some(Completion { items, shown, selected: 0, top: 0, start, choice: true, checked: None, incomplete: false });
         }
         self.redraw();
     }
@@ -1215,7 +1445,7 @@ impl CodeEditor {
         let lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.starts_with("```")).take(HOVER_MAX_LINES).collect();
         let mut st = self.st.borrow_mut();
         // Le pointeur est parti entre-temps.
-        if lines.is_empty() || st.hover_probe != Some(at) || st.completion.is_some() {
+        if lines.is_empty() || st.hover_probe != Some(at) || st.completion.as_ref().is_some_and(Completion::visible) {
             return;
         }
         st.hover = Some(Hover { at, lines });
@@ -1268,7 +1498,7 @@ impl CodeEditor {
     }
 
     pub fn completion_open(&self) -> bool {
-        self.st.borrow().completion.is_some()
+        self.st.borrow().completion.as_ref().is_some_and(Completion::visible)
     }
 
     /// Libellés affichés par la complétion (tests).
@@ -1297,6 +1527,7 @@ impl CodeEditor {
             return;
         }
         let item = &c.items[i];
+        note_recent(&item.label);
         let cursor = st.cursor;
         let line = st.buf.line(cursor.line).to_string();
         let (mut a, mut b) = (c.start, cursor);
@@ -1352,10 +1583,20 @@ impl CodeEditor {
         let last = text.chars().last().unwrap();
         if self.trigger_chars.borrow().contains(&last) {
             self.completion_requested.emit(&Some(last));
-        } else if !self.completion_open() && text.chars().count() == 1 && is_word_char(last) {
+        } else if text.chars().count() == 1 && is_word_char(last) {
             let start = self.word_start();
-            if self.cursor_pos().column - start.column == last.len_utf8() {
-                self.completion_requested.emit(&None);
+            let alive = self.st.borrow().completion.as_ref().map(|c| (c.start == start, c.incomplete));
+            match alive {
+                // Liste du serveur pour ce mot : on filtre, sans redemander.
+                Some((true, false)) => {}
+                // Liste incomplète : on redemande (le filtre local l'affiche
+                // déjà en attendant).
+                Some((true, true)) => self.completion_requested.emit(&None),
+                _ if self.cursor_pos().column - start.column == last.len_utf8() && !self.in_comment() => {
+                    self.show_local_words();
+                    self.completion_requested.emit(&None);
+                }
+                _ => {}
             }
         }
     }
@@ -1383,6 +1624,7 @@ impl CodeEditor {
         // Ctrl+Entrée : complétion ; Ctrl+Espace : générer du code.
         if k.key == Key::Enter && primary && !shift {
             self.st.borrow_mut().completion = None;
+            self.show_local_words();
             self.completion_requested.emit(&None);
             return;
         }
@@ -1577,6 +1819,43 @@ impl CodeEditor {
 
     fn on_pointer(&self, p: PointerEvent) {
         let mut st = self.st.borrow_mut();
+        // Liste ouverte : survol = sélection, clic = choix (ou case cochée).
+        if let Some(row) = st.popup_row_at(p.x, p.y) {
+            match p.phase {
+                PointerPhase::Move if p.button == MouseButton::None => {
+                    if let (Some(r), Some(c)) = (row, st.completion.as_mut()) {
+                        if c.selected != r {
+                            c.selected = r;
+                            drop(st);
+                            self.redraw();
+                        }
+                    }
+                }
+                PointerPhase::Down if p.button == MouseButton::Primary => {
+                    let Some(r) = row else { return };
+                    let c = st.completion.as_mut().unwrap();
+                    c.selected = r;
+                    let i = c.shown[r];
+                    if let Some(checked) = c.checked.as_mut() {
+                        // Liste à cocher : le clic coche, un double-clic valide.
+                        if p.clicks >= 2 {
+                            checked[i] = true;
+                            drop(st);
+                            self.accept_completion();
+                        } else {
+                            checked[i] = !checked[i];
+                            drop(st);
+                            self.redraw();
+                        }
+                    } else {
+                        drop(st);
+                        self.accept_completion();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if p.phase == PointerPhase::Down {
             st.completion = None;
             st.hover = None;
@@ -1952,36 +2231,37 @@ impl CodeEditor {
         }
 
         // Liste de complétion, sous le mot (au-dessus s'il n'y a pas la place).
-        if let Some(c) = &st.completion {
-            let rows = c.shown.len().min(COMPLETION_ROWS);
-            let labels = c.shown.iter().map(|&i| &c.items[i]);
-            let extra = if c.checked.is_some() { 2 } else { 0 };
-            let label_w = labels.clone().map(|it| it.label.chars().count() + extra).max().unwrap_or(0).clamp(12, 60);
-            let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
-            let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
-            let pw = cols as f32 * m.char_width;
-            let ph = rows as f32 * lh + 4.0;
-            let line_text = st.buf.line(c.start.line);
-            let mut px = text_x + display_col(line_text, c.start.column) as f32 * m.char_width - st.scroll_x - m.char_width;
-            px = px.min(w - pw - SCROLLBAR).max(gutter);
-            let below = (c.start.line + 1) as f32 * lh - st.scroll_y;
-            let py = if below + ph > h && below - lh - ph >= 0.0 { below - lh - ph } else { below };
+        if let (Some(c), Some(g)) = (&st.completion, st.popup_geometry()) {
+            let PopupGeometry { x: px, y: py, width: pw, height: ph, rows, label_w, detail_w } = g;
             ops.push(DrawOp::Rect { x: px - 1.0, y: py - 1.0, width: pw + 2.0, height: ph + 2.0, color: pal.popup_border });
             ops.push(DrawOp::Rect { x: px, y: py, width: pw, height: ph, color: pal.popup });
+            if c.shown.len() > rows {
+                // Indicateur de position dans la liste.
+                let track = ph - 4.0;
+                let th = (track * rows as f32 / c.shown.len() as f32).max(8.0);
+                let ty = py + 2.0 + (track - th) * c.top as f32 / (c.shown.len() - rows) as f32;
+                ops.push(DrawOp::Rect { x: px + pw - 4.0, y: ty, width: 3.0, height: th, color: pal.scrollbar });
+            }
             for (r, &i) in c.shown.iter().skip(c.top).take(rows).enumerate() {
                 let it = &c.items[i];
                 let ry = py + 2.0 + r as f32 * lh;
                 if c.top + r == c.selected {
                     ops.push(DrawOp::Rect { x: px, y: ry, width: pw, height: lh, color: pal.popup_selected });
                 }
+                let mut lx = px + m.char_width * 0.5;
+                if c.checked.is_none() && !c.choice {
+                    // Genre de l'élément (méthode, champ, classe, mot du fichier…).
+                    ops.push(DrawOp::Text { x: lx, y: ry, text: kind_marker(it.kind).into(), color: pal.dim, bold: false, italic: false });
+                    lx += m.char_width * 2.0;
+                }
                 let label: String = match &c.checked {
                     Some(ch) => format!("{} {}", if ch[i] { "☑" } else { "☐" }, it.label),
                     None => it.label.clone(),
                 }
                 .chars()
-                .take(label_w + 2)
+                .take(label_w)
                 .collect();
-                ops.push(DrawOp::Text { x: px + m.char_width * 0.5, y: ry, text: label, color: pal.text, bold: false, italic: false });
+                ops.push(DrawOp::Text { x: lx, y: ry, text: label, color: pal.text, bold: false, italic: false });
                 if detail_w > 0 && !it.detail.is_empty() {
                     let d: String = it.detail.chars().take(detail_w).collect();
                     let dx = px + pw - (d.chars().count() as f32 + 0.5) * m.char_width;
@@ -2156,7 +2436,9 @@ mod tests {
         assert_eq!(ed.completion_labels(), vec!["color"]);
         b.fire(UiEvent::KeyPressed(id, key(Key::Backspace)));
         assert_eq!(ed.completion_labels().len(), 4);
+        // « color » reste sélectionné après Retour arrière ; ↓ puis ↑ y revient.
         b.fire(UiEvent::KeyPressed(id, key(Key::Down)));
+        b.fire(UiEvent::KeyPressed(id, key(Key::Up)));
         assert!(texts(&ed.render()).iter().any(|(t, _)| t == "color"));
         b.fire(UiEvent::KeyPressed(id, key(Key::Enter)));
         assert!(!ed.completion_open());
@@ -2287,5 +2569,78 @@ mod tests {
         b.fire(UiEvent::Pointer(id, at(5.0, 0.0, 0, PointerPhase::Up)));
         assert_eq!(ed.selected_text(), "hello");
         assert!(!ed.canvas.ops().is_empty());
+    }
+
+    #[test]
+    fn popups_follow_the_mouse() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("x\n");
+        let id = ed.canvas.widget_id();
+        b.fire(UiEvent::CanvasResized(id, 600.0, 400.0));
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let p2 = picked.clone();
+        ed.choice_made.connect(move |i| p2.borrow_mut().push(*i));
+        ed.show_choices(vec![("Un".into(), String::new()), ("Deux".into(), String::new()), ("Trois".into(), String::new())]);
+        let (g, lh) = {
+            let st = ed.st.borrow();
+            (st.popup_geometry().unwrap(), st.m().line_height)
+        };
+        let at = |row: f32, phase: PointerPhase, button: MouseButton| PointerEvent {
+            phase,
+            x: g.x + 5.0,
+            y: g.y + 2.0 + row * lh + lh / 2.0,
+            button,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        };
+        b.fire(UiEvent::Pointer(id, at(1.0, PointerPhase::Move, MouseButton::None)));
+        assert_eq!(ed.st.borrow().completion.as_ref().unwrap().selected, 1, "le survol sélectionne");
+        b.fire(UiEvent::Pointer(id, at(2.0, PointerPhase::Down, MouseButton::Primary)));
+        assert_eq!(*picked.borrow(), vec![2]);
+        assert!(!ed.completion_open());
+
+        // Liste à cocher : le clic coche sans fermer.
+        let checked = Rc::new(RefCell::new(Vec::new()));
+        let c2 = checked.clone();
+        ed.choices_checked.connect(move |v| *c2.borrow_mut() = v.clone());
+        ed.show_checklist(vec![("a".into(), String::new()), ("b".into(), String::new())], vec![false, false]);
+        b.fire(UiEvent::Pointer(id, at(1.0, PointerPhase::Down, MouseButton::Primary)));
+        assert!(ed.completion_open());
+        b.fire(UiEvent::KeyPressed(id, KeyEvent { key: Key::Enter, modifiers: Modifiers::default() }));
+        assert_eq!(*checked.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn completion_offers_file_words_at_once_and_survives_typos() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("let counter = 1;\nlet countDown = 2;\n\n");
+        let id = ed.canvas.widget_id();
+        let asked = Rc::new(RefCell::new(0));
+        let a2 = asked.clone();
+        ed.completion_requested.connect(move |_| *a2.borrow_mut() += 1);
+        ed.goto(Pos::new(2, 0));
+        b.fire(UiEvent::TextInput(id, "c".into()));
+        assert_eq!(*asked.borrow(), 1, "le serveur est interrogé");
+        assert_eq!(ed.completion_labels(), vec!["countDown", "counter"], "mots du fichier, les plus proches d'abord");
+        // Réponse du serveur : ses propositions passent devant les mots.
+        let mut it = item("const");
+        it.kind = 14;
+        ed.show_completion_list(vec![it], ed.word_start(), false);
+        assert_eq!(ed.completion_labels(), vec!["const", "countDown", "counter"]);
+        b.fire(UiEvent::TextInput(id, "D".into()));
+        assert_eq!(ed.completion_labels(), vec!["countDown"], "initiales : cD → countDown");
+        assert_eq!(*asked.borrow(), 1, "liste complète : pas de nouvelle demande");
+        // Faute de frappe : la liste se cache, Retour arrière la ramène.
+        b.fire(UiEvent::TextInput(id, "x".into()));
+        assert!(!ed.completion_open());
+        b.fire(UiEvent::KeyPressed(id, key(Key::Backspace)));
+        assert_eq!(ed.completion_labels(), vec!["countDown"]);
+        b.fire(UiEvent::KeyPressed(id, key(Key::Enter)));
+        assert_eq!(ed.line_text(2).unwrap(), "countDown");
+        // Choisi récemment : en tête la fois suivante.
+        b.fire(UiEvent::KeyPressed(id, key(Key::Enter)));
+        b.fire(UiEvent::TextInput(id, "c".into()));
+        b.fire(UiEvent::TextInput(id, "o".into()));
+        assert_eq!(ed.completion_labels().first().map(String::as_str), Some("countDown"));
     }
 }

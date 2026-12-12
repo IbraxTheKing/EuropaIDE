@@ -56,7 +56,7 @@ TEST_CASE("l'hote lance le serveur de langage d'un Mod et relaie diagnostics et 
     std::ofstream(dir / "web" / "mod.json") << m.dump();
     const auto ws = dir / "ws";
     fs::create_directories(ws);
-    Host h(HostConfig{{dir}, ws, {}, Json::object(), "0.1.0", 3});
+    Host h(HostConfig{{dir}, ws, {}, Json::object(), "0.1.0", 3, {}});
     h.start();
     const std::string path = eu::path_to_utf8(ws / "style.css");
 
@@ -102,7 +102,7 @@ TEST_CASE("diagnostics tires (textDocument/diagnostic) pour un serveur qui ne le
     std::ofstream(dir / "ts" / "mod.json") << m.dump();
     const auto ws = dir / "ws";
     fs::create_directories(ws);
-    Host h(HostConfig{{dir}, ws, {}, Json::object(), "0.1.0", 3});
+    Host h(HostConfig{{dir}, ws, {}, Json::object(), "0.1.0", 3, {}});
     h.start();
     const std::string a = eu::path_to_utf8(ws / "a.ts");
     const std::string b = eu::path_to_utf8(ws / "b.ts");

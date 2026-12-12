@@ -73,4 +73,30 @@ struct Discovery {
 
 [[nodiscard]] bool glob_match(std::string_view pattern, std::string_view name);
 
+// Index des fichiers d'un espace de travail (un ou plusieurs dossiers),
+// construit en un seul parcours : sert a toutes les activations
+// « workspaceContains: » des Mods. Profondeur et nombre d'entrees bornes ;
+// .git (repere a la racine seulement), node_modules, build, target… ignores.
+class WorkspaceIndex {
+public:
+    WorkspaceIndex() = default;
+    static WorkspaceIndex scan(const std::vector<std::filesystem::path>& roots, int max_depth = 12, std::size_t max_entries = 100000);
+
+    // Premier chemin (relatif a son dossier, separateurs « / ») qui
+    // correspond a `pattern`, ou vide. Memes regles que workspace_contains.
+    [[nodiscard]] std::string find(std::string_view pattern) const;
+    [[nodiscard]] std::size_t size() const { return entries_.size(); }
+    // Le parcours s'est arrete a la borne d'entrees.
+    [[nodiscard]] bool truncated() const { return truncated_; }
+
+private:
+    struct Entry {
+        std::string rel;   // « src/main/App.java »
+        std::string name;  // « App.java »
+        bool dir = false;
+    };
+    std::vector<Entry> entries_;
+    bool truncated_ = false;
+};
+
 }  // namespace eu::mods

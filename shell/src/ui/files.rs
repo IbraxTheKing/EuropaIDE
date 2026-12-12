@@ -61,6 +61,9 @@ impl Workbench {
             ExplorerCommand::Rename(p) => self.prompt_rename(&p),
             ExplorerCommand::Move(p) => self.prompt_move(&p),
             ExplorerCommand::Delete(p) => self.confirm_delete(&p),
+            ExplorerCommand::AddFolder => self.add_folder_dialog(),
+            ExplorerCommand::RemoveFolder(p) => self.remove_folder(&p),
+            ExplorerCommand::SetRunTarget(p) => self.set_run_target(Some(p)),
             ExplorerCommand::Reveal(p) => {
                 if let Err(e) = system::reveal_in_file_manager(&p) {
                     self.show_error("Impossible d'afficher l'élément", &e);
@@ -73,7 +76,7 @@ impl Workbench {
         Some(&self.window)
     }
 
-    pub(super) fn show_error(&self, title: &str, message: &str) {
+    pub(super) fn show_error_raw(&self, title: &str, message: &str) {
         self.panel.log(&format!("{title} : {message}"));
         let d = Dialog {
             kind: DialogKind::Error,
@@ -168,7 +171,7 @@ impl Workbench {
     /// Renomme un fichier ou un dossier ; le nom est présélectionné sans son
     /// extension, comme dans le gestionnaire de fichiers.
     pub fn prompt_rename(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -193,7 +196,7 @@ impl Workbench {
 
     /// « Déplacer vers… » : choix du dossier de destination.
     pub fn prompt_move(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -304,7 +307,7 @@ impl Workbench {
     /// Met un élément à la corbeille après confirmation (suppression
     /// définitive proposée si la corbeille est indisponible).
     pub fn confirm_delete(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -382,7 +385,8 @@ impl Workbench {
     /// Ouvre un dossier et, dedans, un fichier (nouveau projet).
     pub fn open_folder_and_file(self: &Rc<Self>, dir: &Path, file: Option<&Path>) {
         let dir = workspace::canonical(dir);
-        if dir == self.sidebar.root() || !dir.is_dir() {
+        let is_ws_file = workspace::WorkspaceSpec::is_workspace_file(&dir) && dir.is_file();
+        if dir == self.current_location() || (!dir.is_dir() && !is_ws_file) {
             if let Some(f) = file {
                 self.open(f);
             }
