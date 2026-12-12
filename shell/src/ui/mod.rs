@@ -18,6 +18,7 @@
 //! `GtkPaned`/`NSSplitView`/grille WinUI, onglets `AdwTabBar`/`TabView`,
 //! menus selon la convention de la plateforme.
 
+mod assistant;
 mod code_editor;
 mod debug;
 mod drops;
@@ -97,6 +98,8 @@ pub struct Workbench {
     /// Dernière action déclenchée (dédoublonnage éditeur / menu).
     last_trigger: RefCell<Option<(String, std::time::Instant)>>,
     key_forwarding: Cell<KeySource>,
+    /// Assistant d'IA : complétion en ligne et commentaires en cours.
+    ai: RefCell<assistant::AiState>,
     /// Espace de travail ouvert (dossier seul ou fichier .europa-workspace).
     workspace: RefCell<WorkspaceSpec>,
     /// Fichier lancé par F5 (voir ui/run_targets.rs).
@@ -194,6 +197,7 @@ impl Workbench {
             weak_self: RefCell::new(Weak::new()),
             last_trigger: RefCell::new(None),
             key_forwarding: Cell::new(KeySource::None),
+            ai: RefCell::new(assistant::AiState::default()),
             workspace: RefCell::new(spec),
             activated: RefCell::new(Vec::new()),
             debug_target: RefCell::new(None),
@@ -219,6 +223,7 @@ impl Workbench {
         wb.install_actions();
         wb.wire_navigation();
         wb.wire_generate();
+        wb.wire_assistant();
         let me = Rc::downgrade(&wb);
         wb.sidebar.toggle_requested.connect(move |_| {
             if let Some(me) = me.upgrade() {
@@ -329,7 +334,12 @@ impl Workbench {
             "view" => {
                 self.sidebar.update_view(&text("view"), e);
             }
-            "status" => self.status.set_mod_item(self, e),
+            "status" => {
+                self.status.set_mod_item(self, e);
+                if text("id") == "intelligence.model" {
+                    self.on_ai_status(e);
+                }
+            }
             "output" | "log" => {
                 for line in text("text").lines() {
                     self.panel.log(&format!("[{short}] {line}"));

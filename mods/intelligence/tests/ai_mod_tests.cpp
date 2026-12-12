@@ -122,3 +122,45 @@ TEST_CASE("le Mod Intelligence explique les erreurs de connexion", "[ai][integra
     auto v = wait_event(h, [](const Json& e) { return is_chat(e) && e.value("message", "").find("Aucun serveur") != std::string::npos; });
     REQUIRE(v);
 }
+
+TEST_CASE("le Mod Intelligence complete le code et redige la documentation", "[ai][integration]") {
+    const auto ws = fs::temp_directory_path() / "europa-ai-mod-test-inline";
+    fs::remove_all(ws);
+    fs::create_directories(ws);
+    eu::mods::Host h(config(ws, "http://127.0.0.1:8080/v1"));
+    h.start();
+    // Demarre a la demande de l'interface (fichier ouvert, modele regle) ;
+    // barre d'etat : modele pret, completion en ligne active.
+    h.post(Json{{"type", "command"}, {"command", "intelligence.status"}, {"requestId", 6}});
+    auto st = wait_event(h, [](const Json& e) { return e.value("type", "") == "status" && e.value("id", "") == "intelligence.model"; });
+    REQUIRE(st);
+    CHECK((*st)["inline"] == true);
+    auto ready = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 6; });
+    REQUIRE(ready);
+    CHECK((*ready)["result"]["ready"] == true);
+    CHECK((*st)["command"] == "workbench:ai.chat");
+
+    h.post(Json{{"type", "command"},
+                {"command", "intelligence.complete"},
+                {"args", Json::array({Json{{"prefix", "int add(int a, int b) { return "}, {"suffix", ")"}, {"lineRest", ")"}}})},
+                {"requestId", 7}});
+    auto r = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 7; });
+    REQUIRE(r);
+    CHECK((*r)["result"]["text"] == "a + b");
+
+    h.post(Json{{"type", "command"},
+                {"command", "intelligence.document"},
+                {"args", Json::array({Json{{"kind", "function"}, {"language", "java"}, {"name", "add"}, {"code", "int add(int a, int b) {}"}}})},
+                {"requestId", 8}});
+    r = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 8; });
+    REQUIRE(r);
+    CHECK((*r)["result"]["text"] == "Additionne a et b.\n@param a premier terme");
+
+    // Extrait joint a la conversation, question posee tout de suite.
+    h.post(Json{{"type", "command"},
+                {"command", "intelligence.discuss"},
+                {"args", Json::array({Json{{"title", "add (A.java)"}, {"code", "int add() {}"}, {"question", "Explique ce code."}}})},
+                {"requestId", 9}});
+    auto v = wait_event(h, [](const Json& e) { return is_chat(e) && e.dump().find("📎 add (A.java)") != std::string::npos; });
+    REQUIRE(v);
+}

@@ -24,7 +24,7 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
 | `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
 | `mods/web` | Mod HTML/CSS/JSON : serveurs de langage de VS Code (Node.js installé à la demande), grammaires | testé |
-| `mods/intelligence` | Mod Intelligence : assistant (llama.cpp local ou point d'accès compatible OpenAI), désactivé par défaut | testé |
+| `mods/intelligence` | Mod Intelligence : petit modèle local téléchargeable (llama.cpp), complétion en ligne, commentaires, conversation ; ou point d'accès compatible OpenAI | testé |
 | `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core ; coloration, diagnostics, complétion, formatage | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
 
@@ -52,7 +52,7 @@ Les Mods officiels sont des exécutables lancés par le Core, un processus par
 Mod, qui dialoguent avec lui en JSON-RPC ([protocole](docs/mods/protocole.md)).
 Ils sont construits avec l'IDE dans `build/<preset>/mods/` et présents dans
 toutes les éditions ([`editions/core.edition.json`](editions/core.edition.json)) :
-Git, Docker/Podman, HTML/CSS/JSON et Intelligence (désactivée par défaut). La
+Git, Docker/Podman, HTML/CSS/JSON et Intelligence. La
 page **Mods** de la barre latérale montre leur état et permet de les activer
 ou désactiver ; leurs commandes sont dans le menu **Outils**.
 
@@ -67,20 +67,32 @@ Paramètres : `settings.json` dans `%APPDATA%\EuropaIDE` (Windows),
 }
 ```
 
-L'assistant (Mod Intelligence) ne fait aucune requête tant qu'il n'est pas
-activé. Il parle à un point d'accès compatible OpenAI : un serveur llama.cpp
-qu'il lance lui-même avec un modèle GGUF, Ollama, LM Studio ou un service
-distant (clé lue dans une variable d'environnement, jamais dans le fichier) :
+L'assistant (Mod Intelligence) ne fait aucune requête tant qu'aucun modèle
+n'est installé. Sa vue (barre latérale, **Assistant**) propose de télécharger
+un petit modèle de code, Qwen2.5-Coder 0.5B (676 Mo) ou 1.5B (1,1 Go), et le
+serveur officiel de llama.cpp : tout tourne ensuite sur la machine, hors ligne.
+Avec un modèle :
+
+- l'éditeur propose la suite du code en gris après une courte pause de frappe :
+  **Tab** accepte, **Ctrl+→** accepte un mot, **Échap** ignore ;
+- le clic droit dans l'éditeur ajoute **IA : commenter la fonction**,
+  **IA : commenter tout le fichier** (le modèle rédige, seul le commentaire est
+  inséré, Ctrl+Z l'annule), **IA : expliquer…** et **IA : discuter…** (l'extrait
+  est joint à la conversation).
+
+Il peut aussi parler à un autre point d'accès compatible OpenAI : un modèle
+GGUF de votre choix, Ollama, LM Studio ou un service distant (clé lue dans une
+variable d'environnement, jamais dans le fichier) :
 
 ```jsonc
 {
   "com.europaide.intelligence": {
-    "enabled": true,
-    // Modèle local, servi par llama.cpp (llama-server dans le PATH) :
+    // Autre modèle local, servi par llama.cpp :
     "server": { "model": "C:/modeles/qwen2.5-coder-7b-instruct-q4_k_m.gguf", "args": ["-ngl", "99"] }
     // ou un serveur existant :
     // "endpoint": "http://127.0.0.1:11434/v1", "model": "qwen2.5-coder:7b"
     // "endpoint": "https://api.exemple.com/v1", "model": "…", "apiKeyEnv": "MON_API_KEY"
+    // "inlineCompletion": false, "commentLanguage": "English", "enabled": false
   }
 }
 ```

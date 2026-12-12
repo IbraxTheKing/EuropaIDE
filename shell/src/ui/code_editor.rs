@@ -49,6 +49,8 @@ const COMPLETION_ROWS: usize = 10;
 /// Attente avant d'afficher la documentation sous le pointeur.
 const HOVER_DELAY_MS: u64 = 550;
 const HOVER_MAX_LINES: usize = 14;
+/// Pause de frappe avant de demander une proposition à l'IA.
+const INLINE_DELAY_MS: u64 = 280;
 /// Paires fermées automatiquement à la frappe.
 const PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\'')];
 
@@ -278,6 +280,22 @@ struct State {
     hover: Option<Hover>,
     /// Position du pointeur au-dessus du texte (survol en attente).
     hover_probe: Option<Pos>,
+    /// Proposition de l'IA au curseur (texte fantôme, Tab pour accepter).
+    ghost: Option<Ghost>,
+}
+
+/// Texte proposé par l'IA, affiché en gris au curseur sans être inséré.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ghost {
+    pub at: Pos,
+    pub text: String,
+}
+
+impl Ghost {
+    /// Lignes ajoutées sous la ligne du curseur.
+    fn extra_lines(&self) -> usize {
+        self.text.matches('\n').count()
+    }
 }
 
 /// Diagnostic placé dans le texte (positions en octets).
@@ -1012,6 +1030,10 @@ pub struct CodeEditor {
     pub generate_requested: Signal<()>,
     /// Choix multiple validé : indices cochés.
     pub choices_checked: Signal<Vec<usize>>,
+    /// Pause de frappe : l'IA peut proposer une suite au curseur.
+    pub inline_requested: Signal<()>,
+    inline_timer: Timer,
+    inline_enabled: Cell<bool>,
     hover_timer: Timer,
     weak: RefCell<Weak<CodeEditor>>,
     redraw_pending: Cell<bool>,
@@ -1058,8 +1080,12 @@ impl CodeEditor {
                 run_marker: None,
                 hover: None,
                 hover_probe: None,
+                ghost: None,
             }),
             hover_timer: Timer::with_interval(HOVER_DELAY_MS),
+            inline_requested: Signal::new(),
+            inline_timer: Timer::with_interval(INLINE_DELAY_MS),
+            inline_enabled: Cell::new(false),
             blink: Timer::with_interval(CARET_BLINK_MS),
             edited: Signal::new(),
             cursor_moved: Signal::new(),
@@ -1115,6 +1141,8 @@ impl CodeEditor {
                 me.st.borrow_mut().drag = Drag::None;
                 if !f {
                     me.st.borrow_mut().completion = None;
+                    me.st.borrow_mut().ghost = None;
+                    me.inline_timer.stop();
                 }
                 if f {
                     me.restart_blink();
@@ -1148,6 +1176,19 @@ impl CodeEditor {
         c.pointer().connect(move |p| {
             if let Some(me) = w.upgrade() {
                 me.on_pointer(*p);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.inline_timer.timeout().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.inline_timer.stop();
+                let ready = {
+                    let st = me.st.borrow();
+                    st.focused && !st.has_selection() && st.ghost.is_none()
+                };
+                if ready {
+                    me.inline_requested.emit(&());
+                }
             }
         });
         let w = Rc::downgrade(self);
@@ -1497,6 +1538,100 @@ impl CodeEditor {
         st.buf.line(a.line)[a.column..b.column].to_string()
     }
 
+    /// Clic droit en (x, y) : le curseur s'y place (sauf dans la sélection),
+    /// pour que le menu contextuel agisse sur ce qui est sous le pointeur.
+    pub fn place_cursor_for_menu(&self, x: f32, y: f32) {
+        {
+            let mut st = self.st.borrow_mut();
+            if x < st.gutter_width() {
+                return;
+            }
+            let p = st.hit(x, y);
+            let (a, b) = st.selection();
+            if st.has_selection() && a <= p && p <= b {
+                return;
+            }
+            st.ghost = None;
+            st.set_cursor(p, false);
+        }
+        self.after_change(false);
+    }
+
+    /// Active les propositions de l'IA (signal `inline_requested`).
+    pub fn set_inline_enabled(&self, on: bool) {
+        self.inline_enabled.set(on);
+        if !on {
+            self.inline_timer.stop();
+            self.clear_ghost();
+        }
+    }
+
+    /// Affiche une proposition au curseur, si le curseur est toujours à
+    /// `at` (sans sélection ni liste de complétion).
+    pub fn set_ghost(&self, at: Pos, text: &str) {
+        {
+            let mut st = self.st.borrow_mut();
+            if text.is_empty() || st.cursor != at || st.has_selection() || !st.focused {
+                return;
+            }
+            st.ghost = Some(Ghost { at, text: text.to_string() });
+        }
+        self.redraw();
+    }
+
+    #[cfg(test)]
+    pub fn ghost(&self) -> Option<Ghost> {
+        self.st.borrow().ghost.clone()
+    }
+
+    pub fn clear_ghost(&self) {
+        if self.st.borrow_mut().ghost.take().is_some() {
+            self.redraw();
+        }
+    }
+
+    /// Relance l'attente avant une proposition de l'IA.
+    fn schedule_inline(&self) {
+        if self.inline_enabled.get() {
+            self.inline_timer.stop();
+            self.inline_timer.start();
+        }
+    }
+
+    /// Insère la proposition (entière, ou son premier mot).
+    fn accept_ghost(&self, word: bool) -> bool {
+        let Some(g) = self.st.borrow_mut().ghost.take() else { return false };
+        let take = if word {
+            // Espaces de tête puis un mot (ou un signe), comme Ctrl+→.
+            let t = &g.text;
+            let mut end = t.len() - t.trim_start_matches([' ', '\t']).len();
+            let rest = &t[end..];
+            let first = rest.chars().next();
+            match first {
+                Some('\n') => end += 1,
+                Some(c) if is_word_char(c) => end += rest.find(|c: char| !is_word_char(c)).unwrap_or(rest.len()),
+                Some(c) => end += c.len_utf8(),
+                None => {}
+            }
+            end
+        } else {
+            g.text.len()
+        };
+        let (taken, rest) = g.text.split_at(take);
+        {
+            let mut st = self.st.borrow_mut();
+            st.buf.undo_boundary();
+            st.insert(taken, false);
+            st.buf.undo_boundary();
+            if !rest.is_empty() {
+                let at = st.cursor;
+                st.ghost = Some(Ghost { at, text: rest.to_string() });
+            }
+        }
+        self.after_change(true);
+        true
+    }
+
     pub fn completion_open(&self) -> bool {
         self.st.borrow().completion.as_ref().is_some_and(Completion::visible)
     }
@@ -1577,8 +1712,22 @@ impl CodeEditor {
         if self.st.borrow().completion.as_ref().is_some_and(|c| c.choice) {
             self.st.borrow_mut().completion = None;
         }
+        // Frappe qui suit la proposition : elle reste, raccourcie.
+        let ghost = self.st.borrow_mut().ghost.take();
         self.st.borrow_mut().type_text(&text);
+        if let Some(g) = ghost {
+            let mut st = self.st.borrow_mut();
+            let at = st.cursor;
+            if let Some(rest) = g.text.strip_prefix(text.as_str()) {
+                if !rest.is_empty() && at.line == g.at.line && at.column == g.at.column + text.len() {
+                    st.ghost = Some(Ghost { at, text: rest.to_string() });
+                }
+            }
+        }
         self.after_change(true);
+        if self.st.borrow().ghost.is_none() {
+            self.schedule_inline();
+        }
         // Complétion : caractère déclencheur, ou début d'un mot.
         let last = text.chars().last().unwrap();
         if self.trigger_chars.borrow().contains(&last) {
@@ -1621,6 +1770,38 @@ impl CodeEditor {
         if self.st.borrow_mut().hover.take().is_some() {
             self.redraw();
         }
+        // Proposition de l'IA : Tab l'accepte, Ctrl+→ un mot, Échap l'écarte,
+        // toute autre touche la fait disparaître.
+        // Avec la liste de complétion ouverte, Tab, Entrée et Échap vont à la
+        // liste ; Ctrl+→ prend toujours un mot de la proposition.
+        let popup = self.completion_open();
+        if self.st.borrow().ghost.is_some() && popup {
+            if k.key == Key::Right && primary && !shift {
+                self.st.borrow_mut().completion = None;
+                self.accept_ghost(true);
+                return;
+            }
+        } else if self.st.borrow().ghost.is_some() {
+            match k.key {
+                Key::Tab if !shift && !primary => {
+                    self.accept_ghost(false);
+                    return;
+                }
+                Key::Right if primary && !shift => {
+                    self.accept_ghost(true);
+                    return;
+                }
+                Key::Escape => {
+                    self.clear_ghost();
+                    return;
+                }
+                _ => {
+                    self.st.borrow_mut().ghost = None;
+                    self.redraw();
+                }
+            }
+        }
+        self.inline_timer.stop();
         // Ctrl+Entrée : complétion ; Ctrl+Espace : générer du code.
         if k.key == Key::Enter && primary && !shift {
             self.st.borrow_mut().completion = None;
@@ -1815,6 +1996,10 @@ impl CodeEditor {
         }
         drop(st);
         self.after_change(reveal);
+        // Nouvelle ligne : l'IA peut proposer la suivante.
+        if k.key == Key::Enter && !primary && !shift {
+            self.schedule_inline();
+        }
     }
 
     fn on_pointer(&self, p: PointerEvent) {
@@ -1858,6 +2043,8 @@ impl CodeEditor {
         }
         if p.phase == PointerPhase::Down {
             st.completion = None;
+            st.ghost = None;
+            self.inline_timer.stop();
             st.hover = None;
             st.hover_probe = None;
             self.hover_timer.stop();
@@ -1999,6 +2186,9 @@ impl CodeEditor {
     fn after_change(&self, reveal: bool) {
         let changed = {
             let mut st = self.st.borrow_mut();
+            if st.ghost.as_ref().is_some_and(|g| g.at != st.cursor || st.has_selection()) {
+                st.ghost = None;
+            }
             if st.completion.is_some() {
                 st.filter_completion();
             }
@@ -2060,6 +2250,10 @@ impl CodeEditor {
         let col_to = col_from + ((w - text_x) / m.char_width).ceil() as usize + 2;
         let (sa, sb) = st.selection();
         let has_sel = st.has_selection();
+        // Proposition de l'IA : ses lignes suivantes s'intercalent sous le curseur.
+        let ghost = st.ghost.as_ref().filter(|g| g.at == st.cursor);
+        let (ghost_line, ghost_shift) = ghost.map_or((usize::MAX, 0.0), |g| (g.at.line, g.extra_lines() as f32 * lh));
+        let row_y = |l: usize| l as f32 * lh - st.scroll_y + if l > ghost_line { ghost_shift } else { 0.0 };
         let mut hl = self.hl.borrow_mut();
         let braces = if st.focused { st.matching_brace() } else { None };
         // Autres occurrences du mot sous le curseur (comme IntelliJ).
@@ -2072,7 +2266,7 @@ impl CodeEditor {
         };
 
         for l in first..last {
-            let y = l as f32 * lh - st.scroll_y;
+            let y = row_y(l);
             let text = st.buf.line(l);
 
             // Ligne où le débogueur est arrêté.
@@ -2182,10 +2376,37 @@ impl CodeEditor {
             }
         }
 
+        // Proposition de l'IA, en gris italique.
+        if let Some(g) = ghost {
+            let line = st.buf.line(g.at.line);
+            let y = g.at.line as f32 * lh - st.scroll_y;
+            let cx = text_x + display_col(line, g.at.column) as f32 * m.char_width - st.scroll_x;
+            let mut parts = g.text.split('\n');
+            let first_part = parts.next().unwrap_or_default().replace('\t', &" ".repeat(TAB_WIDTH));
+            let rest = &line[g.at.column.min(line.len())..];
+            if !rest.trim().is_empty() {
+                // Fin de la ligne (« ) », « ; »…) repoussée après la proposition.
+                ops.push(DrawOp::Rect { x: cx.max(gutter), y, width: w - cx.max(gutter), height: lh, color: pal.background });
+                ops.push(DrawOp::Rect { x: cx.max(gutter), y, width: w - cx.max(gutter), height: lh, color: pal.current_line });
+                let rx = cx + first_part.chars().count() as f32 * m.char_width;
+                ops.push(DrawOp::Text { x: rx, y, text: rest.replace('\t', &" ".repeat(TAB_WIDTH)), color: pal.text, bold: false, italic: false });
+            }
+            if !first_part.is_empty() {
+                ops.push(DrawOp::Text { x: cx, y, text: first_part, color: pal.dim, bold: false, italic: true });
+            }
+            for (i, part) in parts.enumerate() {
+                let t = part.replace('\t', &" ".repeat(TAB_WIDTH));
+                if !t.trim().is_empty() {
+                    let gy = y + (i + 1) as f32 * lh;
+                    ops.push(DrawOp::Text { x: text_x - st.scroll_x, y: gy, text: t, color: pal.dim, bold: false, italic: true });
+                }
+            }
+        }
+
         // Gouttière (par-dessus le texte défilé horizontalement).
         ops.push(DrawOp::Rect { x: 0.0, y: 0.0, width: gutter, height: h, color: pal.background });
         for l in first..last {
-            let y = l as f32 * lh - st.scroll_y;
+            let y = row_y(l);
             let n = (l + 1).to_string();
             let x = gutter - st.run_column() - (n.len() as f32 + 1.0) * m.char_width;
             let color = if l == st.cursor.line { pal.gutter_current } else { pal.gutter_text };
@@ -2484,6 +2705,42 @@ mod tests {
         assert_eq!(byte_at_col("é", 1), 2);
         assert_eq!(visible_slice("\tx", 2, 10), ("    x".to_string(), 0));
         assert_eq!(visible_slice("abcdef", 2, 4), ("cd".to_string(), 2));
+    }
+
+    #[test]
+    fn ai_ghost_text_is_accepted_consumed_or_dismissed() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("fn add(a: u32) -> u32 {\n}\n");
+        let id = ed.canvas.widget_id();
+        b.fire(UiEvent::FocusChanged(id, true));
+        b.fire(UiEvent::KeyPressed(id, key(Key::End)));
+        b.fire(UiEvent::KeyPressed(id, key(Key::Enter)));
+        let at = ed.cursor_pos();
+        ed.set_ghost(at, "a + 1\n    // fin");
+        assert!(texts(&ed.render()).iter().any(|(t, _)| t == "a + 1"));
+        // Frappe identique : la proposition se raccourcit.
+        b.fire(UiEvent::TextInput(id, "a".into()));
+        assert_eq!(ed.ghost().map(|g| g.text), Some(" + 1\n    // fin".to_string()));
+        // Ctrl+→ : un mot ; Tab : le reste.
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Right)));
+        assert_eq!(ed.contents(), "fn add(a: u32) -> u32 {\n    a +\n}\n");
+        b.fire(UiEvent::KeyPressed(id, key(Key::Tab)));
+        assert_eq!(ed.contents(), "fn add(a: u32) -> u32 {\n    a + 1\n    // fin\n}\n");
+        assert!(ed.ghost().is_none());
+        // Annuler retire la proposition acceptée.
+        b.fire(UiEvent::KeyPressed(id, ctrl(Key::Char('z'))));
+        assert_eq!(ed.contents(), "fn add(a: u32) -> u32 {\n    a +\n}\n");
+        // Autre frappe ou Échap : la proposition disparaît.
+        let at = ed.cursor_pos();
+        ed.set_ghost(at, " 2");
+        b.fire(UiEvent::KeyPressed(id, key(Key::Escape)));
+        assert!(ed.ghost().is_none());
+        ed.set_ghost(at, " 2");
+        b.fire(UiEvent::TextInput(id, "x".into()));
+        assert!(ed.ghost().is_none());
+        // Curseur déplacé : la proposition n'est pas affichée.
+        ed.set_ghost(Pos::new(0, 0), "zzz");
+        assert!(ed.ghost().is_none());
     }
 
     #[test]
