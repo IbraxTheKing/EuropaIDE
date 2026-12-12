@@ -1,18 +1,18 @@
-# Edition a construire : EUROPA_EDITION=core|cafe|<chemin vers un .edition.json>.
+# Edition a construire : EUROPA_EDITION=core|cafe|spider|<chemin vers un .edition.json>.
 #
 # Une edition (editions/<nom>.edition.json) liste ses Mods et peut en etendre
 # une autre (« extends » : identifiant de l'edition parente). Vide (defaut,
 # developpement) : tous les Mods du depot sont construits et installes.
 #
 # Variables definies :
-#   EUROPA_EDITION_ID, EUROPA_EDITION_NAME, EUROPA_EDITION_SLUG (core, cafe...)
+#   EUROPA_EDITION_ID, EUROPA_EDITION_NAME, EUROPA_EDITION_SLUG (core, cafe, spider...)
 #   EUROPA_EDITION_MODS : identifiants des Mods de l'edition (parents compris),
 #                         vide si toutes les editions sont confondues.
 # et le fichier <build>/mods/edition.json, lu par le shell (titre de la fenetre)
 # et installe avec les Mods.
 
 set(EUROPA_EDITION "" CACHE STRING
-  "Edition a construire et empaqueter : core, cafe, ou chemin d'un .edition.json (vide : tous les Mods)")
+  "Edition a construire et empaqueter : core, cafe, spider, ou chemin d'un .edition.json (vide : tous les Mods)")
 
 set(_europa_editions_dir ${PROJECT_SOURCE_DIR}/editions)
 

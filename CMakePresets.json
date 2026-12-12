@@ -51,19 +51,19 @@
     },
     {
       "name": "linux-release",
-      "displayName": "Linux, GCC, Release et paquets .tar.gz/.deb (EUROPA_EDITION=core|cafe)",
+      "displayName": "Linux, GCC, Release et paquets .tar.gz/.deb (EUROPA_EDITION=core|cafe|spider)",
       "inherits": "linux-gcc",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
     },
     {
       "name": "macos-release",
-      "displayName": "macOS, Release et paquet .dmg (EUROPA_EDITION=core|cafe)",
+      "displayName": "macOS, Release et paquet .dmg (EUROPA_EDITION=core|cafe|spider)",
       "inherits": "macos-clang",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
     },
     {
       "name": "windows-release",
-      "displayName": "Windows, MSVC, Release et paquets ZIP/NSIS (EUROPA_EDITION=core|cafe)",
+      "displayName": "Windows, MSVC, Release et paquets ZIP/NSIS (EUROPA_EDITION=core|cafe|spider)",
       "inherits": "windows-msvc",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "EUROPA_BUILD_TESTS": "OFF", "EUROPA_WARNINGS_AS_ERRORS": "OFF", "EUROPA_EDITION": "core" }
     }
