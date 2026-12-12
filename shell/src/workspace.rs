@@ -428,6 +428,34 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Tous les fichiers du dossier (hors dossiers ignorés), au plus `limit`.
+/// Copie `src` (fichier ou dossier, récursivement) dans `dir`, sans jamais
+/// écraser : erreur « existe déjà » si le nom est pris. Renvoie la copie.
+pub fn copy_into(src: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let name = src.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "chemin sans nom"))?;
+    let dest = dir.join(name);
+    if dest.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("« {} » existe déjà dans ce dossier", name.to_string_lossy())));
+    }
+    if src.is_dir() && dir.starts_with(src) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "impossible de copier un dossier dans lui-même"));
+    }
+    copy_rec(src, &dest)?;
+    Ok(dest)
+}
+
+fn copy_rec(src: &Path, dest: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        fs::create_dir(dest)?;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            copy_rec(&e.path(), &dest.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dest).map(|_| ())
+    }
+}
+
 pub fn all_files(root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -575,6 +603,21 @@ pub fn language(path: &Path) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_into_copies_recursively_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("europa-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        std::fs::create_dir_all(src.join("a/b")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a/b/f.txt"), "x").unwrap();
+        let out = super::copy_into(&src.join("a"), &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("b/f.txt")).unwrap(), "x");
+        assert_eq!(super::copy_into(&src.join("a"), &dst).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(super::copy_into(&src, &src.join("a")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
 
     use crate::testutil::TempDir;

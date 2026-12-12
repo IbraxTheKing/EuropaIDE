@@ -20,6 +20,7 @@
 
 mod code_editor;
 mod debug;
+mod drops;
 mod editors;
 mod errors;
 mod files;
@@ -232,6 +233,7 @@ impl Workbench {
         });
         wb.wire_debug();
         wb.wire_run_targets();
+        wb.wire_drops();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("CARGO_PKG_VERSION"), wb.core_version));

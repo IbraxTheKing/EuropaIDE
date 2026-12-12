@@ -171,7 +171,7 @@ impl Workbench {
     /// Renomme un fichier ou un dossier ; le nom est présélectionné sans son
     /// extension, comme dans le gestionnaire de fichiers.
     pub fn prompt_rename(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -196,7 +196,7 @@ impl Workbench {
 
     /// « Déplacer vers… » : choix du dossier de destination.
     pub fn prompt_move(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -307,7 +307,7 @@ impl Workbench {
     /// Met un élément à la corbeille après confirmation (suppression
     /// définitive proposée si la corbeille est indisponible).
     pub fn confirm_delete(self: &Rc<Self>, path: &Path) {
-        if path == self.sidebar.root() {
+        if self.sidebar.is_root(path) {
             return;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

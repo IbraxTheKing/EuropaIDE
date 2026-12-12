@@ -145,6 +145,10 @@ pub struct Sidebar {
     pub run_page: VBoxLayout,
     /// Page affichée (indice).
     pub page_shown: Signal<usize>,
+    /// Élément de l'arborescence glissé sur un dossier : (élément, dossier).
+    pub row_dropped: Signal<(PathBuf, PathBuf)>,
+    /// Fichiers du système déposés sur l'arborescence : (dossier, fichiers).
+    pub files_dropped: Signal<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Sidebar {
@@ -188,6 +192,7 @@ impl Sidebar {
         // Explorateur.
         let explorer = ListWidget::new();
         explorer.set_compact(true);
+        explorer.set_drag_and_drop(true);
         let scroll = ScrollArea::new();
         scroll.set_widget(&explorer);
         scroll.set_vexpand(true);
@@ -290,6 +295,8 @@ impl Sidebar {
             mod_enabled: Signal::new(),
             run_page: run,
             page_shown: Signal::new(),
+            row_dropped: Signal::new(),
+            files_dropped: Signal::new(),
             jvm: Cell::new(false),
             runnable_languages: RefCell::new(Vec::new()),
             module_button: RefCell::new(None),
@@ -871,6 +878,24 @@ impl Sidebar {
     }
 }
 
+impl Sidebar {
+    /// Dossier visé par un dépôt sur la ligne `row` : la ligne si c'est un
+    /// dossier, sinon son dossier parent ; hors des lignes, la racine de
+    /// l'élément glissé (ou la racine principale).
+    fn drop_dir(&self, row: Option<usize>, source: Option<&Path>) -> PathBuf {
+        if let Some(r) = row.and_then(|i| self.rows.borrow().get(i).cloned()) {
+            if r.is_dir {
+                return r.path;
+            }
+            if let Some(p) = r.path.parent() {
+                return p.to_path_buf();
+            }
+        }
+        let tree = self.tree.borrow();
+        source.and_then(|s| tree.root_of(s)).unwrap_or(tree.root()).to_path_buf()
+    }
+}
+
 /// Branche les signaux internes de la barre latérale.
 pub fn wire(s: &Rc<Sidebar>) {
     s.add_explorer_tools();
@@ -878,6 +903,23 @@ pub fn wire(s: &Rc<Sidebar>) {
     s.explorer.context_menu_requested().connect(move |&(row, x, y)| {
         if let Some(me) = me.upgrade() {
             me.show_context_menu(row, x, y);
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.explorer.rows_dropped().connect(move |&(from, to)| {
+        if let Some(me) = me.upgrade() {
+            let from = me.rows.borrow().get(from).map(|r| r.path.clone());
+            if let Some(from) = from {
+                let dir = me.drop_dir(to, Some(&from));
+                me.row_dropped.emit(&(from, dir));
+            }
+        }
+    });
+    let me = Rc::downgrade(s);
+    s.explorer.files_dropped().connect(move |(row, paths)| {
+        if let Some(me) = me.upgrade() {
+            let dir = me.drop_dir(*row, None);
+            me.files_dropped.emit(&(dir, paths.clone()));
         }
     });
     let me = Rc::downgrade(s);

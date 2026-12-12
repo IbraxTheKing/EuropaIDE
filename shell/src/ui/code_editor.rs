@@ -306,6 +306,18 @@ struct Completion {
     checked: Option<Vec<bool>>,
 }
 
+/// Place de la liste ouverte, en pixels du canvas.
+#[derive(Clone, Copy, Debug)]
+struct PopupGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    rows: usize,
+    label_w: usize,
+    detail_w: usize,
+}
+
 /// Documentation affichée au survol (lignes), ancrée à une position.
 struct Hover {
     at: Pos,
@@ -554,6 +566,50 @@ impl State {
         c.top = 0;
         if c.shown.is_empty() {
             self.completion = None;
+        }
+    }
+
+    /// Place de la liste de complétion ou de choix : sous le mot, au-dessus
+    /// s'il n'y a pas la place (dessin et clics).
+    fn popup_geometry(&self) -> Option<PopupGeometry> {
+        let c = self.completion.as_ref()?;
+        let m = self.m();
+        let lh = m.line_height;
+        let (w, h) = if self.size.0 > 0.0 { self.size } else { (800.0, 600.0) };
+        let rows = c.shown.len().min(COMPLETION_ROWS);
+        let labels = c.shown.iter().map(|&i| &c.items[i]);
+        let extra = if c.checked.is_some() { 2 } else { 0 };
+        let label_w = labels.clone().map(|it| it.label.chars().count() + extra).max().unwrap_or(0).clamp(12, 60);
+        let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
+        let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
+        let pw = cols as f32 * m.char_width;
+        let ph = rows as f32 * lh + 4.0;
+        let line_text = self.buf.line(c.start.line);
+        let mut px = self.text_x() + display_col(line_text, c.start.column) as f32 * m.char_width - self.scroll_x - m.char_width;
+        px = px.min(w - pw - SCROLLBAR).max(self.gutter_width());
+        let below = (c.start.line + 1) as f32 * lh - self.scroll_y;
+        let py = if below + ph > h && below - lh - ph >= 0.0 { below - lh - ph } else { below };
+        Some(PopupGeometry { x: px, y: py, width: pw, height: ph, rows, label_w, detail_w })
+    }
+
+    /// Ligne de la liste (indice dans `shown`) sous le point (x, y), ou
+    /// `Some(None)` si le point est dans la liste mais hors des lignes.
+    fn popup_row_at(&self, x: f32, y: f32) -> Option<Option<usize>> {
+        let g = self.popup_geometry()?;
+        let c = self.completion.as_ref()?;
+        if x < g.x || x > g.x + g.width || y < g.y || y > g.y + g.height {
+            return None;
+        }
+        let r = ((y - g.y - 2.0) / self.m().line_height).floor();
+        Some((r >= 0.0 && (r as usize) < g.rows).then(|| c.top + r as usize).filter(|&i| i < c.shown.len()))
+    }
+
+    /// Fait défiler la liste ouverte de `lines` lignes.
+    fn scroll_popup(&mut self, lines: i64) {
+        if let Some(c) = self.completion.as_mut() {
+            let max = c.shown.len().saturating_sub(COMPLETION_ROWS) as i64;
+            c.top = (c.top as i64 + lines).clamp(0, max) as usize;
+            c.selected = c.selected.clamp(c.top, (c.top + COMPLETION_ROWS - 1).min(c.shown.len().saturating_sub(1)));
         }
     }
 
@@ -998,6 +1054,15 @@ impl CodeEditor {
             if let Some(me) = w.upgrade() {
                 let mut st = me.st.borrow_mut();
                 st.hover = None;
+                // La molette fait défiler la liste ouverte plutôt que le texte.
+                if st.completion.as_ref().is_some_and(|c| c.shown.len() > COMPLETION_ROWS) && dy != 0.0 {
+                    let lh = st.m().line_height.max(1.0);
+                    let lines = (dy / lh).round() as i64;
+                    st.scroll_popup(if lines == 0 { dy.signum() as i64 } else { lines });
+                    drop(st);
+                    me.redraw();
+                    return;
+                }
                 st.scroll_x += dx;
                 st.scroll_y += dy;
                 st.clamp_scroll();
@@ -1577,6 +1642,43 @@ impl CodeEditor {
 
     fn on_pointer(&self, p: PointerEvent) {
         let mut st = self.st.borrow_mut();
+        // Liste ouverte : survol = sélection, clic = choix (ou case cochée).
+        if let Some(row) = st.popup_row_at(p.x, p.y) {
+            match p.phase {
+                PointerPhase::Move if p.button == MouseButton::None => {
+                    if let (Some(r), Some(c)) = (row, st.completion.as_mut()) {
+                        if c.selected != r {
+                            c.selected = r;
+                            drop(st);
+                            self.redraw();
+                        }
+                    }
+                }
+                PointerPhase::Down if p.button == MouseButton::Primary => {
+                    let Some(r) = row else { return };
+                    let c = st.completion.as_mut().unwrap();
+                    c.selected = r;
+                    let i = c.shown[r];
+                    if let Some(checked) = c.checked.as_mut() {
+                        // Liste à cocher : le clic coche, un double-clic valide.
+                        if p.clicks >= 2 {
+                            checked[i] = true;
+                            drop(st);
+                            self.accept_completion();
+                        } else {
+                            checked[i] = !checked[i];
+                            drop(st);
+                            self.redraw();
+                        }
+                    } else {
+                        drop(st);
+                        self.accept_completion();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if p.phase == PointerPhase::Down {
             st.completion = None;
             st.hover = None;
@@ -1952,22 +2054,17 @@ impl CodeEditor {
         }
 
         // Liste de complétion, sous le mot (au-dessus s'il n'y a pas la place).
-        if let Some(c) = &st.completion {
-            let rows = c.shown.len().min(COMPLETION_ROWS);
-            let labels = c.shown.iter().map(|&i| &c.items[i]);
-            let extra = if c.checked.is_some() { 2 } else { 0 };
-            let label_w = labels.clone().map(|it| it.label.chars().count() + extra).max().unwrap_or(0).clamp(12, 60);
-            let detail_w = labels.map(|it| it.detail.chars().count()).max().unwrap_or(0).min(32);
-            let cols = label_w + if detail_w > 0 { detail_w + 3 } else { 1 } + 1;
-            let pw = cols as f32 * m.char_width;
-            let ph = rows as f32 * lh + 4.0;
-            let line_text = st.buf.line(c.start.line);
-            let mut px = text_x + display_col(line_text, c.start.column) as f32 * m.char_width - st.scroll_x - m.char_width;
-            px = px.min(w - pw - SCROLLBAR).max(gutter);
-            let below = (c.start.line + 1) as f32 * lh - st.scroll_y;
-            let py = if below + ph > h && below - lh - ph >= 0.0 { below - lh - ph } else { below };
+        if let (Some(c), Some(g)) = (&st.completion, st.popup_geometry()) {
+            let PopupGeometry { x: px, y: py, width: pw, height: ph, rows, label_w, detail_w } = g;
             ops.push(DrawOp::Rect { x: px - 1.0, y: py - 1.0, width: pw + 2.0, height: ph + 2.0, color: pal.popup_border });
             ops.push(DrawOp::Rect { x: px, y: py, width: pw, height: ph, color: pal.popup });
+            if c.shown.len() > rows {
+                // Indicateur de position dans la liste.
+                let track = ph - 4.0;
+                let th = (track * rows as f32 / c.shown.len() as f32).max(8.0);
+                let ty = py + 2.0 + (track - th) * c.top as f32 / (c.shown.len() - rows) as f32;
+                ops.push(DrawOp::Rect { x: px + pw - 4.0, y: ty, width: 3.0, height: th, color: pal.scrollbar });
+            }
             for (r, &i) in c.shown.iter().skip(c.top).take(rows).enumerate() {
                 let it = &c.items[i];
                 let ry = py + 2.0 + r as f32 * lh;
@@ -2287,5 +2384,44 @@ mod tests {
         b.fire(UiEvent::Pointer(id, at(5.0, 0.0, 0, PointerPhase::Up)));
         assert_eq!(ed.selected_text(), "hello");
         assert!(!ed.canvas.ops().is_empty());
+    }
+
+    #[test]
+    fn popups_follow_the_mouse() {
+        let (_app, b) = headless_app();
+        let ed = CodeEditor::new("x\n");
+        let id = ed.canvas.widget_id();
+        b.fire(UiEvent::CanvasResized(id, 600.0, 400.0));
+        let picked = Rc::new(RefCell::new(Vec::new()));
+        let p2 = picked.clone();
+        ed.choice_made.connect(move |i| p2.borrow_mut().push(*i));
+        ed.show_choices(vec![("Un".into(), String::new()), ("Deux".into(), String::new()), ("Trois".into(), String::new())]);
+        let (g, lh) = {
+            let st = ed.st.borrow();
+            (st.popup_geometry().unwrap(), st.m().line_height)
+        };
+        let at = |row: f32, phase: PointerPhase, button: MouseButton| PointerEvent {
+            phase,
+            x: g.x + 5.0,
+            y: g.y + 2.0 + row * lh + lh / 2.0,
+            button,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+        };
+        b.fire(UiEvent::Pointer(id, at(1.0, PointerPhase::Move, MouseButton::None)));
+        assert_eq!(ed.st.borrow().completion.as_ref().unwrap().selected, 1, "le survol sélectionne");
+        b.fire(UiEvent::Pointer(id, at(2.0, PointerPhase::Down, MouseButton::Primary)));
+        assert_eq!(*picked.borrow(), vec![2]);
+        assert!(!ed.completion_open());
+
+        // Liste à cocher : le clic coche sans fermer.
+        let checked = Rc::new(RefCell::new(Vec::new()));
+        let c2 = checked.clone();
+        ed.choices_checked.connect(move |v| *c2.borrow_mut() = v.clone());
+        ed.show_checklist(vec![("a".into(), String::new()), ("b".into(), String::new())], vec![false, false]);
+        b.fire(UiEvent::Pointer(id, at(1.0, PointerPhase::Down, MouseButton::Primary)));
+        assert!(ed.completion_open());
+        b.fire(UiEvent::KeyPressed(id, KeyEvent { key: Key::Enter, modifiers: Modifiers::default() }));
+        assert_eq!(*checked.borrow(), vec![1]);
     }
 }
