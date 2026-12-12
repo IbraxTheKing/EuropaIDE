@@ -120,6 +120,10 @@ pub struct Sidebar {
     /// Mod Java et Kotlin présent : classes et modules dans l'explorateur.
     jvm: Cell<bool>,
     module_button: RefCell<Option<PushButton>>,
+    /// Vue Projet (packages) ou vue fichiers, pour les projets Java et
+    /// Kotlin.
+    project_view: Cell<bool>,
+    view_button: RefCell<Option<PushButton>>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
     /// Vue d'un Mod affichée (active le Mod au besoin).
@@ -273,6 +277,8 @@ impl Sidebar {
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
             jvm: Cell::new(false),
+            project_view: Cell::new(true),
+            view_button: RefCell::new(None),
             module_button: RefCell::new(None),
         };
         s.show(View::Explorer);
@@ -329,6 +335,10 @@ impl Sidebar {
         if let Some(b) = self.module_button.borrow().as_ref() {
             b.set_visible(jvm);
         }
+        if let Some(b) = self.view_button.borrow().as_ref() {
+            b.set_visible(jvm);
+        }
+        self.apply_project_view();
         let infos: Vec<ModInfo> = mods
             .iter()
             .map(|m| ModInfo {
@@ -680,6 +690,19 @@ impl Sidebar {
         self.explorer.popup_menu(&menu, x, y);
     }
 
+    /// Vue Projet (packages façon NetBeans) seulement avec le Mod Java.
+    fn apply_project_view(&self) {
+        let on = self.jvm.get() && self.project_view.get();
+        if let Some(b) = self.view_button.borrow().as_ref() {
+            b.set_icon(if self.project_view.get() { StandardIcon::Folder } else { StandardIcon::Code });
+            b.set_tool_tip(if self.project_view.get() { "Afficher les dossiers" } else { "Afficher les packages (vue Projet)" });
+        }
+        if self.tree.borrow().project_view() != on {
+            self.tree.borrow_mut().set_project_view(on);
+            self.refresh_tree();
+        }
+    }
+
     /// Boutons de l'en-tête de l'explorateur.
     fn add_explorer_tools(self: &Rc<Self>) {
         let tools: [(StandardIcon, &str, u8); 4] = [
@@ -701,6 +724,20 @@ impl Sidebar {
         });
         self.explorer_tools.add_widget(&module);
         *self.module_button.borrow_mut() = Some(module);
+        let view = PushButton::new("");
+        view.set_icon(StandardIcon::Code);
+        view.set_style(ButtonStyle::Flat);
+        view.set_visible(self.jvm.get());
+        let me = Rc::downgrade(self);
+        view.clicked().connect(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.project_view.set(!me.project_view.get());
+                me.apply_project_view();
+            }
+        });
+        self.explorer_tools.add_widget(&view);
+        *self.view_button.borrow_mut() = Some(view);
+        self.apply_project_view();
         for (icon, tip, what) in tools {
             let b = PushButton::new("");
             b.set_icon(icon);
