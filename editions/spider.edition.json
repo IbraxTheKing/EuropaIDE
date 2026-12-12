@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schemas.europaide.org/edition/v1.json",
+  "manifestVersion": 1,
+  "edition": {
+    "id": "com.europaide.edition.spider",
+    "name": "EuropaIDE Spider",
+    "version": "0.1.0",
+    "description": "Toute la pile web : HTML, CSS (SCSS, Less), JavaScript, TypeScript, JSX et TSX, JSON. Complétion et diagnostics par TypeScript 7 natif et les serveurs de VS Code, exécution et débogage avec Node.js et js-debug, scripts npm, pages HTML ouvertes dans le navigateur. Reprend les Mods de l'édition EuropaIDE Core.",
+    "extends": "com.europaide.edition.core"
+  },
+  "core": { "version": "0.1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "mods": [
+    { "id": "com.europaide.web", "version": "0.1.0", "presence": "required" },
+    { "id": "com.europaide.typescript", "version": "0.1.0", "presence": "required" }
+  ],
+  "components": [
+    { "id": "typescript.native", "version": "7.0.2", "presence": "required", "install": "on-demand" },
+    { "id": "nodejs.node", "version": ">=22.6.0", "presence": "recommended", "install": "on-demand" },
+    { "id": "npm.vscode-langservers-extracted", "version": "4.10.0", "presence": "required", "install": "on-demand" },
+    { "id": "microsoft.js-debug", "version": "1.140.1", "presence": "recommended", "install": "on-demand" }
+  ],
+  "defaults": {
+    "layout": "project-explorer-left",
+    "aiEnabled": false
+  }
+}

@@ -345,6 +345,37 @@ mod tests {
     }
 
     #[test]
+    fn typescript_keywords_types_and_template_literals() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mods/typescript/resources/grammars");
+        let g = Grammar::load(&dir.join("typescript.grammar.json")).unwrap();
+        let mut st = Stack::new();
+        let line = "export async function load(id: number): Promise<User> { return api.get(`/u/${id}`) }";
+        let got = colored(line, &g.tokenize(line, &mut st));
+        assert!(got.contains(&("export", Token::Keyword)));
+        assert!(got.contains(&("load", Token::Function)));
+        assert!(got.contains(&("number", Token::Type)));
+        assert!(got.contains(&("Promise", Token::Type)));
+        assert!(got.contains(&("get", Token::Function)));
+        assert!(got.contains(&("`/u/", Token::String)));
+        assert!(st.is_empty(), "retour à la racine : {st:?}");
+
+        // Gabarit sur plusieurs lignes, avec des accolades dans ${…}.
+        let mut st = Stack::new();
+        g.tokenize("const s = `a ${ {x: 1}.x } b", &mut st);
+        assert!(!st.is_empty());
+        let got = colored("fin` + 1", &g.tokenize("fin` + 1", &mut st));
+        assert_eq!(got[0], ("fin`", Token::String));
+        assert!(st.is_empty());
+
+        let js = Grammar::load(&dir.join("javascript.grammar.json")).unwrap();
+        let mut st = Stack::new();
+        let line = "const n = 0x1F; // interface";
+        let got = colored(line, &js.tokenize(line, &mut st));
+        assert!(got.contains(&("0x1F", Token::Number)));
+        assert!(got.contains(&("// interface", Token::Comment)));
+    }
+
+    #[test]
     fn html_tags_and_attributes_across_lines() {
         let g = Grammar::load(&grammar_dir().join("html.grammar.json")).unwrap();
         let mut st = Stack::new();

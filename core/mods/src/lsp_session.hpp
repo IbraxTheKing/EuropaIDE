@@ -8,7 +8,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,13 @@ private:
     void install_handlers(const Callbacks& callbacks);
     // Messages envoyes avant la fin de l'initialisation : mis en attente.
     void send_or_queue(std::function<void()> send);
+    // Diagnostics « tires » (LSP 3.17, textDocument/diagnostic) pour les
+    // serveurs qui ne les publient pas d'eux-memes (TypeScript 7…) : le
+    // resultat est remis comme une notification publishDiagnostics.
+    [[nodiscard]] bool pulls_diagnostics() const;
+    void pull_diagnostics(const std::string& uri);
+    // Tous les documents ouverts, `first` d'abord (dependances entre fichiers).
+    void pull_all_diagnostics(const std::string& first = {});
 
     LspServerSpec spec_;
     std::unique_ptr<rpc::ChildConnection> conn_;
@@ -78,6 +87,9 @@ private:
     bool stopping_ = false;
     Json capabilities_ = Json::object();
     std::vector<std::function<void()>> queued_;
+    std::function<void(const std::string& method, const Json& params)> on_notification_;
+    std::set<std::string> open_uris_;
+    std::map<std::string, std::uint64_t> pull_seq_;  // derniere demande par document
 };
 
 }  // namespace eu::mods

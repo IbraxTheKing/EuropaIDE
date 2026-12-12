@@ -87,3 +87,45 @@ TEST_CASE("l'hote lance le serveur de langage d'un Mod et relaie diagnostics et 
     REQUIRE(r);
     CHECK(r->contains("error"));
 }
+
+TEST_CASE("diagnostics tires (textDocument/diagnostic) pour un serveur qui ne les publie pas", "[lsp]") {
+    const auto dir = fs::temp_directory_path() / "europa-host-lsp-pull";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "ts");
+    Json m{{"manifestVersion", 1},
+           {"id", "com.europaide.testts"},
+           {"name", "TS de test"},
+           {"version", "1.0.0"},
+           {"entryPoints",
+            {{"languageServers",
+              {{{"id", "test-pull"}, {"command", eu::path_to_utf8(EUROPA_TEST_LSP)}, {"args", {"--pull"}}, {"languages", {"typescript"}}}}}}}};
+    std::ofstream(dir / "ts" / "mod.json") << m.dump();
+    const auto ws = dir / "ws";
+    fs::create_directories(ws);
+    Host h(HostConfig{{dir}, ws, {}, Json::object(), "0.1.0", 3});
+    h.start();
+    const std::string a = eu::path_to_utf8(ws / "a.ts");
+    const std::string b = eu::path_to_utf8(ws / "b.ts");
+    auto diags_for = [&](const std::string& path) {
+        return wait_for(h, [&](const Json& e) { return e.value("type", "") == "diagnostics" && e.value("path", "") == path; });
+    };
+
+    h.post(Json{{"type", "didOpen"}, {"path", a}, {"language", "typescript"}, {"text", "let x = 1;\nerreur\n"}});
+    auto d = diags_for(a);
+    REQUIRE(d);
+    REQUIRE((*d)["diagnostics"].size() == 1);
+    CHECK((*d)["diagnostics"][0]["range"]["start"]["line"] == 1);
+
+    h.post(Json{{"type", "didOpen"}, {"path", b}, {"language", "typescript"}, {"text", "erreur\n"}});
+    REQUIRE(diags_for(b));
+
+    // Une modification de a.ts redemande aussi ceux de b.ts (dependances).
+    h.post(Json{{"type", "didChange"}, {"path", a}, {"text", "let x = 1;\n"}});
+    d = diags_for(a);
+    REQUIRE(d);
+    CHECK((*d)["diagnostics"].empty());
+    d = diags_for(b);
+    REQUIRE(d);
+    CHECK((*d)["diagnostics"].size() == 1);
+
+}

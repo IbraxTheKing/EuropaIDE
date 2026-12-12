@@ -1,20 +1,28 @@
 // Faux serveur de langage des tests : diagnostics a l'ouverture et a chaque
 // modification (une erreur par ligne contenant « erreur »), completion, et
-// lecture de sa configuration aupres du client.
+// lecture de sa configuration aupres du client. Avec l'argument --pull, les
+// diagnostics ne sont pas publies mais rendus a textDocument/diagnostic
+// (comme TypeScript 7).
+#include <map>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "europa/rpc/stdio.hpp"
 
-int main() {
+int main(int argc, char** argv) {
+    const bool pull = argc > 1 && std::string_view(argv[1]) == "--pull";
+    std::map<std::string, std::string> texts;
     auto peer = eu::rpc::stdio_peer();
     auto& p = *peer;
     eu::Json init;
     p.on_request("initialize", [&](const eu::Json& params) -> eu::rpc::Result {
         init = params;
-        return eu::Json{{"capabilities", {{"textDocumentSync", 1}, {"completionProvider", eu::Json::object()}}}};
+        eu::Json caps{{"textDocumentSync", 1}, {"completionProvider", eu::Json::object()}};
+        if (pull) caps["diagnosticProvider"] = {{"interFileDependencies", true}, {"workspaceDiagnostics", false}};
+        return eu::Json{{"capabilities", caps}};
     });
-    auto diagnose = [&p](const std::string& uri, const std::string& text) {
+    auto compute = [](const std::string& text) {
         eu::Json diags = eu::Json::array();
         int line = 0;
         std::size_t start = 0;
@@ -30,8 +38,16 @@ int main() {
             start = eol + 1;
             ++line;
         }
-        p.notify("textDocument/publishDiagnostics", {{"uri", uri}, {"diagnostics", diags}});
+        return diags;
     };
+    auto diagnose = [&](const std::string& uri, const std::string& text) {
+        texts[uri] = text;
+        if (!pull) p.notify("textDocument/publishDiagnostics", {{"uri", uri}, {"diagnostics", compute(text)}});
+    };
+    p.on_request("textDocument/diagnostic", [&](const eu::Json& params) -> eu::rpc::Result {
+        const std::string uri = params["textDocument"]["uri"];
+        return eu::Json{{"kind", "full"}, {"items", compute(texts[uri])}};
+    });
     p.on_notification("textDocument/didOpen", [&](const eu::Json& params) {
         diagnose(params["textDocument"]["uri"], params["textDocument"]["text"]);
     });
