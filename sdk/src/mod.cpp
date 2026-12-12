@@ -22,6 +22,7 @@ struct Mod::Impl {
     mutable std::mutex init_mutex;
 
     std::map<std::string, std::function<Json(const Json&)>> commands;
+    std::map<std::string, std::function<void(const Json&, Mod::Reply)>> async_commands;
     std::map<std::string, std::function<void(const Json&)>> notifications;
     std::map<std::string, std::function<Json(const Json&)>> requests;
     std::function<void()> initialized;
@@ -117,6 +118,9 @@ Mod::Mod() : impl_(std::make_unique<Impl>()) {}
 Mod::~Mod() { impl_->stop_worker(); }
 
 void Mod::command(std::string id, std::function<Json(const Json&)> handler) { impl_->commands[std::move(id)] = std::move(handler); }
+void Mod::command_async(std::string id, std::function<void(const Json&, Reply)> handler) {
+    impl_->async_commands[std::move(id)] = std::move(handler);
+}
 void Mod::on_initialized(std::function<void()> h) { impl_->initialized = std::move(h); }
 void Mod::on_view_opened(std::function<void(const std::string&)> h) { impl_->view_opened = std::move(h); }
 void Mod::on_view_action(std::function<void(const ViewAction&)> h) { impl_->view_action = std::move(h); }
@@ -145,6 +149,17 @@ int Mod::run() {
     });
     p.on_request_async("command/execute", [&d](const Json& params, rpc::Responder respond) {
         const auto id = params.value("command", std::string());
+        if (auto a = d.async_commands.find(id); a != d.async_commands.end()) {
+            try {
+                a->second(params.value("args", Json::array()), [respond](Json result, std::string error) {
+                    if (error.empty()) respond(std::move(result));
+                    else respond(std::unexpected(rpc::ResponseError{rpc::codes::InternalError, std::move(error), nullptr}));
+                });
+            } catch (const std::exception& e) {
+                respond(std::unexpected(rpc::ResponseError{rpc::codes::InternalError, e.what(), nullptr}));
+            }
+            return;
+        }
         auto it = d.commands.find(id);
         if (it == d.commands.end()) {
             respond(std::unexpected(rpc::ResponseError{rpc::codes::MethodNotFound, "commande inconnue : " + id, nullptr}));
