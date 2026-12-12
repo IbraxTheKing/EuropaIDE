@@ -292,10 +292,13 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             for (const auto& a : params.value("args", Json::array())) spec.process.args.push_back(a.get<std::string>());
             spec.initialization_options = params.value("initializationOptions", Json::object());
             spec.settings = params.value("settings", Json::object());
+            // start : demarrer sans attendre un document ouvert (analyse de
+            // tout le projet des l'ouverture du dossier).
+            const bool start_now = params.value("start", false);
             if (spec.id.empty() || spec.languages.empty() || spec.process.program.empty()) {
                 throw rpc::RpcException(rpc::codes::InvalidParams, "id, languages et command sont requis");
             }
-            self->schedule([self, i, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec)); });
+            self->schedule([self, i, start_now, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec), start_now); });
             return Json::object();
         });
         c.peer().on_request_async("languageServers/request", [weak, i](const Json& params, rpc::Responder respond) {
@@ -512,7 +515,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         return false;
     }
 
-    void register_server(std::size_t mod, LspServerSpec spec) {
+    void register_server(std::size_t mod, LspServerSpec spec, bool start_now = false) {
         std::shared_ptr<LspSession> old;
         std::size_t index;
         bool has_docs = false;
@@ -536,7 +539,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         if (old) old->stop();
         old.reset();
-        if (has_docs) start_server(index);
+        if (has_docs || start_now) start_server(index);
         emit_servers();
     }
 
