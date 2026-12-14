@@ -27,6 +27,7 @@ mod drops;
 mod editors;
 mod errors;
 mod files;
+mod find;
 mod graph_editor;
 mod hover;
 mod inline;
@@ -631,6 +632,13 @@ impl Workbench {
         self.editors.cursor_moved.connect(move |pos| {
             if let Some(me) = me.upgrade() {
                 me.status.set_position(*pos);
+                // Plusieurs curseurs : leur nombre dans la barre d'état.
+                let n = me.editors.current_editor().map_or(1, |e| e.cursor_count());
+                if n > 1 {
+                    if let Some((l, c)) = *pos {
+                        me.status.position.set_text(format!("Ligne {l}, colonne {c} ({n} curseurs)"));
+                    }
+                }
                 me.show_mark_at_cursor();
             }
         });
@@ -849,6 +857,29 @@ impl Workbench {
         }
     }
 
+    /// Commande sur l'éditeur courant (rien sans document texte).
+    fn with_editor(&self, f: impl FnOnce(&Rc<code_editor::CodeEditor>)) {
+        if let Some(e) = self.editors.current_editor() {
+            f(&e);
+        }
+    }
+
+    /// Ctrl+G : demande une ligne (et une colonne : « 12:5 »).
+    fn prompt_go_to_line(&self) {
+        let Some(e) = self.editors.current_editor() else { return };
+        let (line, _) = e.cursor();
+        let n = e.line_count();
+        let input = nativeui::system::DialogInput { text: line.to_string(), placeholder: format!("1 à {n}"), selection: None };
+        let w = Rc::downgrade(&e);
+        nativeui::system::ask_text(Some(&self.window), "Aller à la ligne", &format!("Ligne (1 à {n}), ou ligne:colonne."), "Aller", input, move |t| {
+            let (Some(e), Some(t)) = (w.upgrade(), t) else { return };
+            let mut parts = t.trim().splitn(2, [':', ',']);
+            let Some(line) = parts.next().and_then(|l| l.trim().parse::<usize>().ok()) else { return };
+            let col = parts.next().and_then(|c| c.trim().parse::<usize>().ok());
+            e.go_to_line(line, col);
+        });
+    }
+
     fn install_actions(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
         let weak = move || me.upgrade();
@@ -959,6 +990,29 @@ impl Workbench {
 
         let format = self.action("edit.format", "Mettre en forme le document", Some("Shift+Alt+F"), |w| w.format_document());
         let find = self.action("edit.find_in_files", "Rechercher dans les fichiers", Some("Primary+Shift+F"), |w| w.show_view(View::Search));
+        // Recherche dans le document (barre en haut de l'éditeur).
+        let find_doc = self.action("edit.find", "Rechercher…", Some("Primary+F"), |w| w.with_editor(|e| e.open_find(false)));
+        let replace_doc = self.action("edit.replace", "Remplacer…", Some("Primary+H"), |w| w.with_editor(|e| e.open_find(true)));
+        let find_next = self.action("edit.find_next", "Occurrence suivante", Some("F3"), |w| w.with_editor(|e| e.find_next(false)));
+        let find_prev = self.action("edit.find_previous", "Occurrence précédente", Some("Shift+F3"), |w| w.with_editor(|e| e.find_next(true)));
+
+        // Sélection : curseurs multiples et lignes.
+        let add_next = self.action("selection.add_next", "Ajouter l'occurrence suivante", Some("Primary+D"), |w| w.with_editor(|e| e.add_next_occurrence()));
+        let all_occ = self.action("selection.all_occurrences", "Sélectionner toutes les occurrences", Some("Primary+Shift+L"), |w| w.with_editor(|e| e.select_all_occurrences()));
+        let cursor_up = self.action("selection.cursor_above", "Ajouter un curseur au-dessus", Some("Primary+Alt+Up"), |w| w.with_editor(|e| e.add_cursor_vertical(true)));
+        let cursor_down = self.action("selection.cursor_below", "Ajouter un curseur en dessous", Some("Primary+Alt+Down"), |w| w.with_editor(|e| e.add_cursor_vertical(false)));
+        let line_up = self.action("selection.move_line_up", "Déplacer la ligne vers le haut", Some("Alt+Up"), |w| w.with_editor(|e| e.move_lines(true)));
+        let line_down = self.action("selection.move_line_down", "Déplacer la ligne vers le bas", Some("Alt+Down"), |w| w.with_editor(|e| e.move_lines(false)));
+        let copy_up = self.action("selection.copy_line_up", "Dupliquer la ligne au-dessus", Some("Shift+Alt+Up"), |w| w.with_editor(|e| e.copy_lines(true)));
+        let copy_down = self.action("selection.copy_line_down", "Dupliquer la ligne en dessous", Some("Shift+Alt+Down"), |w| w.with_editor(|e| e.copy_lines(false)));
+        let delete_line = self.action("selection.delete_line", "Supprimer la ligne", Some("Primary+Shift+K"), |w| w.with_editor(|e| e.delete_lines()));
+
+        // Pliage du code (blocs repérés par l'indentation, tous langages).
+        let fold = self.action("fold.fold", "Replier le bloc", Some("Primary+-"), |w| w.with_editor(|e| e.fold()));
+        let unfold = self.action("fold.unfold", "Déplier le bloc", Some("Primary+="), |w| w.with_editor(|e| e.unfold()));
+        let fold_all = self.action("fold.fold_all", "Tout replier", Some("Primary+Alt+-"), |w| w.with_editor(|e| e.fold_all()));
+        let unfold_all = self.action("fold.unfold_all", "Tout déplier", Some("Primary+Alt+="), |w| w.with_editor(|e| e.unfold_all()));
+        let go_line = self.action("nav.line", "Aller à la ligne…", Some("Primary+G"), |w| w.prompt_go_to_line());
 
         let explorer = self.action("view.explorer", "Explorateur", Some("Primary+Shift+E"), |w| w.show_view(View::Explorer));
         let search = self.action("view.search", "Recherche", None, |w| w.show_view(View::Search));
@@ -1069,7 +1123,22 @@ impl Workbench {
                 .action(&quick_fix)
                 .action(&rename_symbol)
                 .separator()
+                .action(&find_doc)
+                .action(&replace_doc)
+                .action(&find_next)
+                .action(&find_prev)
                 .action(&find),
+            Menu::new("Sélection")
+                .action(&add_next)
+                .action(&all_occ)
+                .action(&cursor_up)
+                .action(&cursor_down)
+                .separator()
+                .action(&line_up)
+                .action(&line_down)
+                .action(&copy_up)
+                .action(&copy_down)
+                .action(&delete_line),
             Menu::new("Affichage")
                 .action(&palette)
                 .separator()
@@ -1084,10 +1153,12 @@ impl Workbench {
                 .action(&problems)
                 .action(&terminal)
                 .separator()
+                .submenu(Menu::new("Pliage").action(&fold).action(&unfold).action(&fold_all).action(&unfold_all))
+                .separator()
                 .submenu(theme_menu)
                 .separator()
                 .action(&refresh),
-            Menu::new("Aller").action(&definition).action(&references).action(&symbols).separator().action(&hover),
+            Menu::new("Aller").action(&go_line).separator().action(&definition).action(&references).action(&symbols).separator().action(&hover),
             Menu::new("Exécuter")
                 .action(&start)
                 .action(&start_nodebug)
@@ -1337,7 +1408,7 @@ mod tests {
             Mutation::Set { prop: Prop::MenuBar(m), .. } => Some(m.clone()),
             _ => None,
         });
-        assert_eq!(menus.expect("menus").len(), 6);
+        assert_eq!(menus.expect("menus").len(), 7);
 
         wb.open(&file);
         assert_eq!(wb.editors.tabs.count(), 2);
