@@ -47,6 +47,13 @@ public:
     // Commande contribuee (contributes.commands) ; le resultat est renvoye a
     // l'appelant. Lever une exception renvoie une erreur.
     void command(std::string id, std::function<Json(const Json& args)> handler);
+    // Reponse d'une commande asynchrone : resultat, ou message d'erreur.
+    using Reply = std::function<void(Json result, std::string error)>;
+    // Commande a reponse differee : `handler` est appele sur le fil de
+    // lecture (il doit rendre la main tout de suite) et repond plus tard,
+    // une seule fois, depuis n'importe quel fil (requetes longues qui ne
+    // doivent pas bloquer les autres commandes : completion de l'IA…).
+    void command_async(std::string id, std::function<void(const Json& args, Reply reply)> handler);
     void on_initialized(std::function<void()> handler);
     void on_view_opened(std::function<void(const std::string& view)> handler);
     void on_view_action(std::function<void(const ViewAction&)> handler);

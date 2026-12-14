@@ -1,7 +1,7 @@
 # Mod Intelligence (com.europaide.intelligence)
 add_library(europa_mod_intelligence_model STATIC src/ai_model.cpp)
 target_include_directories(europa_mod_intelligence_model PUBLIC src)
-target_link_libraries(europa_mod_intelligence_model PUBLIC europa::base)
+target_link_libraries(europa_mod_intelligence_model PUBLIC europa::base europa::process)
 target_compile_features(europa_mod_intelligence_model PUBLIC cxx_std_23)
 europa_apply_warnings(europa_mod_intelligence_model)
 

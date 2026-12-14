@@ -6,6 +6,7 @@
 //! europa-shell --selftest    vérifie le lien avec le Core, sans fenêtre
 //! ```
 
+mod codedoc;
 mod core_ffi;
 mod highlight;
 mod lsp;

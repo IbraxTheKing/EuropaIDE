@@ -3,8 +3,11 @@
   "title": "Paramètres du Mod Intelligence (clé « com.europaide.intelligence » de settings.json)",
   "type": "object",
   "properties": {
-    "enabled": { "type": "boolean", "default": false, "description": "Active le Mod (désactivé par défaut : aucune requête n'est faite sans accord)." },
-    "endpoint": { "type": "string", "default": "http://127.0.0.1:8080/v1", "description": "Point d'accès compatible OpenAI (llama.cpp, Ollama : http://127.0.0.1:11434/v1, LM Studio…)." },
+    "enabled": { "type": "boolean", "default": true, "description": "Active le Mod. Sans modèle installé ni point d'accès réglé, il ne fait aucune requête : sa vue propose de télécharger un petit modèle local." },
+    "inlineCompletion": { "type": "boolean", "default": true, "description": "Propositions de l'IA en gris pendant la frappe (Tab pour accepter, Ctrl+→ un mot, Échap pour ignorer)." },
+    "inlineMaxLines": { "type": "integer", "minimum": 1, "maximum": 30, "default": 6, "description": "Lignes au plus dans une proposition." },
+    "commentLanguage": { "type": "string", "default": "français", "description": "Langue des commentaires rédigés par « IA : commenter »." },
+    "endpoint": { "type": "string", "default": "http://127.0.0.1:8080/v1", "description": "Point d'accès compatible OpenAI (llama.cpp, Ollama : http://127.0.0.1:11434/v1, LM Studio…). Réglé, il remplace le modèle téléchargé." },
     "model": { "type": "string", "default": "", "description": "Nom du modèle (requis par Ollama ou les services distants ; ignoré par llama.cpp)." },
     "apiKeyEnv": { "type": "string", "default": "", "description": "Variable d'environnement qui contient la clé d'API (la clé n'est jamais écrite dans settings.json)." },
     "systemPrompt": { "type": "string", "description": "Consigne système envoyée en tête de conversation." },
@@ -13,11 +16,11 @@
     "curlPath": { "type": "string", "default": "curl", "description": "Exécutable curl à utiliser." },
     "server": {
       "type": "object",
-      "description": "Serveur llama.cpp lancé par le Mod (si « model » est réglé) ; endpoint devient alors http://127.0.0.1:<port>/v1.",
+      "description": "Serveur llama.cpp lancé par le Mod au premier besoin, avec le modèle téléchargé depuis la vue Assistant ou « model » (fichier GGUF). llama.cpp est téléchargé s'il n'est ni réglé (« path ») ni dans le PATH.",
       "properties": {
         "path": { "type": "string", "default": "llama-server" },
         "model": { "type": "string", "description": "Fichier GGUF du modèle." },
-        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8080 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8012 },
         "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments supplémentaires (ex. -ngl 99, -c 8192)." }
       }
     }

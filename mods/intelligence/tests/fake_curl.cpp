@@ -1,7 +1,9 @@
 // Faux curl pour les tests : lit la configuration (-K -) sur stdin, la note
 // dans FAKE_CURL_LOG (avec les arguments), et repond selon l'URL :
 //   …/models            liste de modeles
-//   …/chat/completions  reponse en flux SSE (« Bonjour ! »)
+//   …/chat/completions  reponse en flux SSE (« Bonjour ! »), ou JSON si
+//                       "stream": false (documentation)
+//   …/completions       completion par remplissage (« a + b) »)
 //   hote « refused »    code 7 (connexion refusee)
 //   hote « broken »     erreur HTTP (code 22, corps JSON)
 #include <cstdio>
@@ -28,6 +30,14 @@ int main(int argc, char** argv) {
     }
     if (config.find("/models\"") != std::string::npos) {
         std::fputs("{\"object\":\"list\",\"data\":[{\"id\":\"qwen2.5-coder-7b\"}]}", stdout);
+        return 0;
+    }
+    if (config.find("/chat/completions\"") != std::string::npos && config.find("\\\"stream\\\":false") != std::string::npos) {
+        std::fputs("{\"choices\":[{\"message\":{\"content\":\"```\\n/** Additionne a et b. */\\n```\\n@param a premier terme\"}}]}", stdout);
+        return 0;
+    }
+    if (config.find("/completions\"") != std::string::npos && config.find("/chat/") == std::string::npos) {
+        std::fputs("{\"choices\":[{\"text\":\"a + b)\\n\"}]}", stdout);
         return 0;
     }
     if (config.find("/chat/completions\"") != std::string::npos) {
