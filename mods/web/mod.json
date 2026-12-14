@@ -32,7 +32,7 @@
     { "id": "process.spawn", "scope": { "executables": ["node", "curl", "tar", "npm"] }, "reason": "Installer et lancer les serveurs de langage." }
   ],
   "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
-  "activation": ["onLanguage:html", "onLanguage:css", "onLanguage:scss", "onLanguage:less", "onLanguage:json", "onLanguage:jsonc"],
+  "activation": ["onLanguage:html", "onLanguage:css", "onLanguage:scss", "onLanguage:less", "onLanguage:json", "onLanguage:jsonc", "workspaceContains:**/*.html", "workspaceContains:**/*.htm", "workspaceContains:**/*.css", "workspaceContains:**/*.scss", "workspaceContains:**/*.less"],
   "entryPoints": {
     "process": { "executable": "bin/europa-mod-web${exe}" }
   },

@@ -24,6 +24,8 @@ Phase 1 (fondations) en cours. Ce dépôt contient pour l'instant :
 | `mods/git` | Mod Git : modifications, index, commit, branches, pull/push | testé |
 | `mods/docker` | Mod Docker/Podman : conteneurs, images, volumes, Compose, Dockerfile | testé |
 | `mods/web` | Mod HTML/CSS/JSON : serveurs de langage de VS Code (Node.js installé à la demande), grammaires | testé |
+| `mods/typescript` | Mod JavaScript et TypeScript : TypeScript 7 natif (serveur LSP), exécution Node.js, débogage js-debug, scripts npm, grammaires | testé (débogage : non testé) |
+| `mods/node` | Node.js partagé par les Mods web (recherche, téléchargement, npm) | testé |
 | `mods/intelligence` | Mod Intelligence : assistant (llama.cpp local ou point d'accès compatible OpenAI), désactivé par défaut | testé |
 | `shell/` | crate Rust `europa-shell` : fenêtre de l'IDE (NativeUI), liée au Core ; coloration, diagnostics, complétion, formatage | première interface |
 | `external/nativeui` | NativeUI, sous-module git (widgets natifs GTK 4 / WinUI 3 / AppKit) | — |
@@ -140,8 +142,9 @@ Une édition est le Core et une liste de Mods ([`editions/`](editions)) :
 | --- | --- | --- |
 | **EuropaIDE Core** | `core.edition.json` | Git, Docker/Podman, HTML/CSS/JSON, Intelligence |
 | **EuropaIDE Café** | `cafe.edition.json` | ceux de Core (`extends`), plus Java et Kotlin |
+| **EuropaIDE Spider** | `spider.edition.json` | ceux de Core (`extends`), plus JavaScript et TypeScript (toute la pile web) |
 
-`-DEUROPA_EDITION=core` (ou `cafe`) ne construit et n'installe que les Mods
+`-DEUROPA_EDITION=core` (ou `cafe`, `spider`) ne construit et n'installe que les Mods
 de l'édition ; sans cette option (développement), tous les Mods le sont. Les
 presets `*-release` construisent en Release et empaquettent avec CPack :
 
@@ -154,21 +157,21 @@ cpack --preset linux-release
 | Système | Paquets |
 | --- | --- |
 | Windows x64 | `EuropaIDE-<Édition>-<version>-windows-x64.zip` et installateur `.exe` (menu Démarrer, désinstallation) |
-| Linux x64 | `.tar.gz` (lanceur `bin/europaide-<édition>`) et `.deb` (`europaide-core`, `europaide-cafe`) |
+| Linux x64 | `.tar.gz` (lanceur `bin/europaide-<édition>`) et `.deb` (`europaide-core`, `europaide-cafe`, `europaide-spider`) |
 | macOS arm64 | `.dmg` contenant `EuropaIDE <Édition>.app` (non signée : clic droit > Ouvrir la première fois) |
 
-Le workflow **Éditions** (`.github/workflows/editions.yml`) produit ces six
-paquets (deux éditions, trois systèmes) sur chaque push sur `main`, à la
+Le workflow **Éditions** (`.github/workflows/editions.yml`) produit les paquets
+de chaque édition pour les trois systèmes sur chaque push sur `main`, à la
 demande (Actions > Éditions > Run workflow) et sur les pull requests qui
 touchent la construction. Ils sont dans les artefacts du run pendant 14 jours ;
-rien n'est publié. Les deux éditions s'installent côte à côte. Sous Windows,
+rien n'est publié. Les éditions s'installent côte à côte. Sous Windows,
 l'interface demande le Windows App Runtime 2.7 au premier lancement s'il manque.
 
 ## Organisation
 
 ```text
 cmake/          fonctions CMake du projet (europa_add_library, éditions, installation, paquets)
-editions/       éditions (Core, Café) : listes de Mods
+editions/       éditions (Core, Café, Spider) : listes de Mods
 packaging/      fichiers des paquets (Info.plist macOS, .desktop Linux)
 core/           bibliothèques C++ du Core, une par dossier (include/, src/, tests/)
 shell/          interface en Rust (NativeUI), construite par Corrosion

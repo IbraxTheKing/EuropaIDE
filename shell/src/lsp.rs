@@ -233,6 +233,19 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<u32> {
     if t.starts_with(&q) {
         return Some(if text.starts_with(query) { 0 } else { 1 });
     }
+    // Initiales et débuts de mots : « gBN » → getBeanName, « bgc » →
+    // background-color, « str » → to_string.
+    let tc: Vec<char> = text.chars().collect();
+    let boundary = |i: usize| {
+        i == 0 || matches!(tc[i - 1], '_' | '-' | '.' | '$' | ':' | '/') || (tc[i].is_uppercase() && tc[i - 1].is_lowercase()) || (tc[i].is_ascii_digit() && !tc[i - 1].is_ascii_digit())
+    };
+    if acronym_match(&q, &tc, &boundary) {
+        return Some(3);
+    }
+    if let Some(at) = t.find(&q) {
+        let at = t[..at].chars().count();
+        return Some(if boundary(at) { 4 } else { 6 });
+    }
     let mut it = t.chars().enumerate();
     let mut gaps = 0u32;
     let mut last = None;
@@ -251,6 +264,31 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<u32> {
         }
     }
     Some(10 + gaps)
+}
+
+/// Chaque caractère de `q` (en minuscules) commence un mot de `text`, ou
+/// prolonge le précédent (« gebe » → getBean).
+fn acronym_match(q: &str, tc: &[char], boundary: &dyn Fn(usize) -> bool) -> bool {
+    fn go(q: &[char], tc: &[char], i: usize, boundary: &dyn Fn(usize) -> bool, depth: u32) -> bool {
+        let Some((&c, rest)) = q.split_first() else { return true };
+        if depth > 64 {
+            return false;
+        }
+        // Prolonger le mot en cours…
+        if i < tc.len() && tc[i].to_lowercase().eq(std::iter::once(c)) && go(rest, tc, i + 1, boundary, depth + 1) {
+            return true;
+        }
+        // …ou sauter au début d'un mot suivant.
+        (i + 1..tc.len()).filter(|&j| boundary(j) && tc[j].to_lowercase().eq(std::iter::once(c))).any(|j| go(rest, tc, j + 1, boundary, depth + 1))
+    }
+    let q: Vec<char> = q.chars().collect();
+    // Le premier caractère doit commencer le texte ou un mot.
+    (0..tc.len()).filter(|&j| boundary(j) && tc[j].to_lowercase().eq(std::iter::once(q[0]))).any(|j| go(&q[1..], tc, j + 1, boundary, 0))
+}
+
+/// `CompletionList.isIncomplete` : la liste doit être redemandée à la frappe.
+pub fn completion_incomplete(v: &Value) -> bool {
+    v.get("isIncomplete").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// Chemin → URI `file://` (même encodage que l'hôte : `C:\\x` → `file:///C:/x`).
@@ -464,6 +502,11 @@ mod tests {
         assert_eq!(fuzzy_score("Col", "color"), Some(1));
         assert!(fuzzy_score("bgc", "background-color").is_some());
         assert_eq!(fuzzy_score("xyz", "color"), None);
+        assert_eq!(fuzzy_score("gBN", "getBeanName"), Some(3));
+        assert_eq!(fuzzy_score("str", "to_string"), Some(3));
+        assert_eq!(fuzzy_score("ring", "toString"), Some(6));
+        assert!(fuzzy_score("gbn", "getBeanName") < fuzzy_score("gbn", "rgbaNormal"));
+        assert!(completion_incomplete(&serde_json::json!({"isIncomplete": true, "items": []})));
     }
 
     #[test]

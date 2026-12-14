@@ -183,32 +183,59 @@ bool glob_match(std::string_view p, std::string_view s) {
 }
 
 bool workspace_contains(const std::filesystem::path& root, std::string_view pattern) {
-    std::error_code ec;
-    if (!pattern.starts_with("**/")) {
-        if (pattern.find_first_of("*?") == std::string_view::npos) return std::filesystem::exists(root / path_from_utf8(pattern), ec);
-        const auto rel = path_from_utf8(pattern);
-        const auto parent = root / rel.parent_path();
-        const auto name = path_to_utf8(rel.filename());
-        for (const auto& e : std::filesystem::directory_iterator(parent, ec)) {
-            if (glob_match(name, path_to_utf8(e.path().filename()))) return true;
+    return !WorkspaceIndex::scan({root}).find(pattern).empty();
+}
+
+namespace {
+
+const std::set<std::string>& skipped_dirs() {
+    static const std::set<std::string> s{".git", "node_modules", "build", "target", ".cache", "out", ".gradle", ".idea", ".vs", ".venv", "__pycache__", "dist", ".kotlin"};
+    return s;
+}
+
+}  // namespace
+
+WorkspaceIndex WorkspaceIndex::scan(const std::vector<std::filesystem::path>& roots, int max_depth, std::size_t max_entries) {
+    WorkspaceIndex index;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (root.empty() || !std::filesystem::is_directory(root, ec)) continue;
+        auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (index.entries_.size() >= max_entries) {
+                index.truncated_ = true;
+                break;
+            }
+            const auto name = path_to_utf8(it->path().filename());
+            const bool dir = it->is_directory(ec);
+            auto rel = path_to_utf8(it->path().lexically_relative(root));
+            std::replace(rel.begin(), rel.end(), '\\', '/');
+            index.entries_.push_back({std::move(rel), name, dir});
+            if (dir && (it.depth() + 1 >= max_depth || skipped_dirs().contains(name))) it.disable_recursion_pending();
         }
-        return false;
     }
-    const std::string name(pattern.substr(3));
-    constexpr int max_depth = 6;
-    constexpr int max_entries = 20000;
-    int count = 0;
-    auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
-    for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (++count > max_entries) break;
-        const auto filename = path_to_utf8(it->path().filename());
-        if (glob_match(name, filename)) return true;
-        if (it->is_directory(ec)) {
-            static const std::set<std::string> skipped{".git", "node_modules", "build", "target", ".cache", "out"};
-            if (it.depth() >= max_depth || skipped.contains(filename)) it.disable_recursion_pending();
+    return index;
+}
+
+std::string WorkspaceIndex::find(std::string_view pattern) const {
+    if (pattern.starts_with("**/")) {
+        const auto name = pattern.substr(3);
+        // Les dossiers ignores (node_modules…) ne sont pas parcourus.
+        for (const auto& e : entries_) {
+            if (glob_match(name, e.name)) return e.rel;
         }
+        return {};
     }
-    return false;
+    // Chemin relatif a un dossier : joker dans le dernier composant seulement.
+    const auto slash = pattern.rfind('/');
+    const std::string_view parent = slash == std::string_view::npos ? std::string_view() : pattern.substr(0, slash);
+    const std::string_view name = slash == std::string_view::npos ? pattern : pattern.substr(slash + 1);
+    for (const auto& e : entries_) {
+        const auto s = e.rel.rfind('/');
+        const std::string_view eparent = s == std::string::npos ? std::string_view() : std::string_view(e.rel).substr(0, s);
+        if (eparent == parent && glob_match(name, e.name)) return e.rel;
+    }
+    return {};
 }
 
 }  // namespace eu::mods

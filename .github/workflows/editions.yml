@@ -2,6 +2,7 @@
 #
 #   EuropaIDE Core : Core + Mods principaux (Git, Docker/Podman, HTML/CSS/JSON, Intelligence)
 #   EuropaIDE Café : Core + Mods principaux + Java et Kotlin (UML, Maven, Gradle, débogage)
+#   EuropaIDE Spider : Core + Mods principaux + JavaScript et TypeScript (pile web, Node.js, npm)
 #
 #   Windows x64 : .zip et installateur .exe (NSIS)
 #   Linux x64   : .tar.gz et .deb
@@ -55,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        edition: [core, cafe]
+        edition: [core, cafe, spider]
         platform:
           - { name: windows-x64, os: windows-2022, preset: windows-release }
           - { name: linux-x64, os: ubuntu-24.04, preset: linux-release }

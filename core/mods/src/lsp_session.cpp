@@ -73,7 +73,8 @@ Json client_capabilities() {
           {"fileOperations", {{"willRename", true}, {"didRename", true}}},
           {"executeCommand", {{"dynamicRegistration", false}}},
           {"symbol", {{"symbolKind", {{"valueSet", symbol_kinds}}}}},
-          {"didChangeConfiguration", {{"dynamicRegistration", false}}}}},
+          {"didChangeConfiguration", {{"dynamicRegistration", false}}},
+          {"diagnostics", {{"refreshSupport", true}}}}},
         {"window", {{"workDoneProgress", true}, {"showDocument", {{"support", true}}}}},
         {"textDocument",
          {{"synchronization", {{"didSave", true}, {"dynamicRegistration", false}}},
@@ -108,13 +109,16 @@ Json client_capabilities() {
 
 }  // namespace
 
-Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, const std::filesystem::path& root, Callbacks callbacks) {
+Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, const std::vector<std::filesystem::path>& roots, Callbacks callbacks) {
+    const std::filesystem::path root = roots.empty() ? std::filesystem::path() : roots.front();
     auto conn = rpc::ChildConnection::spawn(spec.process);
     if (!conn) return std::unexpected(conn.error());
     std::shared_ptr<LspSession> s(new LspSession(std::move(spec), std::move(*conn)));
+    for (const auto& r : roots) s->folders_.push_back(Json{{"uri", path_to_uri(r)}, {"name", path_to_utf8(r.filename())}});
     s->install_handlers(callbacks);
     std::weak_ptr<LspSession> weak = s;
     auto on_notification = callbacks.on_notification;
+    s->on_notification_ = on_notification;
     s->conn_->peer().on_other_notification([on_notification](std::string_view method, const Json& params) {
         if (on_notification) on_notification(std::string(method), params);
     });
@@ -130,7 +134,11 @@ Expected<std::shared_ptr<LspSession>> LspSession::start(LspServerSpec spec, cons
                 {"clientInfo", {{"name", "EuropaIDE"}}},
                 {"rootUri", root_uri},
                 {"rootPath", path_to_utf8(root)},
-                {"workspaceFolders", Json::array({{{"uri", root_uri}, {"name", path_to_utf8(root.filename())}}})},
+                {"workspaceFolders", [&] {
+                     Json folders = Json::array();
+                     for (const auto& r : roots) folders.push_back(Json{{"uri", path_to_uri(r)}, {"name", path_to_utf8(r.filename())}});
+                     return folders;
+                 }()},
                 {"capabilities", client_capabilities()},
                 {"initializationOptions", s->spec_.initialization_options}};
     auto on_ready = callbacks.on_ready;
@@ -187,7 +195,33 @@ void LspSession::install_handlers(const Callbacks& callbacks) {
         show_document(params);
         return Json{{"success", true}};
     });
-    p.on_request("workspace/workspaceFolders", [](const Json&) -> rpc::Result { return nullptr; });
+    std::weak_ptr<LspSession> weak = weak_from_this();
+    p.on_request("workspace/workspaceFolders", [weak](const Json&) -> rpc::Result {
+        auto self = weak.lock();
+        if (!self) return nullptr;
+        std::lock_guard lock(self->mutex_);
+        return self->folders_;
+    });
+    p.on_request("workspace/diagnostic/refresh", [weak](const Json&) -> rpc::Result {
+        if (auto self = weak.lock()) self->pull_all_diagnostics();
+        return nullptr;
+    });
+}
+
+void LspSession::notify(const std::string& method, Json params) {
+    if (method == "workspace/didChangeWorkspaceFolders") {
+        std::lock_guard lock(mutex_);
+        const auto& ev = params.value("event", Json::object());
+        Json kept = Json::array();
+        for (const auto& f : folders_) {
+            bool gone = false;
+            for (const auto& r : ev.value("removed", Json::array())) gone = gone || r.value("uri", std::string()) == f.value("uri", std::string());
+            if (!gone) kept.push_back(f);
+        }
+        for (const auto& a : ev.value("added", Json::array())) kept.push_back(a);
+        folders_ = std::move(kept);
+    }
+    send_or_queue([this, method, params = std::move(params)]() mutable { conn_->peer().notify(method, std::move(params)); });
 }
 
 bool LspSession::ready() const {
@@ -214,8 +248,13 @@ void LspSession::send_or_queue(std::function<void()> send) {
 
 void LspSession::did_open(const std::filesystem::path& path, const std::string& language, int version, const std::string& text) {
     send_or_queue([this, uri = path_to_uri(path), language, version, text] {
+        {
+            std::lock_guard lock(mutex_);
+            open_uris_.insert(uri);
+        }
         conn_->peer().notify("textDocument/didOpen",
                              Json{{"textDocument", {{"uri", uri}, {"languageId", language}, {"version", version}, {"text", text}}}});
+        pull_diagnostics(uri);
     });
 }
 
@@ -223,19 +262,79 @@ void LspSession::did_change(const std::filesystem::path& path, int version, cons
     send_or_queue([this, uri = path_to_uri(path), version, text] {
         conn_->peer().notify("textDocument/didChange", Json{{"textDocument", {{"uri", uri}, {"version", version}}},
                                                              {"contentChanges", Json::array({{{"text", text}}})}});
+        pull_all_diagnostics(uri);
     });
 }
 
 void LspSession::did_save(const std::filesystem::path& path) {
     send_or_queue([this, uri = path_to_uri(path)] {
         conn_->peer().notify("textDocument/didSave", Json{{"textDocument", {{"uri", uri}}}});
+        pull_all_diagnostics(uri);
     });
 }
 
 void LspSession::did_close(const std::filesystem::path& path) {
     send_or_queue([this, uri = path_to_uri(path)] {
+        {
+            std::lock_guard lock(mutex_);
+            open_uris_.erase(uri);
+            pull_seq_.erase(uri);
+        }
         conn_->peer().notify("textDocument/didClose", Json{{"textDocument", {{"uri", uri}}}});
     });
+}
+
+bool LspSession::pulls_diagnostics() const {
+    std::lock_guard lock(mutex_);
+    return capabilities_.contains("diagnosticProvider") && !capabilities_["diagnosticProvider"].is_null() &&
+           capabilities_["diagnosticProvider"] != false;
+}
+
+void LspSession::pull_diagnostics(const std::string& uri) {
+    if (!pulls_diagnostics() || !on_notification_) return;
+    std::uint64_t seq;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_) return;
+        seq = ++pull_seq_[uri];
+    }
+    std::weak_ptr<LspSession> weak = weak_from_this();
+    conn_->peer().request("textDocument/diagnostic", Json{{"textDocument", {{"uri", uri}}}}, [weak, uri, seq](rpc::Result r) {
+        auto self = weak.lock();
+        if (!self || !r || !r->is_object()) return;
+        {
+            std::lock_guard lock(self->mutex_);
+            // Reponse depassee par une demande plus recente, ou document ferme.
+            auto it = self->pull_seq_.find(uri);
+            if (it == self->pull_seq_.end() || it->second != seq) return;
+        }
+        // « unchanged » : rien a remettre (aucun previousResultId n'est envoye).
+        if (r->value("kind", std::string()) != "full") return;
+        self->on_notification_("textDocument/publishDiagnostics",
+                               Json{{"uri", uri}, {"diagnostics", r->value("items", Json::array())}});
+        // Documents lies (relatedDocuments) : diagnostics complets eux aussi.
+        if (r->contains("relatedDocuments") && (*r)["relatedDocuments"].is_object()) {
+            for (const auto& [other, report] : (*r)["relatedDocuments"].items()) {
+                if (report.value("kind", std::string()) == "full") {
+                    self->on_notification_("textDocument/publishDiagnostics",
+                                           Json{{"uri", other}, {"diagnostics", report.value("items", Json::array())}});
+                }
+            }
+        }
+    });
+}
+
+void LspSession::pull_all_diagnostics(const std::string& first) {
+    if (!pulls_diagnostics()) return;
+    std::vector<std::string> uris;
+    {
+        std::lock_guard lock(mutex_);
+        uris.assign(open_uris_.begin(), open_uris_.end());
+    }
+    if (!first.empty()) pull_diagnostics(first);
+    for (const auto& u : uris) {
+        if (u != first) pull_diagnostics(u);
+    }
 }
 
 void LspSession::request(const std::string& method, Json params, rpc::Peer::ResponseCallback callback) {

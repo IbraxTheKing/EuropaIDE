@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use nativeui::prelude::*;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
-const FONT_SIZE: f32 = 13.0;
 const SCROLLBACK: usize = 5000;
 const PAD: f32 = 6.0;
 
@@ -73,7 +72,8 @@ impl Terminal {
         let canvas = Canvas::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        canvas.set_font(CanvasFont { family: FontFamily::Monospace, size: FONT_SIZE });
+        // Police : règle `Canvas.terminal` de ui/europaide.nuis.
+        canvas.add_class("terminal");
         canvas.set_cursor(CursorShape::Text);
         canvas.capture_shortcuts(CAPTURED);
         root.add_widget(&canvas);
@@ -132,6 +132,14 @@ impl Terminal {
                 me.redraw();
             }
         });
+        // Thème changé ou feuille rechargée : nouvelles couleurs.
+        let w = Rc::downgrade(&me);
+        let conn = nativeui::markup::style_changed().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.redraw();
+            }
+        });
+        me.canvas.own(conn);
         let w = Rc::downgrade(&me);
         me.canvas.key_pressed().connect(move |k| {
             if let Some(me) = w.upgrade() {
@@ -354,8 +362,14 @@ impl Terminal {
                 let _ = at;
                 self.send_raw(b"\x1b[?1;2c");
             }
-            self.parser.borrow_mut().process(&data[start..]);
-            self.redraw();
+            let mut parser = self.parser.borrow_mut();
+            parser.process(&data[start..]);
+            // Nouvelle sortie : toujours montrer la dernière ligne, même si
+            // l'historique était remonté.
+            parser.screen_mut().set_scrollback(0);
+            drop(parser);
+            // Réajuste la taille au passage (redimensionnement manqué).
+            self.fit();
         }
         let exited = self.exited.borrow().load(Ordering::SeqCst);
         if exited && !self.ended.get() && incoming.lock().map(|v| v.is_empty()).unwrap_or(true) {
@@ -375,7 +389,7 @@ impl Terminal {
             return;
         }
         let a = self.appearance.get();
-        let pal = Palette::new(a.dark);
+        let pal = Palette::styled(a.dark, &self.canvas);
         let (w, h) = self.canvas.size();
         let mut ops = vec![DrawOp::Rect { x: 0.0, y: 0.0, width: w, height: h, color: pal.bg }];
         let p = self.parser.borrow();
@@ -384,8 +398,18 @@ impl Terminal {
         let (rows, cols) = (rows.get(), cols.get());
         let (cr, cc) = screen.cursor_position();
         let show_cursor = !screen.hide_cursor() && screen.scrollback() == 0 && !self.ended.get();
-        for r in 0..rows {
-            let y = PAD + r as f32 * m.line_height;
+        // Si le canvas montre moins de lignes que l'écran du terminal (taille
+        // pas encore ajustée, panneau réduit), on garde le bas visible : la
+        // ligne du curseur, ou la dernière ligne non vide.
+        let fits = (((h - 2.0 * PAD) / m.line_height).floor().max(1.0)) as u16;
+        let first = if fits < rows {
+            let last_used = (0..rows).rev().find(|&r| (0..cols).any(|c| screen.cell(r, c).is_some_and(|x| !x.contents().trim().is_empty()))).unwrap_or(0);
+            (cr.max(last_used) + 1).saturating_sub(fits).min(rows - fits)
+        } else {
+            0
+        };
+        for r in first..rows {
+            let y = PAD + (r - first) as f32 * m.line_height;
             // Fonds, puis texte par plages de même style.
             let mut run = String::new();
             let mut run_start = 0u16;
@@ -411,7 +435,7 @@ impl Terminal {
                 }
                 let at_cursor = show_cursor && r == cr && c == cc;
                 if at_cursor {
-                    bg = a.accent;
+                    bg = pal.cursor.unwrap_or(a.accent);
                     fg = pal.bg;
                 }
                 let width = if cell.is_wide() { 2.0 } else { 1.0 };
@@ -444,7 +468,7 @@ impl Terminal {
         }
         drop(p);
         self.canvas.draw(ops);
-        self.canvas.set_caret_rect(PAD + cc as f32 * m.char_width, PAD + cr as f32 * m.line_height, 2.0, m.line_height);
+        self.canvas.set_caret_rect(PAD + cc as f32 * m.char_width, PAD + cr.saturating_sub(first) as f32 * m.line_height, 2.0, m.line_height);
     }
 }
 
@@ -529,16 +553,38 @@ fn shell_command(profile: Option<&Profile>) -> CommandBuilder {
 struct Palette {
     bg: Color,
     fg: Color,
+    /// Couleur du curseur (sinon l'accent).
+    cursor: Option<Color>,
     ansi: [Color; 16],
 }
 
 impl Palette {
+    /// Couleurs du thème (`--terminal-*`, ui/themes/) ; celles qu'il ne
+    /// donne pas restent par défaut.
+    fn styled(dark: bool, w: &impl WidgetExt) -> Self {
+        let mut p = Self::new(dark);
+        if let Some(c) = w.style_color("--terminal-background") {
+            p.bg = c;
+        }
+        if let Some(c) = w.style_color("--terminal-text") {
+            p.fg = c;
+        }
+        p.cursor = w.style_color("--terminal-cursor");
+        for (i, slot) in p.ansi.iter_mut().enumerate() {
+            if let Some(c) = w.style_color(&format!("--terminal-ansi-{i}")) {
+                *slot = c;
+            }
+        }
+        p
+    }
+
     fn new(dark: bool) -> Self {
         let hex = |s: &str| Color::hex(s);
         if dark {
             Self {
                 bg: hex("#1e1f22"),
                 fg: hex("#d4d4d4"),
+                cursor: None,
                 ansi: [
                     hex("#3b3b3b"), hex("#f0645d"), hex("#5fc15f"), hex("#e5c07b"), hex("#5c9ded"), hex("#c678dd"), hex("#4cc2c2"), hex("#d4d4d4"),
                     hex("#7a7a7a"), hex("#ff7b72"), hex("#7ee787"), hex("#f2d58b"), hex("#79b8ff"), hex("#d2a8ff"), hex("#76e3ea"), hex("#ffffff"),
@@ -548,6 +594,7 @@ impl Palette {
             Self {
                 bg: hex("#ffffff"),
                 fg: hex("#1f2328"),
+                cursor: None,
                 ansi: [
                     hex("#1f2328"), hex("#c4302b"), hex("#1a7f37"), hex("#9a6700"), hex("#0a5bd6"), hex("#8250df"), hex("#1b7c83"), hex("#6e7781"),
                     hex("#57606a"), hex("#e5534b"), hex("#2da44e"), hex("#bf8700"), hex("#218bff"), hex("#a475f9"), hex("#3192aa"), hex("#8c959f"),

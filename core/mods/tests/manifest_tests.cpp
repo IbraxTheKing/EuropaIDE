@@ -88,4 +88,16 @@ TEST_CASE("glob_match et workspace_contains", "[mods]") {
     CHECK_FALSE(workspace_contains(root, "**/Dockerfile"));  // node_modules ignore
     CHECK(workspace_contains(root, "src/*"));
     CHECK_FALSE(workspace_contains(root, "*.css"));
+
+    // Plusieurs dossiers, un seul parcours ; chemin trouve rendu pour
+    // expliquer l'activation.
+    const auto other = temp_dir("europa-mods-ws2");
+    write(other / "app" / "pom.xml", "");
+    const auto index = WorkspaceIndex::scan({root, other});
+    CHECK(index.find("**/pom.xml") == "app/pom.xml");
+    CHECK(index.find("src/web/*.html") == "src/web/index.html");
+    CHECK(index.find(".git") == ".git");
+    CHECK(index.find("**/Dockerfile").empty());
+    CHECK(index.find("pom.xml").empty());
+    CHECK_FALSE(index.truncated());
 }

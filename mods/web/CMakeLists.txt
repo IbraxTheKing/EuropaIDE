@@ -1,14 +1,14 @@
 # Mod HTML, CSS et JSON (com.europaide.web)
 add_library(europa_mod_web_setup STATIC src/web_setup.cpp)
 target_include_directories(europa_mod_web_setup PUBLIC src)
-target_link_libraries(europa_mod_web_setup PUBLIC europa::base europa::process)
+target_link_libraries(europa_mod_web_setup PUBLIC europa::base)
 target_compile_features(europa_mod_web_setup PUBLIC cxx_std_23)
 europa_apply_warnings(europa_mod_web_setup)
 
 europa_add_mod(europa-mod-web
   ID      com.europaide.web
   SOURCES src/main.cpp
-  LIBS    europa_mod_web_setup europa::process)
+  LIBS    europa_mod_web_setup europa_mod_node)
 
 # Schemas des manifestes, pour valider mod.json et *.edition.json dans l'IDE.
 add_custom_command(TARGET europa-mod-web POST_BUILD

@@ -51,6 +51,28 @@ struct Palette {
 }
 
 impl Palette {
+    /// Couleurs du thème (`--uml-*`, ui/themes/) ; celles qu'il ne donne pas
+    /// restent par défaut.
+    fn styled(a: CanvasAppearance, w: &impl WidgetExt) -> Self {
+        let mut p = Self::new(a);
+        for (field, name) in [
+            (&mut p.background, "--uml-background"),
+            (&mut p.grid, "--uml-grid"),
+            (&mut p.box_fill, "--uml-box"),
+            (&mut p.header, "--uml-header"),
+            (&mut p.border, "--uml-border"),
+            (&mut p.text, "--uml-text"),
+            (&mut p.dim, "--uml-dim"),
+            (&mut p.line, "--uml-line"),
+            (&mut p.shadow, "--uml-shadow"),
+        ] {
+            if let Some(c) = w.style_color(name) {
+                *field = c;
+            }
+        }
+        p
+    }
+
     fn new(a: CanvasAppearance) -> Self {
         if a.dark {
             Self {
@@ -190,9 +212,10 @@ impl DiagramView {
         let bar = HBoxLayout::with_spacing(4);
         bar.set_contents_margins(8, 4, 8, 4);
         let canvas = Canvas::new();
+        canvas.add_class("uml");
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        canvas.set_font(CanvasFont { family: FontFamily::Monospace, size: FONT_SIZE });
+        canvas.set_font(CanvasFont { family: FontFamily::Named("JetBrains Mono".into()), size: FONT_SIZE });
         let relation_kind = ComboBox::new(&RELATION_KINDS.iter().map(|(_, l)| *l).collect::<Vec<_>>());
         relation_kind.set_current_index(Some(0));
         let link_button = PushButton::new("Relier");
@@ -288,10 +311,20 @@ impl DiagramView {
         let w = Rc::downgrade(self);
         c.appearance_changed().connect(move |a| {
             if let Some(me) = w.upgrade() {
-                me.st.borrow_mut().palette = Palette::new(*a);
+                me.st.borrow_mut().palette = Palette::styled(*a, &me.canvas);
                 me.redraw();
             }
         });
+        // Thème changé ou feuille rechargée : nouvelles couleurs (--uml-*).
+        let w = Rc::downgrade(self);
+        let conn = nativeui::markup::style_changed().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                let a = me.canvas.appearance();
+                me.st.borrow_mut().palette = Palette::styled(a, &me.canvas);
+                me.redraw();
+            }
+        });
+        c.own(conn);
         let w = Rc::downgrade(self);
         c.pointer().connect(move |p| {
             if let Some(me) = w.upgrade() {
@@ -742,12 +775,14 @@ impl DiagramView {
                     _ => {}
                 }
             }
-            PointerPhase::Up => {
+            // Geste interrompu (capture perdue) : comme un relâchement.
+            PointerPhase::Up | PointerPhase::Cancel => {
                 let drag = std::mem::replace(&mut self.st.borrow_mut().drag, Drag::None);
                 if let Drag::Class { moved: true, .. } = drag {
                     self.changed();
                 }
             }
+            PointerPhase::Enter | PointerPhase::Leave => {}
         }
     }
 

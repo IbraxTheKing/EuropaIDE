@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Barre latérale : titre de la vue (avec les actions de l'explorateur à
+  droite, comme VS Code ou Xcode) au-dessus d'une page par vue. L'ordre des
+  pages suit celui des boutons de la barre d'activité (shell/src/ui/sidebar.rs) ;
+  les vues des Mods ajoutent leurs pages ensuite.
+-->
+<VBox id="sidebar">
+  <HBox id="sidebar-header">
+    <Label id="sidebar-title"/>
+    <HBox id="explorer-tools"/>
+  </HBox>
+  <Stack id="sidebar-pages">
+    <!-- Explorateur -->
+    <ScrollArea id="explorer-scroll">
+      <List id="explorer"/>
+    </ScrollArea>
+    <!-- Recherche -->
+    <VBox id="search-page" class="side-page">
+      <SearchField id="search-query" placeholder="Rechercher dans les fichiers"/>
+      <Label id="search-summary" class="dim"/>
+      <ScrollArea class="fill">
+        <List id="search-results"/>
+      </ScrollArea>
+    </VBox>
+    <!-- Contrôle de code source : vues des Mods (Git), sinon la branche. -->
+    <ScrollArea id="scm-scroll">
+      <VBox id="scm">
+        <VBox id="scm-placeholder" class="side-page">
+          <HBox id="scm-branch-row">
+            <Icon icon="branch"/>
+            <Label id="scm-branch"/>
+          </HBox>
+          <Label class="note">Le Mod Git (com.europaide.git) n'est pas chargé : les modifications et les commits apparaîtront ici.</Label>
+        </VBox>
+      </VBox>
+    </ScrollArea>
+    <!-- Exécution et débogage : rempli par shell/src/ui/run_targets.rs. -->
+    <VBox id="run-page" class="side-page"/>
+    <!-- Mods trouvés par l'hôte, avec leur état. -->
+    <VBox id="mods-page" class="side-page">
+      <ScrollArea class="fill">
+        <List id="mods-list"/>
+      </ScrollArea>
+      <Label id="mod-detail" class="note">Aucun Mod trouvé. Ils sont cherchés dans le dossier mods/ à côté d'EuropaIDE (ou EUROPA_MODS_DIR).</Label>
+      <Button id="mod-toggle" visible="false">Désactiver</Button>
+    </VBox>
+  </Stack>
+</VBox>
