@@ -12,6 +12,9 @@ install(FILES ${CMAKE_BINARY_DIR}/mods/edition.json DESTINATION ${EUROPA_INSTALL
 
 if(TARGET europa-shell)
   install(PROGRAMS $<TARGET_FILE:europa-shell> DESTINATION ${EUROPA_INSTALL_BINDIR})
+  # Polices communes a tous les OS (Inter, JetBrains Mono, licence OFL) :
+  # a cote de l'executable (WinUI les charge par ms-appx:///fonts/...).
+  install(DIRECTORY ${PROJECT_SOURCE_DIR}/shell/fonts/ DESTINATION ${EUROPA_INSTALL_BINDIR}/fonts)
   if(WIN32)
     # Copiee a cote de l'exe par cmake/EuropaCopyWinAppSdkBootstrap.cmake.
     install(FILES $<TARGET_FILE_DIR:europa-shell>/Microsoft.WindowsAppRuntime.Bootstrap.dll

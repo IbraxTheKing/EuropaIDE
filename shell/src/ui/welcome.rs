@@ -48,9 +48,13 @@ const SHORTCUTS: [(&str, &str); 8] = [
 
 impl Welcome {
     pub fn new() -> Rc<Self> {
+        // Page entière (fond du thème, `#welcome`), contenu centré.
+        let page = VBoxLayout::new();
+        page.set_object_name("welcome");
         let root = VBoxLayout::with_spacing(28);
         root.set_alignment(Align::Center, Align::Center);
         root.set_contents_margins(40, 32, 40, 32);
+        page.add_widget(&root);
 
         // En-tête.
         let head = HBoxLayout::with_spacing(16);
@@ -96,7 +100,7 @@ impl Welcome {
         keys.add_widget(&grid);
         root.add_widget(&keys);
 
-        let me = Rc::new(Self { root, recent, command });
+        let me = Rc::new(Self { root: page, recent, command });
         me.set_recent(&[]);
         me
     }

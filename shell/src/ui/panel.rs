@@ -1,4 +1,5 @@
-//! Panneau du bas : Problèmes, Sortie, Terminal, Références, Débogage.
+//! Panneau du bas : Terminal, Sortie, Références et Débogage à gauche,
+//! Problèmes à droite (toujours visibles).
 //!
 //! Des vues fixes, pas des documents : un sélecteur segmenté (boutons liés
 //! GNOME, `SelectorBar` WinUI, `NSSegmentedControl` comme la zone de
@@ -10,16 +11,16 @@ use std::rc::Rc;
 
 use nativeui::prelude::*;
 
-const PROBLEMS: usize = 0;
+pub const TERMINAL: usize = 0;
 const OUTPUT: usize = 1;
-pub const TERMINAL: usize = 2;
-const RESULTS: usize = 3;
-const DEBUG: usize = 4;
+const RESULTS: usize = 2;
+const DEBUG: usize = 3;
 /// Lignes gardées dans la sortie.
 const MAX_LINES: usize = 500;
 
 pub struct Panel {
-    pub root: VBoxLayout,
+    pub root: Splitter,
+    problems_count: Label,
     switcher: SegmentedControl,
     pages: StackedWidget,
     output: Label,
@@ -68,7 +69,8 @@ impl Panel {
     /// Panneau décrit dans ui/panel.nuiv.
     pub fn new() -> Self {
         let view = nativeui::View::from_source(nativeui::include_ui!("ui/panel.nuiv")).expect("ui/panel.nuiv");
-        let root: VBoxLayout = view.get("panel");
+        let root: Splitter = view.get("panel");
+        let problems_count: Label = view.get("problems-count");
         let switcher: SegmentedControl = view.get("panel-switcher");
         let pages: StackedWidget = view.get("panel-pages");
         let output: Label = view.get("output");
@@ -80,6 +82,7 @@ impl Panel {
         let terminal: VBoxLayout = view.get("terminal-page");
         let p = Self {
             root,
+            problems_count,
             switcher,
             pages,
             output,
@@ -190,6 +193,12 @@ impl Panel {
             .collect();
         *self.problems.borrow_mut() = problems.iter().map(|p| (p.path.clone(), p.line, p.character)).collect();
         self.problems_list.set_items(items);
+        let errors = problems.iter().filter(|p| p.severity == crate::lsp::Severity::Error).count();
+        self.problems_count.set_text(match (problems.len(), errors) {
+            (0, _) => String::new(),
+            (n, 0) => format!("{n}"),
+            (n, e) => format!("{n} · {e} erreur{}", if e > 1 { "s" } else { "" }),
+        });
         self.problems_empty.set_visible(problems.is_empty());
         self.problems_list.set_visible(!problems.is_empty());
     }
@@ -199,9 +208,9 @@ impl Panel {
         self.problems.borrow().len()
     }
 
+    /// Les problèmes sont toujours visibles à droite du panneau.
     pub fn show_problems(&self) {
-        self.switcher.set_current_index(Some(PROBLEMS));
-        self.pages.set_current_index(PROBLEMS);
+        self.set_visible(true);
     }
 
     pub fn log(&self, line: &str) {

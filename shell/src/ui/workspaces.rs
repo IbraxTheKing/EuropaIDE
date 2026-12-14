@@ -29,6 +29,7 @@ impl Workbench {
         };
         self.window.set_subtitle(&subtitle);
         self.sidebar.set_workspace_name(&name);
+        self.status.project.set_text(name);
     }
 
     /// Les dossiers ont changé : explorateur, Mods (nouveau parcours) et
