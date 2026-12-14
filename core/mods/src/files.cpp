@@ -81,7 +81,9 @@ struct FileWatcher::State {
                 const auto rel = relative_slash(entry.path(), root);
                 for (const auto& [id, patterns] : s) {
                     if (!matches(patterns, rel)) continue;
-                    Stamp st{entry.last_write_time(e2), entry.file_size(e2)};
+                    // Pas les valeurs en cache de l'entree : sous Windows, celles du
+                    // dossier sont mises a jour en differe (taille 0 juste apres une ecriture).
+                    Stamp st{std::filesystem::last_write_time(entry.path(), e2), std::filesystem::file_size(entry.path(), e2)};
                     fresh[id][path_to_utf8(entry.path())] = st;
                 }
             }
