@@ -65,57 +65,19 @@ pub struct Problem {
 }
 
 impl Panel {
+    /// Panneau décrit dans ui/panel.nuiv.
     pub fn new() -> Self {
-        let root = VBoxLayout::with_spacing(0);
-        root.set_minimum_size(-1, 80);
-        let switcher = SegmentedControl::new(&["Problèmes", "Sortie", "Terminal", "Références", "Débogage"]);
-        let bar = HBoxLayout::new();
-        bar.set_contents_margins(8, 4, 8, 4);
-        bar.add_widget(&switcher);
-        bar.add_stretch();
-        root.add_widget(&bar);
-        root.add_widget(&Separator::new());
-        let pages = StackedWidget::new();
-        pages.set_vexpand(true);
-        root.add_widget(&pages);
-
-        let problems_empty = page(&[
-            Label::new("Aucun problème détecté dans les fichiers ouverts."),
-            dim("Les diagnostics viennent des serveurs de langage (LSP) lancés par les Mods."),
-        ]);
-        let problems_list = ListWidget::new();
-        problems_list.set_vexpand(true);
-        problems_list.set_visible(false);
-        let problems = VBoxLayout::with_spacing(0);
-        problems.add_widget(&problems_empty);
-        problems.add_widget(&problems_list);
-        let output = Label::styled("", TextStyle::Monospace);
-        output.set_word_wrap(true);
-        output.set_alignment(Align::Start, Align::Start);
-        let out_scroll = ScrollArea::new();
-        let out_box = VBoxLayout::new();
-        out_box.set_contents_margins(12, 8, 12, 8);
-        out_box.add_widget(&output);
-        out_scroll.set_widget(&out_box);
-        // Sortie : la dernière ligne reste visible tant qu'on n'a pas remonté.
-        out_scroll.set_follow_end(true);
-        let terminal = VBoxLayout::with_spacing(0);
-
-        let results_title = Label::styled("", TextStyle::Caption);
-        results_title.set_tone(Tone::Dim);
-        results_title.set_contents_margins(12, 6, 12, 2);
-        let results_list = ListWidget::new();
-        results_list.set_vexpand(true);
-        let results_page = VBoxLayout::with_spacing(0);
-        results_page.add_widget(&results_title);
-        results_page.add_widget(&results_list);
-        let debug_page = VBoxLayout::with_spacing(0);
-
-        pages.add_widget(&problems);
-        pages.add_widget(&out_scroll);
-        pages.add_widget(&terminal);
-        pages.add_widget(&results_page);
-        pages.add_widget(&debug_page);
+        let view = nativeui::View::from_source(nativeui::include_ui!("ui/panel.nuiv")).expect("ui/panel.nuiv");
+        let root: VBoxLayout = view.get("panel");
+        let switcher: SegmentedControl = view.get("panel-switcher");
+        let pages: StackedWidget = view.get("panel-pages");
+        let output: Label = view.get("output");
+        let problems_empty: VBoxLayout = view.get("problems-empty");
+        let problems_list: ListWidget = view.get("problems-list");
+        let results_title: Label = view.get("results-title");
+        let results_list: ListWidget = view.get("results-list");
+        let debug_page: VBoxLayout = view.get("debug-page");
+        let terminal: VBoxLayout = view.get("terminal-page");
         let p = Self {
             root,
             switcher,
@@ -273,19 +235,4 @@ impl Panel {
     }
 }
 
-fn page(labels: &[Label]) -> VBoxLayout {
-    let b = VBoxLayout::with_spacing(6);
-    b.set_contents_margins(12, 10, 12, 10);
-    for l in labels {
-        l.set_word_wrap(true);
-        b.add_widget(l);
-    }
-    b.add_stretch();
-    b
-}
 
-fn dim(t: &str) -> Label {
-    let l = Label::new(t);
-    l.set_tone(Tone::Dim);
-    l
-}

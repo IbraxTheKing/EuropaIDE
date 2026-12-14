@@ -1,0 +1,153 @@
+// Apparence d'EuropaIDE (feuille de style NativeUI).
+//
+// Un style ne dessine rien : il règle les propriétés natives que chaque OS
+// applique à ses propres contrôles (marges, espacements, typographie et tons
+// du système…). Densité compacte, à la manière des IDE JetBrains.
+//
+// Surcharger : créez theme.nuis dans le dossier de configuration
+// (~/.config/europaide, %APPDATA%\EuropaIDE, ~/Library/Application Support/EuropaIDE) ;
+// il s'applique après celui-ci et se recharge dès qu'il est enregistré.
+// Documentation du langage : external/nativeui/docs/vues-et-styles.md.
+
+// ── Fenêtre ──────────────────────────────────────────────────────────────
+
+#workbench, #main-row { spacing: 0; }
+#main-row { v-expand: true; }
+#side-split, #panel-split { expand: both; }
+
+// ── Barre d'activité (boutons créés par le code, classe .activity) ───────
+
+#activity-bar { spacing: 2; margin: 6 2 6 4; align: center start; }
+.activity { button-style: flat; }
+
+// ── Barre latérale ───────────────────────────────────────────────────────
+
+#sidebar { spacing: 0; min-width: 180; }
+#sidebar-header { spacing: 2; margin: 6 6 2 12; }
+#sidebar-title { text-style: caption; tone: dim; h-expand: true; }
+#explorer-tools { spacing: 0; }
+.explorer-tool { button-style: flat; }
+#sidebar-pages { v-expand: true; }
+#explorer { compact: true; }
+#explorer-scroll, #scm-scroll, .fill { v-expand: true; }
+.side-page { spacing: 8; margin: 4 10 8 10; }
+#run-page { spacing: 6; }
+#scm { spacing: 4; }
+#scm-placeholder { margin: 4 12 8 12; }
+#mods-page { margin: 4 12 8 12; }
+#scm-branch-row { spacing: 6; }
+#scm-branch-row Icon { icon-size: 16; }
+#search-summary { text-style: caption; }
+.note { wrap: true; tone: dim; }
+.view-heading { text-style: caption; tone: dim; margin: 8 10 0 10; }
+
+// ── Panneau du bas ───────────────────────────────────────────────────────
+
+#panel { spacing: 0; min-height: 80; }
+#panel-bar { margin: 4 8; }
+#panel-pages { v-expand: true; }
+#problems-page, #terminal-page, #results-page, #debug-page { spacing: 0; }
+.empty-page { spacing: 6; margin: 10 12; }
+.empty-page Label { wrap: true; }
+#problems-list, #results-list { v-expand: true; }
+#output-box { margin: 8 12; }
+#output { text-style: monospace; wrap: true; align: start; }
+#output-scroll { follow-end: true; }
+#results-title { text-style: caption; tone: dim; margin: 6 12 2 12; }
+
+// ── Barre d'état ─────────────────────────────────────────────────────────
+
+#status-bar { spacing: 12; margin: 0 8; }
+#status-bar Label, #status-bar Icon, #status-bar Box, #run-target { align: start center; }
+#status-bar Label { text-style: caption; }
+#branch-box { spacing: 6; }
+#branch-box Icon { icon-size: 14; }
+#mod-items { spacing: 4; }
+#run-target, .status-item { button-style: flat; compact: true; }
+
+// ── Commun ───────────────────────────────────────────────────────────────
+
+.dim { tone: dim; }
+
+// ── Éditeur de code (dessiné par EuropaIDE sur un Canvas natif) ──────────
+// Police et couleurs lues par shell/src/ui/code_editor.rs (--editor-*).
+
+Canvas.code-editor { font: monospace 14; }
+Canvas.terminal { font: monospace 13; }
+
+@scheme light {
+    Canvas.code-editor {
+        --editor-background: #ffffff;
+        --editor-text: #1f1f1f;
+        --editor-gutter-text: #8c8c8c;
+        --editor-gutter-current: #1f1f1f;
+        --editor-run: #3a8f2c;
+        --editor-current-line: rgba(0, 0, 0, 10);
+        --editor-selection: alpha(accent, 70);
+        --editor-selection-inactive: rgba(0, 0, 0, 25);
+        --editor-caret: #1f1f1f;
+        --editor-scrollbar: rgba(0, 0, 0, 45);
+        --editor-indent-guide: rgba(0, 0, 0, 20);
+        --editor-error: #e51400;
+        --editor-warning: #bf8803;
+        --editor-info: #1a85ff;
+        --editor-popup: #f8f8f8;
+        --editor-popup-border: #c8c8c8;
+        --editor-popup-selected: alpha(accent, 70);
+        --editor-dim: #6e7781;
+        --editor-occurrence: rgba(0, 0, 0, 18);
+        --editor-brace: rgba(40, 110, 230, 55);
+        // Coloration syntaxique.
+        --syntax-comment: #008000;
+        --syntax-string: #a31515;
+        --syntax-number: #098658;
+        --syntax-keyword: #af00db;
+        --syntax-constant: #0000ff;
+        --syntax-tag: #800000;
+        --syntax-attribute: #e50000;
+        --syntax-property: #0451a5;
+        --syntax-type: #267f99;
+        --syntax-function: #795e26;
+        --syntax-variable: #001080;
+        --syntax-operator: #000000;
+        --syntax-punctuation: #6e7781;
+    }
+}
+
+@scheme dark {
+    Canvas.code-editor {
+        --editor-background: #1e1e1e;
+        --editor-text: #d4d4d4;
+        --editor-gutter-text: #6e7681;
+        --editor-gutter-current: #cccccc;
+        --editor-run: #57a64a;
+        --editor-current-line: rgba(255, 255, 255, 10);
+        --editor-selection: alpha(accent, 90);
+        --editor-selection-inactive: rgba(255, 255, 255, 30);
+        --editor-caret: #e8e8e8;
+        --editor-scrollbar: rgba(255, 255, 255, 40);
+        --editor-indent-guide: rgba(255, 255, 255, 18);
+        --editor-error: #f14c4c;
+        --editor-warning: #cca700;
+        --editor-info: #3794ff;
+        --editor-popup: #252526;
+        --editor-popup-border: #454545;
+        --editor-popup-selected: alpha(accent, 110);
+        --editor-dim: #8b949e;
+        --editor-occurrence: rgba(255, 255, 255, 22);
+        --editor-brace: rgba(90, 160, 255, 70);
+        --syntax-comment: #6a9955;
+        --syntax-string: #ce9178;
+        --syntax-number: #b5cea8;
+        --syntax-keyword: #c586c0;
+        --syntax-constant: #569cd6;
+        --syntax-tag: #569cd6;
+        --syntax-attribute: #9cdcfe;
+        --syntax-property: #9cdcfe;
+        --syntax-type: #d7ba7d;
+        --syntax-function: #dcdcaa;
+        --syntax-variable: #9cdcfe;
+        --syntax-operator: #d4d4d4;
+        --syntax-punctuation: #808080;
+    }
+}

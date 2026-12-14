@@ -63,6 +63,7 @@ fn main() -> ExitCode {
     let root = spec.folders[0].clone();
 
     let app = nativeui::Application::new("org.europaide.EuropaIDE");
+    ui::install_styles();
     let workbench = ui::Workbench::with_workspace(spec, core_version);
     for f in paths {
         let f = if f.is_absolute() { f } else { root.join(f) };

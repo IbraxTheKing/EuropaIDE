@@ -57,9 +57,21 @@ pub use code_editor::EditCommand;
 pub use files::FileTemplate;
 pub use sidebar::{Sidebar, View};
 
-/// Largeur de la barre latérale et hauteur du panneau du bas, par défaut.
-const SIDEBAR_WIDTH: i32 = 280;
-const PANEL_HEIGHT: i32 = 200;
+/// Charge l'apparence d'EuropaIDE : ui/europaide.nuis (embarqué), puis
+/// `theme.nuis` du dossier de configuration de l'utilisateur, s'il existe,
+/// rechargé dès qu'il est enregistré. Avec `NATIVEUI_HOT_RELOAD=1`, les
+/// fichiers .nuiv et .nuis du dépôt sont relus et surveillés.
+pub fn install_styles() {
+    if let Err(e) = nativeui::markup::load_style("europaide", nativeui::include_ui!("ui/europaide.nuis")) {
+        eprintln!("Style : {e}");
+    }
+    if let Some(theme) = recent::config_dir().map(|d| d.join("theme.nuis")).filter(|p| p.is_file()) {
+        match nativeui::markup::load_style_file("user", &theme) {
+            Ok(()) => eprintln!("Thème : {}", theme.display()),
+            Err(e) => eprintln!("Thème : {e}"),
+        }
+    }
+}
 
 pub struct Workbench {
     pub window: MainWindow,
@@ -69,6 +81,9 @@ pub struct Workbench {
     pub(crate) status: StatusBar,
     side_split: Splitter,
     panel_split: Splitter,
+    /// Vue de la fenêtre (ui/workbench.nuiv).
+    #[allow(dead_code)]
+    view: nativeui::View,
     side_width: Cell<i32>,
     panel_height: Cell<i32>,
     actions: RefCell<Vec<Action>>,
@@ -135,36 +150,19 @@ impl Workbench {
         let editors = Editors::new();
         let panel = Rc::new(Panel::new());
         panel.wire();
-        let status = StatusBar::new();
 
-        // Éditeurs au-dessus du panneau du bas (qui garde sa hauteur).
-        let panel_split = Splitter::new(Orientation::Vertical);
-        panel_split.set_start(&editors.tabs);
-        panel_split.set_end(&panel.root);
-        panel_split.set_keep(SplitPane::End);
-        panel_split.set_position(PANEL_HEIGHT);
-        panel_split.set_vexpand(true);
-        panel_split.set_hexpand(true);
-
-        // Barre latérale à gauche (qui garde sa largeur).
-        let side_split = Splitter::new(Orientation::Horizontal);
-        side_split.set_start(&sidebar.root);
-        side_split.set_end(&panel_split);
-        side_split.set_keep(SplitPane::Start);
-        side_split.set_position(SIDEBAR_WIDTH);
-        side_split.set_vexpand(true);
-        side_split.set_hexpand(true);
-
-        // Barre d'activité verticale à gauche, toujours visible.
-        let main_row = HBoxLayout::with_spacing(0);
-        main_row.add_widget(&sidebar.bar);
-        main_row.add_widget(&side_split);
-        main_row.set_vexpand(true);
-        let root = VBoxLayout::with_spacing(0);
-        root.add_widget(&main_row);
-        root.add_widget(&Separator::new());
-        root.add_widget(&status.root);
-        window.set_central_widget(&root);
+        // Disposition : ui/workbench.nuiv ; apparence : ui/europaide.nuis.
+        let view = nativeui::View::from_source(nativeui::include_ui!("ui/workbench.nuiv")).expect("ui/workbench.nuiv");
+        view.fill("activity-bar", &sidebar.bar);
+        view.fill("sidebar", &sidebar.root);
+        view.fill("editors", &editors.tabs);
+        view.fill("panel", &panel.root);
+        let side_split: Splitter = view.get("side-split");
+        let panel_split: Splitter = view.get("panel-split");
+        // Tailles par défaut : attribut position de la vue.
+        let (side_width, panel_height) = (side_split.position(), panel_split.position());
+        let status = StatusBar::new(&view);
+        window.set_central_widget(&view);
 
         let wb = Rc::new(Self {
             window,
@@ -174,8 +172,9 @@ impl Workbench {
             status,
             side_split,
             panel_split,
-            side_width: Cell::new(SIDEBAR_WIDTH),
-            panel_height: Cell::new(PANEL_HEIGHT),
+            view,
+            side_width: Cell::new(side_width),
+            panel_height: Cell::new(panel_height),
             actions: RefCell::new(Vec::new()),
             base_menus: RefCell::new(Vec::new()),
             core_version,
@@ -208,10 +207,11 @@ impl Workbench {
         wb.refresh_workspace_title();
         wb.editors.set_root(&wb.sidebar.root(), &recent_others(&wb.current_location()));
         wb.connect();
+        // Boutons de la vue qui portent action="…" (fichier lancé par F5).
         let me = Rc::downgrade(&wb);
-        wb.status.run_target.clicked().connect(move |_| {
+        wb.view.action_triggered().connect(move |action| {
             if let Some(me) = me.upgrade() {
-                me.trigger_action("run.choose_target");
+                me.trigger_action(action);
             }
         });
         wb.wire_files();
@@ -997,7 +997,6 @@ fn recent_others(root: &Path) -> Vec<PathBuf> {
 
 /// Barre d'état : branche, message, langage, encodage, fin de ligne, Core.
 pub struct StatusBar {
-    root: HBoxLayout,
     branch_box: HBoxLayout,
     branch: Label,
     /// Éléments posés par les Mods (branche Git, conteneurs…), par id.
@@ -1022,58 +1021,21 @@ pub struct DocInfo {
 }
 
 impl StatusBar {
-    fn new() -> Self {
-        let root = HBoxLayout::with_spacing(12);
-        root.set_contents_margins(8, 0, 8, 0);
-        let branch_icon = Icon::sized(StandardIcon::Branch, 14);
-        let branch = Label::styled("", TextStyle::Caption);
-        let message = Label::styled("", TextStyle::Caption);
-        message.set_tone(Tone::Dim);
-        let position = Label::styled("", TextStyle::Caption);
-        let language = Label::styled("", TextStyle::Caption);
-        let encoding = Label::styled("UTF-8", TextStyle::Caption);
-        let eol = Label::styled("", TextStyle::Caption);
-        let core = Label::styled("", TextStyle::Caption);
-        core.set_tone(Tone::Dim);
-        let left = HBoxLayout::with_spacing(6);
-        left.add_widget(&branch_icon);
-        left.add_widget(&branch);
-        let mod_box = HBoxLayout::with_spacing(4);
-        let run_target = PushButton::new("");
-        run_target.set_icon(StandardIcon::Play);
-        run_target.set_style(ButtonStyle::Flat);
-        run_target.set_compact(true);
-        run_target.set_tool_tip("Fichier exécuté par F5 et Ctrl+F5 (cliquer pour en choisir un autre)");
-        run_target.set_visible(false);
-        run_target.set_alignment(Align::Start, Align::Center);
-        // Tout est centré verticalement sur une même ligne de base.
-        for w in [&branch_icon as &dyn Widget, &branch, &message, &position, &language, &encoding, &eol, &core] {
-            w.set_alignment(Align::Start, Align::Center);
-        }
-        left.set_alignment(Align::Start, Align::Center);
-        mod_box.set_alignment(Align::Start, Align::Center);
-        root.add_widget(&left);
-        root.add_widget(&mod_box);
-        root.add_widget(&run_target);
-        root.add_widget(&message);
-        root.add_stretch();
-        for l in [&position, &language, &encoding, &eol, &core] {
-            root.add_widget(l);
-        }
+    /// Barre d'état décrite dans ui/workbench.nuiv (`#status-bar`).
+    fn new(view: &nativeui::View) -> Self {
         Self {
-            root,
-            branch_box: left,
-            branch,
-            mod_box,
+            branch_box: view.get("branch-box"),
+            branch: view.get("branch"),
+            mod_box: view.get("mod-items"),
             mod_items: RefCell::new(Vec::new()),
-            message,
-            position,
-            language,
-            encoding,
-            eol,
-            core,
+            message: view.get("message"),
+            position: view.get("position"),
+            language: view.get("language"),
+            encoding: view.get("encoding"),
+            eol: view.get("eol"),
+            core: view.get("core"),
             mod_commands: RefCell::new(HashMap::new()),
-            run_target,
+            run_target: view.get("run-target"),
         }
     }
 
@@ -1114,9 +1076,7 @@ impl StatusBar {
             Some(i) => items[i].1.clone(),
             None => {
                 let b = PushButton::new("");
-                b.set_style(ButtonStyle::Flat);
-                b.set_compact(true);
-                b.set_alignment(Align::Start, Align::Center);
+                b.add_class("status-item");
                 self.mod_box.add_widget(&b);
                 let me = Rc::downgrade(wb);
                 let item_id = id.clone();
@@ -1187,6 +1147,18 @@ mod tests {
     use super::*;
     use crate::testutil::{headless_app, TempDir};
     use nativeui_platform::{Mutation, Prop, UiEvent};
+
+    #[test]
+    fn style_sheets_are_valid() {
+        for (name, text) in [
+            ("europaide.nuis", include_str!("../../ui/europaide.nuis")),
+            ("theme-exemple.nuis", include_str!("../../ui/theme-exemple.nuis")),
+        ] {
+            if let Err(e) = StyleSheet::parse(text) {
+                panic!("ui/{name}:{e}");
+            }
+        }
+    }
 
     #[test]
     fn workbench_opens_saves_and_toggles_panes() {

@@ -108,6 +108,7 @@ impl Workbench {
             directory: Some(spec.file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)).unwrap_or_else(|| spec.folders[0].clone())),
             file_name: Some(format!("{}.{WORKSPACE_EXT}", spec.name())),
             accept_label: Some("Enregistrer".into()),
+            filters: Vec::new(),
         };
         system::show_file_dialog(self.parent(), d, move |paths| {
             let (Some(me), Some(file)) = (me.upgrade(), paths.into_iter().next()) else { return };
@@ -140,6 +141,7 @@ impl Workbench {
             directory: self.sidebar.root().parent().map(Path::to_path_buf),
             file_name: Some(format!("mon-espace.{WORKSPACE_EXT}")),
             accept_label: Some("Créer".into()),
+            filters: Vec::new(),
         };
         system::show_file_dialog(self.parent(), d, move |paths| {
             let (Some(me), Some(file)) = (me.upgrade(), paths.into_iter().next()) else { return };
