@@ -516,6 +516,14 @@
               "icon": {
                 "type": "string",
                 "description": "Icône nommée (docs/mods/protocole.md)."
+              },
+              "markup": {
+                "type": "string",
+                "description": "Vue en balisage NativeUI (.nuiv), relative au dossier du Mod ; remplace le contenu JSON de view/update."
+              },
+              "style": {
+                "type": "string",
+                "description": "Feuille de style (.nuis) de la vue, relative au dossier du Mod (couche « mod:<id> »)."
               }
             }
           }
@@ -775,6 +783,293 @@
                   "type": "string"
                 }
               }
+            }
+          }
+        },
+        "menus": {
+          "type": "object",
+          "description": "Entrées de menus, barres et palette. La commande reçoit en argument le document, le chemin ou la vue concernés.",
+          "additionalProperties": false,
+          "properties": {
+            "commandPalette": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Palette de commandes (Ctrl+Maj+P) : titre et clause when ; les commandes disponibles non listées y sont aussi."
+            },
+            "editor/context": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Menu contextuel de l'éditeur ; argument : [chemin du document]."
+            },
+            "editor/title": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Réservé aux éditeurs spécialisés."
+            },
+            "explorer/context": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Menu contextuel de l'explorateur ; argument : [chemin]."
+            },
+            "view/title": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Boutons du titre d'une vue (when « view == id ») ; argument : [id de la vue]."
+            },
+            "view/item/context": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Réservé : éléments des vues."
+            },
+            "toolbar": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Barre d'outils de la fenêtre (icône conseillée)."
+            },
+            "tools": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "command"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "when": {
+                    "type": "string",
+                    "description": "Clause when (editorLangId, resourcePath, resourceFilename, resourceExtname, explorerResourceIsFolder, view, clés de contexte des Mods)."
+                  },
+                  "group": {
+                    "type": "string",
+                    "description": "Groupe de tri (« 1_navigation »…)."
+                  },
+                  "order": {
+                    "type": "integer"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Titre, si différent de celui de la commande."
+                  },
+                  "icon": {
+                    "type": "string",
+                    "description": "Icône nommée (barres d'outils, titres de vues)."
+                  }
+                }
+              },
+              "description": "Réservé : le menu Outils liste déjà les commandes des Mods (sauf menu: false)."
             }
           }
         }

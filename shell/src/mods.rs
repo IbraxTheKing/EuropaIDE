@@ -22,6 +22,18 @@ extern "C" {
     fn europa_mods_post(h: *mut RawHost, message: *const c_char);
     fn europa_mods_poll(h: *mut RawHost) -> *mut c_char;
     fn europa_string_free(s: *mut c_char);
+    fn europa_when_evaluate(clause: *const c_char, context: *const c_char) -> i32;
+}
+
+/// Clause « when » d'un menu, d'un raccourci ou d'une vue, évaluée par le
+/// Core sur `context` (objet JSON). Illisible : fausse.
+pub fn when(clause: &str, context: &Value) -> bool {
+    if clause.trim().is_empty() {
+        return true;
+    }
+    let (Ok(c), Ok(ctx)) = (CString::new(clause), CString::new(context.to_string())) else { return false };
+    // SAFETY: deux chaînes terminées par zéro, lues seulement pendant l'appel.
+    unsafe { europa_when_evaluate(c.as_ptr(), ctx.as_ptr()) == 1 }
 }
 
 pub struct ModHost {

@@ -4,7 +4,7 @@
 
 use std::ffi::{c_char, CStr};
 
-pub const EXPECTED_ABI_VERSION: u32 = 3;
+pub const EXPECTED_ABI_VERSION: u32 = 4;
 
 #[repr(C)]
 struct RawBuffer {

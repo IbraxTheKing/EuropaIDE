@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.3)
+# Protocole des Mods hors processus (Mod API 1.4)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -339,6 +339,79 @@ L'interface signale `didCreateFiles` / `didDeleteFiles` (`{files: [path]}`)
 et `didRenameFiles` (`{files: [{from, to}]}`) : les Mods reçoivent
 `workspace/didCreateFiles`… et le bus `core.files.created|deleted|renamed`
 puis `core.files.changed`.
+
+## Mod API 1.4 : interface déclarative
+
+L'interface d'un Mod se décrit dans son manifeste et en balisage NativeUI ;
+le Core vérifie tout et l'interface la dessine avec des widgets natifs.
+`host.capabilities` contient `ui`.
+
+### Vues en balisage
+
+`contributes.views[]` accepte `markup` (fichier `.nuiv`) et `style`
+(fichier `.nuis`), relatifs au dossier du Mod (un chemin qui en sort, ou
+un fichier absent, est refusé et journalisé). Le balisage est celui de
+NativeUI (`docs/vues-et-styles.md` de NativeUI) : `VBox`, `HBox`, `Label`,
+`Button`, `LineEdit`, `Switch`, `CheckBox`, `ComboBox`, `List`,
+`ProgressBar`, `TextEdit`… La feuille de style est chargée dans la couche
+`mod:<id>` ; ses sélecteurs commencent de préférence par l'id de la vue.
+
+```xml
+<VBox id="docker.etat">
+  <Label id="resume" text="Aucun conteneur"/>
+  <Switch id="auto"/>
+  <List id="conteneurs"/>
+  <Button action="docker.refresh" icon="refresh">Actualiser</Button>
+</VBox>
+```
+
+- Actions vers le Mod : notification `view/action` `{view, item: "", action,
+  value}`. Un bouton envoie son `action` ; un champ (Entrée), une case, un
+  interrupteur, une liste ou une liste déroulante envoie l'id du widget et
+  sa valeur (`"true"`, texte, indice de ligne).
+- Mod → hôte : notification `view/set` `{view, values: {id: {text,
+  visible, enabled, checked, value, items, selected, tooltip}}}`. Seulement
+  pour une vue que le Mod déclare. `items` : chaînes ou `{label,
+  description, icon, indent}`.
+
+L'interface reçoit `views` (vues vérifiées, `markupPath`, `stylePath`
+absolus) et `viewSet`.
+
+### Menus, barre d'outils, palette
+
+`contributes.menus` : `{emplacement: [{command, when, group, order,
+title, icon}]}`. Emplacements : `commandPalette`, `editor/context`,
+`explorer/context`, `view/title`, `toolbar` (et, réservés, `editor/title`,
+`view/item/context`, `tools`). La commande doit exister ou appartenir à
+l'espace de noms du Mod (commande enregistrée plus tard). Les entrées sont
+triées par groupe, ordre et titre ; l'interface reçoit `menus`.
+
+Une entrée n'est montrée que si sa clause `when` est vraie et sa commande
+disponible (`enablement`). Clés de contexte : celles des Mods
+(`context/set`) et celles de l'interface : `editorLangId`, `resourcePath`,
+`resourceFilename`, `resourceExtname` (point compris),
+`explorerResourceIsFolder`, `view`. L'interface transmet au Core
+`editorLangId`, `resourceFilename` et `resourceExtname` du document
+courant : les clauses `enablement` peuvent s'en servir.
+
+Arguments reçus par la commande : `[chemin]` (éditeur, explorateur),
+`[id de la vue]` (titre de vue), `[]` (barre d'outils, palette).
+
+La palette (Ctrl+Maj+P) liste les actions de l'IDE et les commandes
+disponibles des Mods ; une commande citée dans `commandPalette` y prend son
+titre et sa clause `when`.
+
+### Raccourcis
+
+`contributes.keybindings` : `{command, key, mac, when}` ; `key` s'écrit
+`ctrl+shift+g` (ctrl et cmd = touche principale : Ctrl, ou ⌘ sur macOS).
+Un raccourci déjà pris par l'IDE ou par un Mod chargé avant est ignoré
+(journalisé) ; `when` est vérifiée au moment de la frappe.
+
+### Pour l'interface
+
+L'API C expose `europa_when_evaluate(clause, contexte)` (1, 0, ou -1 si
+illisible) : une seule implémentation des clauses, dans le Core.
 
 ## Débogage
 

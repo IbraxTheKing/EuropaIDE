@@ -64,6 +64,7 @@ impl Workbench {
             ExplorerCommand::AddFolder => self.add_folder_dialog(),
             ExplorerCommand::RemoveFolder(p) => self.remove_folder(&p),
             ExplorerCommand::SetRunTarget(p) => self.set_run_target(Some(p)),
+            ExplorerCommand::ModCommand(cmd, p) => self.run_contributed(&cmd, serde_json::json!([p.to_string_lossy()])),
             ExplorerCommand::Reveal(p) => {
                 if let Err(e) = system::reveal_in_file_manager(&p) {
                     self.show_error("Impossible d'afficher l'élément", &e);

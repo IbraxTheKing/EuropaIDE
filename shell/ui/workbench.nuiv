@@ -32,6 +32,8 @@
     <Button id="debug-button" icon="bug" action="run.start" tooltip="Déboguer (F5)"/>
     <Button id="stop-button" icon="stop" action="run.stop" tooltip="Arrêter (Maj+F5)"/>
     <Button id="build-button" icon="build" action="run.build" tooltip="Construire (Ctrl+Maj+B)"/>
+    <!-- Boutons des Mods (menus « toolbar » de leurs manifestes). -->
+    <Slot id="mod-toolbar"/>
     <Spacer/>
     <SearchField id="goto-file" placeholder="Aller au fichier…"/>
   </HBox>

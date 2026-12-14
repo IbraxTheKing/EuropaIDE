@@ -97,6 +97,10 @@ pub struct Editors {
     /// renvoie true, il appellera lui-même `save_path_now` (participants
     /// des Mods : modifications appliquées d'abord).
     pub before_save: RefCell<Option<Rc<dyn Fn(&Path) -> bool>>>,
+    /// Entrées des Mods pour le menu contextuel de l'éditeur :
+    /// chemin -> [(commande, titre)] ; choisies, elles émettent
+    /// `context_command` « mod:<commande> ».
+    pub extra_context: RefCell<Option<Rc<dyn Fn(&Path) -> Vec<(String, String)>>>>,
 }
 
 /// Ce que l'IA propose dans l'éditeur.
@@ -135,6 +139,7 @@ impl Editors {
             hover_requested: Signal::new(),
             generate_requested: Signal::new(),
             before_save: RefCell::new(None),
+            extra_context: RefCell::new(None),
             choices_checked: Signal::new(),
             inline_requested: Signal::new(),
             ai: Cell::new(AiMenu::default()),
@@ -337,6 +342,7 @@ impl Editors {
         // Menu contextuel de l'éditeur : commandes d'édition natives.
         let ew = Rc::downgrade(&editor);
         let w = Rc::downgrade(self);
+        let menu_path = path.to_path_buf();
         editor.canvas.context_menu_requested().connect(move |&(x, y)| {
             let (Some(e), Some(me)) = (ew.upgrade(), w.upgrade()) else { return };
             e.place_cursor_for_menu(x, y);
@@ -374,6 +380,16 @@ impl Editors {
                     .action(&command("ai.discuss", &format!("IA : discuter de {what}…")))
                     .action(&command("ai.discuss_file", "IA : discuter du fichier…"))
                     .separator();
+            }
+            let extra = me.extra_context.borrow().clone();
+            if let Some(extra) = extra {
+                let items = extra(&menu_path);
+                for (cmd, title) in &items {
+                    menu = menu.action(&command(&format!("mod:{cmd}"), title));
+                }
+                if !items.is_empty() {
+                    menu = menu.separator();
+                }
             }
             let menu = menu
                 .action(&command("nav.definition", "Aller à la définition"))

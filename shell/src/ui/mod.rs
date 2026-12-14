@@ -20,6 +20,7 @@
 
 mod assistant;
 mod code_editor;
+mod contributions;
 mod debug;
 mod documents;
 mod drops;
@@ -105,7 +106,17 @@ pub struct Workbench {
     /// Terminal intégré, créé au premier affichage de sa page.
     terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
-    mod_commands: RefCell<Vec<(String, String, String)>>,
+    mod_commands: RefCell<Vec<(String, String, String, Option<(String, String)>)>>,
+    /// Interface déclarative des Mods : menus (évènement `menus`), contexte
+    /// du Core, registre des commandes, barre d'outils des Mods.
+    ui_menus: RefCell<Value>,
+    core_context: RefCell<serde_json::Map<String, Value>>,
+    command_meta: RefCell<HashMap<String, Value>>,
+    published_ui_context: RefCell<Value>,
+    mod_toolbar: HBoxLayout,
+    toolbar_entries: RefCell<Vec<contributions::MenuEntry>>,
+    /// Actions de l'IDE pour la palette : (id, titre, raccourci).
+    palette_titles: RefCell<Vec<(String, String, Option<String>)>>,
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
     task_definitions: RefCell<Vec<Value>>,
@@ -175,6 +186,9 @@ impl Workbench {
         view.fill("sidebar", &sidebar.root);
         view.fill("editors", &editors.tabs);
         view.fill("panel", &panel.root);
+        let mod_toolbar = HBoxLayout::with_spacing(2);
+        mod_toolbar.set_visible(false);
+        view.fill("mod-toolbar", &mod_toolbar);
         let side_split: Splitter = view.get("side-split");
         let left_split: Splitter = view.get("left-split");
         let structure = structure::Structure::new(&view);
@@ -206,6 +220,13 @@ impl Workbench {
             mod_timer: Timer::with_interval(40),
             terminal: RefCell::new(None),
             mod_commands: RefCell::new(Vec::new()),
+            ui_menus: RefCell::new(Value::Null),
+            core_context: RefCell::new(serde_json::Map::new()),
+            command_meta: RefCell::new(HashMap::new()),
+            published_ui_context: RefCell::new(Value::Null),
+            mod_toolbar,
+            toolbar_entries: RefCell::new(Vec::new()),
+            palette_titles: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
             task_definitions: RefCell::new(Vec::new()),
             save_participants: RefCell::new(Vec::new()),
@@ -267,6 +288,7 @@ impl Workbench {
         wb.wire_run_targets();
         wb.wire_drops();
         wb.wire_documents();
+        wb.wire_contributions();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("EUROPA_APP_VERSION"), wb.core_version));
@@ -412,6 +434,11 @@ impl Workbench {
             }
             "applyEdit" => self.on_apply_edit(e),
             "documentTypes" => self.on_document_types(e),
+            "menus" => self.on_menus(e),
+            "views" => self.on_views(e),
+            "viewSet" => self.on_view_set(e),
+            "context" => self.on_context(e),
+            "commands" => self.on_commands(e),
             "filesChanged" => self.on_files_changed(e),
             "debug" => self.on_debug_event(e),
             "result" => {
@@ -465,7 +492,7 @@ impl Workbench {
 
     /// Menu « Outils » : commandes contribuées par les Mods, par catégorie.
     fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
-        let mut cmds: Vec<(String, String, String)> = Vec::new();
+        let mut cmds: Vec<(String, String, String, Option<(String, String)>)> = Vec::new();
         for m in mods {
             if matches!(m.get("state").and_then(Value::as_str), Some("disabled" | "incompatible")) {
                 continue;
@@ -477,7 +504,8 @@ impl Workbench {
                 }
                 let title = c.get("title").and_then(Value::as_str).unwrap_or(&id).to_string();
                 let category = c.get("category").and_then(Value::as_str).unwrap_or("Mods").to_string();
-                cmds.push((id, title, category));
+                let shortcut = self.mod_shortcut(&id);
+                cmds.push((id, title, category, shortcut));
             }
         }
         // Tâches nommées des Mods (gestionnaire de tâches du Core).
@@ -487,19 +515,35 @@ impl Workbench {
                 continue;
             }
             let label = t.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).unwrap_or(name);
-            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string()));
+            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string(), None));
         }
         if *self.mod_commands.borrow() == cmds {
             return;
         }
+        // Actions et raccourcis des Mods de l'installation précédente retirés.
+        self.actions.borrow_mut().retain(|a| !a.id().starts_with("mod."));
+        self.shortcuts.borrow_mut().retain(|(_, id)| !id.starts_with("mod."));
+        self.palette_titles.borrow_mut().retain(|(id, _, _)| !id.starts_with("mod."));
         let mut categories: Vec<(String, Menu)> = Vec::new();
-        for (id, title, category) in &cmds {
+        for (id, title, category, shortcut) in &cmds {
             let me = Rc::downgrade(self);
             let cmd = id.clone();
-            let a = self.action(&format!("mod.{id}"), title, None, move |w| {
+            // Un raccourci déjà pris par l'IDE ou un autre Mod reste à son premier détenteur.
+            let shortcut = shortcut.clone().filter(|(key, _)| {
+                let taken = Shortcut::parse(key).is_some_and(|sc| self.shortcuts.borrow().iter().any(|(s, _)| *s == sc));
+                if taken {
+                    self.panel.log(&format!("Raccourci {key} de {id} ignoré : déjà utilisé."));
+                }
+                !taken
+            });
+            let when = shortcut.as_ref().map(|(_, w)| w.clone()).unwrap_or_default();
+            let a = self.action(&format!("mod.{id}"), title, shortcut.as_ref().map(|(k, _)| k.as_str()), move |w| {
                 let _ = &me;
                 if let Some(task) = cmd.strip_prefix("task:") {
                     w.post_to_mods(json!({"type": "runTask", "task": task}));
+                    return;
+                }
+                if !when.is_empty() && !crate::mods::when(&when, &w.context_for(None, None, None)) {
                     return;
                 }
                 w.run_mod_command(&cmd, json!([]), |w, r| {
@@ -680,6 +724,7 @@ impl Workbench {
             }
         });
         self.actions.borrow_mut().push(a.clone());
+        self.palette_titles.borrow_mut().push((id.to_string(), title.to_string(), shortcut.map(str::to_string)));
         a
     }
 
@@ -957,6 +1002,11 @@ impl Workbench {
         });
         let terminal = self.action("view.terminal", "Terminal", Some("Alt+F12"), |w| w.open_terminal()).with_icon(StandardIcon::Terminal);
         let refresh = self.action("view.refresh", "Actualiser l'explorateur", None, |w| w.sidebar.refresh_tree());
+        let palette = self.action("view.command_palette", "Palette de commandes…", Some("Primary+Shift+P"), |w| {
+            if let Some(me) = w.self_weak().upgrade() {
+                me.show_command_palette();
+            }
+        });
 
         // Navigation et refactorisation (serveurs de langage).
         let definition = self.action("nav.definition", "Aller à la définition", Some("F12"), |w| w.go_to_definition());
@@ -1057,6 +1107,8 @@ impl Workbench {
                 .separator()
                 .action(&find),
             Menu::new("Affichage")
+                .action(&palette)
+                .separator()
                 .action(&explorer)
                 .action(&search)
                 .action(&scm)

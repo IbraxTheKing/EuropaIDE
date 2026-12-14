@@ -54,6 +54,10 @@ int main() {
             p.notify("events/publish", {{"event", arg(0)}, {"data", arg(1)}});
             return respond(eu::Json::object());
         }
+        if (cmd == "viewset") {
+            p.notify("view/set", {{"view", arg(0)}, {"values", arg(1)}});
+            return respond(eu::Json::object());
+        }
         if (cmd == "context") {
             p.notify("context/set", {{"key", arg(0)}, {"value", arg(1)}});
             return respond(eu::Json::object());

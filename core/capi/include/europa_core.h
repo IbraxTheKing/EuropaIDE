@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define EUROPA_CORE_ABI_VERSION 3u
+#define EUROPA_CORE_ABI_VERSION 4u
 
 /* Version de l'ABI, a comparer a EUROPA_CORE_ABI_VERSION. */
 uint32_t europa_core_abi_version(void);
@@ -98,6 +98,10 @@ char* europa_mods_poll(europa_mod_host* host);
 /* Liste des Mods et de leur etat (tableau JSON). A liberer avec
  * europa_string_free. */
 char* europa_mods_list(europa_mod_host* host);
+
+/* Clause « when » (menus, raccourcis, vues) evaluee sur un contexte JSON
+ * (objet) : 1 vraie, 0 fausse, -1 illisible. Clause vide : vraie. */
+int32_t europa_when_evaluate(const char* clause, const char* context_json);
 
 /* Libere une chaine renvoyee par le Core. */
 void europa_string_free(char* s);

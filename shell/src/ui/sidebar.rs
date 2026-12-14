@@ -36,6 +36,8 @@ pub enum ExplorerCommand {
     RemoveFolder(PathBuf),
     /// Fichier lancé ou débogué par F5 (configuration d'exécution).
     SetRunTarget(PathBuf),
+    /// Commande d'un Mod (menu « explorer/context ») sur ce chemin.
+    ModCommand(String, PathBuf),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +142,11 @@ pub struct Sidebar {
     view_button: RefCell<Option<PushButton>>,
     /// Action dans une vue d'un Mod.
     pub view_action: Signal<ViewAction>,
+    /// Bouton du titre d'une vue de Mod : (vue, commande).
+    pub view_command: Signal<(String, String)>,
+    /// Entrées des Mods pour le menu contextuel de l'explorateur :
+    /// (chemin, dossier ?) -> [(commande, titre)].
+    pub extra_context: RefCell<Option<Rc<dyn Fn(&Path, bool) -> Vec<(String, String)>>>>,
     /// Vue d'un Mod affichée (active le Mod au besoin).
     pub view_opened: Signal<String>,
     /// Activer (true) ou désactiver un Mod.
@@ -232,6 +239,8 @@ impl Sidebar {
             explorer_command: Signal::new(),
             file_created: Signal::new(),
             view_action: Signal::new(),
+            view_command: Signal::new(),
+            extra_context: RefCell::new(None),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
             run_page: run,
@@ -405,13 +414,58 @@ impl Sidebar {
             for c in contributes.get("viewContainers").and_then(Value::as_array).into_iter().flatten() {
                 self.ensure_container(&str_of(c, "id"), &str_of(c, "title"), c.get("icon").and_then(Value::as_str).unwrap_or(""));
             }
-            for v in contributes.get("views").and_then(Value::as_array).into_iter().flatten() {
-                if v.get("location").and_then(Value::as_str).unwrap_or("sidebar") != "sidebar" {
-                    continue;
-                }
-                let container = v.get("container").and_then(Value::as_str).unwrap_or("scm");
-                self.ensure_view(container, &str_of(v, "id"), &str_of(v, "title"));
+        }
+    }
+
+    /// Vues des Mods vérifiées par le Core (évènement `views`) ; une vue
+    /// `.nuiv` remplace le contenu décrit en JSON. Renvoie les erreurs.
+    pub fn set_views(self: &Rc<Self>, views: &[Value]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for v in views {
+            if v.get("location").and_then(Value::as_str).unwrap_or("sidebar") != "sidebar" {
+                continue;
             }
+            let id = str_of(v, "id");
+            let container = v.get("container").and_then(Value::as_str).unwrap_or("scm");
+            let created = self.ensure_view(container, &id, &str_of(v, "title"));
+            let markup = str_of(v, "markupPath");
+            if !created || markup.is_empty() {
+                continue;
+            }
+            let Some(view) = self.mod_view(&id) else { continue };
+            let style = str_of(v, "stylePath");
+            let style = (!style.is_empty()).then(|| PathBuf::from(style));
+            if let Err(e) = view.load_markup(Path::new(&markup), style.as_deref(), &str_of(v, "mod")) {
+                errors.push(format!("vue {id} : {e}"));
+            }
+        }
+        errors
+    }
+
+    fn mod_view(&self, id: &str) -> Option<Rc<ModView>> {
+        self.containers.borrow().iter().flat_map(|c| c.views.iter()).find(|(v, _)| v == id).map(|(_, v)| v.clone())
+    }
+
+    /// Identifiants des vues des Mods affichées.
+    pub fn mod_view_ids(&self) -> Vec<String> {
+        self.containers.borrow().iter().flat_map(|c| c.views.iter()).map(|(v, _)| v.clone()).collect()
+    }
+
+    /// `view/set` d'un Mod.
+    pub fn set_view_values(&self, id: &str, values: &Value) -> bool {
+        match self.mod_view(id) {
+            Some(v) => {
+                v.set_values(values);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Boutons du titre d'une vue (menus « view/title »).
+    pub fn set_view_title_actions(&self, id: &str, items: &[(String, String, Option<String>)]) {
+        if let Some(v) = self.mod_view(id) {
+            v.set_title_actions(items);
         }
     }
 
@@ -484,9 +538,10 @@ impl Sidebar {
         });
     }
 
-    fn ensure_view(self: &Rc<Self>, container: &str, id: &str, title: &str) {
+    /// Crée la vue `id` ; false si elle existait déjà.
+    fn ensure_view(self: &Rc<Self>, container: &str, id: &str, title: &str) -> bool {
         if id.is_empty() || self.containers.borrow().iter().any(|c| c.views.iter().any(|(v, _)| v == id)) {
-            return;
+            return false;
         }
         if !self.containers.borrow().iter().any(|c| c.id == container) {
             self.ensure_container(container, title, "");
@@ -498,8 +553,15 @@ impl Sidebar {
                 me.view_action.emit(a);
             }
         });
+        let w = Rc::downgrade(self);
+        let vid = id.to_string();
+        view.command.connect(move |cmd| {
+            if let Some(me) = w.upgrade() {
+                me.view_command.emit(&(vid.clone(), cmd.clone()));
+            }
+        });
         let mut containers = self.containers.borrow_mut();
-        let Some(c) = containers.iter_mut().find(|c| c.id == container) else { return };
+        let Some(c) = containers.iter_mut().find(|c| c.id == container) else { return false };
         if let Some(p) = c.placeholder.take() {
             p.set_visible(false);
         }
@@ -511,6 +573,7 @@ impl Sidebar {
         }
         c.page.add_widget(&view.root);
         c.views.push((id.to_string(), view));
+        true
     }
 
     /// Contenu d'une vue envoyé par son Mod.
@@ -686,6 +749,16 @@ impl Sidebar {
             menu = menu.action(&act("ctx.open", "Ouvrir", ExplorerCommand::Open(path.clone())));
             if self.runnable_languages.borrow().iter().any(|l| l == workspace::language_id(&path)) {
                 menu = menu.action(&act("ctx.run_target", "Choisir comme fichier à exécuter (F5)", ExplorerCommand::SetRunTarget(path.clone())));
+            }
+        }
+        let extra = self.extra_context.borrow().clone();
+        if let Some(extra) = extra.filter(|_| target.is_some()) {
+            let items = extra(&path, is_dir);
+            for (cmd, title) in &items {
+                menu = menu.action(&act(&format!("ctx.mod.{cmd}"), title, ExplorerCommand::ModCommand(cmd.clone(), path.clone())));
+            }
+            if !items.is_empty() {
+                menu = menu.separator();
             }
         }
         menu = menu.action(&act("ctx.reveal", reveal_label(), ExplorerCommand::Reveal(path.clone()))).separator();
