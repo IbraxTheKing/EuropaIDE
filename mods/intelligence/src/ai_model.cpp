@@ -15,23 +15,6 @@ std::string str(const Json& j, const char* key, std::string fallback = {}) {
     return it != j.end() && it->is_string() ? it->get<std::string>() : fallback;
 }
 
-// Nombre de caracteres (points de code) d'une chaine UTF-8.
-std::size_t chars(std::string_view s) {
-    return static_cast<std::size_t>(std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
-}
-
-// Octet ou commence le caractere numero `n`.
-std::size_t byte_of_char(std::string_view s, std::size_t n) {
-    std::size_t seen = 0;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) {
-            if (seen == n) return i;
-            ++seen;
-        }
-    }
-    return s.size();
-}
-
 std::string trim_right_slash(std::string s) {
     while (!s.empty() && s.back() == '/') s.pop_back();
     return s;
@@ -229,35 +212,6 @@ std::string with_attachment(std::string_view question, std::string_view file_nam
     out += "\n```\n" + body;
     if (!body.empty() && body.back() != '\n') out += '\n';
     out += "```";
-    return out;
-}
-
-std::vector<std::string> wrap(std::string_view text, std::size_t width) {
-    std::vector<std::string> out;
-    std::size_t pos = 0;
-    while (pos <= text.size()) {
-        auto nl = text.find('\n', pos);
-        std::string_view line = text.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos);
-        if (line.empty()) {
-            out.emplace_back();
-        }
-        while (!line.empty()) {
-            if (chars(line) <= width) {
-                out.emplace_back(line);
-                break;
-            }
-            std::size_t cut = byte_of_char(line, width);
-            const auto space = line.substr(0, cut).rfind(' ');
-            if (space != std::string_view::npos && space > 0) cut = space;
-            out.emplace_back(line.substr(0, cut));
-            line.remove_prefix(cut);
-            while (!line.empty() && line.front() == ' ') line.remove_prefix(1);
-        }
-        if (nl == std::string_view::npos) break;
-        pos = nl + 1;
-    }
-    // Pas de lignes vides en fin de message.
-    while (!out.empty() && out.back().empty()) out.pop_back();
     return out;
 }
 
@@ -495,8 +449,6 @@ std::string clean_doc(std::string_view text, std::size_t max_lines) {
     return s;
 }
 
-// Largeur des lignes de la conversation (barre laterale d'environ 280 px).
-constexpr std::size_t kWrapWidth = 36;
 
 namespace {
 
@@ -553,35 +505,35 @@ Json build_view(const ChatState& st, bool clear_input) {
         if (st.busy) actions.push_back({{"id", "stop"}, {"title", "Arrêter"}, {"icon", "stop"}});
     }
     view["actions"] = std::move(actions);
-    view["empty"] = "Posez une question sur votre code, ou faites un clic droit sur une fonction : « Commenter », "
-                    "« Expliquer », « Discuter ». Dans l'éditeur, les propositions de l'IA apparaissent en gris : Tab "
-                    "pour accepter.";
 
-    Json sections = Json::array();
-    if (setup_page) sections.push_back(models_section(st.setup));
+    // Installation d'un modele : liste des modeles (vue generique).
+    if (setup_page) {
+        view["sections"] = Json::array({models_section(st.setup)});
+        return view;
+    }
 
-    Json items = Json::array();
-    auto add = [&](std::size_t index, const std::string& role, const std::string& content) {
+    // Conversation : messages en Markdown, rendus par l'interface.
+    Json messages = Json::array();
+    auto add = [&](const std::string& role, const std::string& content, bool pending) {
         const bool user = role == "user";
         // Le fichier ou l'extrait joint n'est pas reaffiche en entier.
         std::string shown = content;
         if (user) {
             if (auto at = shown.find("\n\nFichier joint : "); at != std::string::npos) {
                 const auto end = shown.find('\n', at + 2);
-                shown = shown.substr(0, at) + "\n📎 " + shown.substr(at + 18, end == std::string::npos ? std::string::npos : end - at - 18);
+                shown = shown.substr(0, at) + "\n\n📎 " + shown.substr(at + 18, end == std::string::npos ? std::string::npos : end - at - 18);
             }
         }
-        const std::string prefix = "m" + std::to_string(index);
-        items.push_back({{"id", prefix}, {"label", user ? "Vous" : "Assistant"}, {"icon", user ? "edit" : "ai"}});
-        std::size_t j = 0;
-        for (auto& l : wrap(shown, kWrapWidth)) {
-            items.push_back({{"id", prefix + ":" + std::to_string(j++)}, {"label", l.empty() ? std::string(" ") : l}, {"indent", 1}});
-        }
+        Json m{{"role", user ? "user" : "assistant"}, {"title", user ? "Vous" : "Assistant"}, {"markdown", shown}};
+        if (pending) m["pending"] = true;
+        messages.push_back(std::move(m));
     };
-    for (std::size_t i = 0; i < st.messages.size(); ++i) add(i, st.messages[i].role, st.messages[i].content);
-    if (st.busy) add(st.messages.size(), "assistant", st.streaming.empty() ? std::string("…") : st.streaming);
-    if (!items.empty() || !setup_page) sections.push_back(Json{{"title", ""}, {"items", std::move(items)}});
-    view["sections"] = std::move(sections);
+    for (const auto& m : st.messages) add(m.role, m.content, false);
+    if (st.busy) add("assistant", st.streaming.empty() ? std::string("…") : st.streaming, true);
+    view["conversation"] = Json{{"messages", std::move(messages)},
+                                {"empty", "Posez une question sur votre code, ou faites un clic droit sur une fonction : "
+                                          "« Commenter », « Expliquer », « Discuter ». Dans l'éditeur, les propositions de "
+                                          "l'IA apparaissent en gris : Tab pour accepter."}};
     return view;
 }
 

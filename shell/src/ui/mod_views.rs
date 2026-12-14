@@ -171,6 +171,10 @@ pub struct ModView {
     pub command: Signal<String>,
     /// Vue déclarée en balisage par son Mod (`.nuiv`).
     markup: RefCell<Option<nativeui::View>>,
+    /// Vue « conversation » (contenu `conversation` de `view/update`).
+    chat: RefCell<Option<Rc<super::conversation::Conversation>>>,
+    /// Code d'une réponse à insérer dans l'éditeur courant.
+    pub insert_code: Signal<String>,
 }
 
 #[derive(Default)]
@@ -239,6 +243,8 @@ impl ModView {
             title_bar,
             command: Signal::new(),
             markup: RefCell::new(None),
+            chat: RefCell::new(None),
+            insert_code: Signal::new(),
         });
         let w = Rc::downgrade(&v);
         v.submit.clicked().connect(move |_| {
@@ -432,12 +438,60 @@ impl ModView {
         self.emit("", &action, &text);
     }
 
+    /// Vue « conversation » créée au premier contenu `conversation` : elle
+    /// remplace les éléments génériques et occupe toute la hauteur.
+    fn conversation(self: &Rc<Self>) -> Rc<super::conversation::Conversation> {
+        if let Some(c) = self.chat.borrow().clone() {
+            return c;
+        }
+        let c = super::conversation::Conversation::new();
+        let me = Rc::downgrade(self);
+        c.action.connect(move |(action, value)| {
+            if let Some(me) = me.upgrade() {
+                me.emit("", action, value);
+            }
+        });
+        let me = Rc::downgrade(self);
+        c.insert_code.connect(move |code| {
+            if let Some(me) = me.upgrade() {
+                me.insert_code.emit(code);
+            }
+        });
+        self.root.set_vexpand(true);
+        self.root.add_widget(&c.root);
+        *self.chat.borrow_mut() = Some(c.clone());
+        c
+    }
+
+    /// Vue de conversation : champ de saisie au clavier.
+    pub fn focus_input(&self) {
+        if let Some(c) = self.chat.borrow().as_ref() {
+            c.focus_input();
+        }
+    }
+
     /// Remplace le contenu de la vue (paramètres de `view/update`).
     pub fn update(self: &Rc<Self>, content: &Value) {
         if self.state.borrow().last == *content {
             return;
         }
         self.state.borrow_mut().last = content.clone();
+        if content.get("conversation").is_some_and(Value::is_object) {
+            let c = self.conversation();
+            for w in [&self.message as &dyn Widget, &self.input_row, &self.toolbar, &self.empty, &self.body, &self.selection] {
+                w.set_visible(false);
+            }
+            self.root.set_contents_margins(0, 0, 0, 0);
+            c.root.set_visible(true);
+            c.update(content);
+            return;
+        }
+        // Retour au contenu générique (installation d'un modèle…).
+        if let Some(c) = self.chat.borrow().as_ref() {
+            c.root.set_visible(false);
+            self.root.set_contents_margins(10, 4, 10, 8);
+            self.body.set_visible(true);
+        }
 
         let message = s(content, "message");
         self.message.set_text(message.as_str());

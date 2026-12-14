@@ -2,16 +2,16 @@
 <!--
   Fenêtre principale d'EuropaIDE, disposition « Poste de travail ».
 
-  ┌ barre de titre native : EuropaIDE Café — projet · menu ────────────────┐
-  │ ▭ projet  ⑂ main │ ▷ Commande ▾ ▶ 🐞 ■ 🔨           ⌕ Aller au fichier │
-  ├─────────────┬──────────────────────────────────────────────────────────┤
-  │▣ ⌕ ⑂ ▷ ▦    │ Commande.java ×  pom.xml ×                               │
-  │PROJET       │   éditeurs                                               │
-  │▾ src        │                                                          │
-  ├─────────────┼────────────────────────────────┬─────────────────────────┤
-  │STRUCTURE    │ Terminal · Sortie · Réf. · Déb.│ Problèmes               │
-  │ Commande    │ $ mvn test                     │ ⚠ variable inutilisée   │
-  ├─────────────┴────────────────────────────────┴─────────────────────────┤
+  ┌ barre de titre native : EuropaIDE Café — projet · menu ──────────────────────────┐
+  │ ▭ projet  ⑂ main │ ▷ Commande ▾ ▶ 🐞 ■ 🔨           ⌕ Aller au fichier  ✦      │
+  ├─────────────┬────────────────────────────────────────────────────┬─────────────┤
+  │▣ ⌕ ⑂ ▷ ▦    │ Commande.java ×  pom.xml ×                         │ ✦ Assistant │
+  │PROJET       │   éditeurs                                         │ (volet de   │
+  │▾ src        │                                                    │  droite,    │
+  ├─────────────┼──────────────────────────────┬─────────────────────┤  masqué au  │
+  │STRUCTURE    │ Terminal · Sortie · Réf. · Déb.│ Problèmes         │  départ)    │
+  │ Commande    │ $ mvn test                     │ ⚠ variable …      │             │
+  ├─────────────┴────────────────────────────────┴───────────────────┴─────────────┤
   │ message                        Java · 18:9 · UTF-8 · LF · Core 0.1.0   │
   └────────────────────────────────────────────────────────────────────────┘
 
@@ -36,6 +36,8 @@
     <Slot id="mod-toolbar"/>
     <Spacer/>
     <SearchField id="goto-file" placeholder="Aller au fichier…"/>
+    <!-- Vues du volet de droite (assistant IA…) : montrer ou masquer. -->
+    <Slot id="aside-buttons"/>
   </HBox>
   <Separator/>
   <!-- Le volet de gauche garde sa largeur, le panneau du bas sa hauteur. -->
@@ -55,10 +57,14 @@
         <Label id="structure-empty" class="dim">Structure du fichier ouvert (serveur de langage).</Label>
       </VBox>
     </VSplitter>
-    <VSplitter id="panel-split" keep="end" position="230">
-      <Slot id="editors"/>
-      <Slot id="panel"/>
-    </VSplitter>
+    <!-- Volet de droite : vues « aside » des Mods (assistant IA), masqué au départ. -->
+    <HSplitter id="aside-split" keep="end" position="0">
+      <VSplitter id="panel-split" keep="end" position="230">
+        <Slot id="editors"/>
+        <Slot id="panel"/>
+      </VSplitter>
+      <Slot id="aside"/>
+    </HSplitter>
   </HSplitter>
   <Separator/>
   <HBox id="status-bar">

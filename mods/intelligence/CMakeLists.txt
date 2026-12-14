@@ -18,6 +18,7 @@ if(EUROPA_BUILD_TESTS)
   europa_apply_warnings(europa_mod_intelligence_tests)
   add_dependencies(europa_mod_intelligence_tests europa-mod-intelligence europa_mod_intelligence_fake_curl)
   target_compile_definitions(europa_mod_intelligence_tests PRIVATE EUROPA_MODS_BUILD_DIR="${CMAKE_BINARY_DIR}/mods"
-    EUROPA_FAKE_CURL="$<TARGET_FILE:europa_mod_intelligence_fake_curl>")
+    EUROPA_FAKE_CURL="$<TARGET_FILE:europa_mod_intelligence_fake_curl>"
+    EUROPA_INTELLIGENCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   catch_discover_tests(europa_mod_intelligence_tests TEST_PREFIX "mod.intelligence." DISCOVERY_MODE PRE_TEST)
 endif()

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <fstream>
 
 #include "ai_model.hpp"
 #include "europa/base/path.hpp"
@@ -63,16 +64,13 @@ TEST_CASE("messages d'erreur et modeles", "[ai]") {
     CHECK(model_ids(Json::parse(R"({"models":[{"name":"llama3"}]})")) == std::vector<std::string>{"llama3"});
 }
 
-TEST_CASE("piece jointe et mise en lignes", "[ai]") {
+TEST_CASE("piece jointe", "[ai]") {
     auto q = with_attachment("Explique", "a.cpp", "int main() {}");
     CHECK(q == "Explique\n\nFichier joint : a.cpp\n```\nint main() {}\n```");
     auto t = with_attachment("Q", "b.txt", "éééé", 3);  // coupe sans casser « é »
     CHECK(t.find("(tronqué)") != std::string::npos);
     CHECK(t.find("\n```\né\n```") != std::string::npos);
 
-    auto lines = wrap("un deux trois quatre\n\n```\ncode\n```\n\n", 10);
-    CHECK(lines == std::vector<std::string>{"un deux", "trois", "quatre", "", "```", "code", "```"});
-    CHECK(wrap("ééééééééééé", 5).size() == 3);
 }
 
 TEST_CASE("vue de conversation", "[ai]") {
@@ -81,19 +79,25 @@ TEST_CASE("vue de conversation", "[ai]") {
     auto v = build_view(st, false);
     CHECK(v["message"] == "llama.cpp");
     CHECK_FALSE(v["input"].contains("value"));
-    CHECK(v["sections"][0]["items"].empty());
+    CHECK(v["conversation"]["messages"].empty());
+    CHECK_FALSE(v["conversation"]["empty"].get<std::string>().empty());
 
-    st.messages = {{"user", "Que fait ce code ?\n\nFichier joint : a.cpp\n```\nx\n```"}, {"assistant", "Il affiche x."}};
+    st.messages = {{"user", "Que fait ce code ?\n\nFichier joint : a.cpp\n```\nx\n```"}, {"assistant", "Il **affiche** x."}};
     st.last_opened = "/w/a.cpp";
     st.busy = true;
     st.streaming = "En cours";
     v = build_view(st, true);
     CHECK(v["input"]["value"] == "");
-    const auto& items = v["sections"][0]["items"];
-    CHECK(items[0]["label"] == "Vous");
-    CHECK(items[1]["label"] == "Que fait ce code ?");
-    CHECK(items[2]["label"] == "📎 a.cpp");
-    CHECK(items.back()["label"] == "En cours");
+    const auto& m = v["conversation"]["messages"];
+    REQUIRE(m.size() == 3);
+    CHECK(m[0]["role"] == "user");
+    // Fichier joint : nom seulement, pas son contenu.
+    CHECK(m[0]["markdown"] == "Que fait ce code ?\n\n📎 a.cpp");
+    // Markdown transmis tel quel : l'interface le rend.
+    CHECK(m[1]["markdown"] == "Il **affiche** x.");
+    CHECK(m[2]["markdown"] == "En cours");
+    CHECK(m[2]["pending"] == true);
+    CHECK_FALSE(v.contains("sections"));
     CHECK(v.dump().find("\"stop\"") != std::string::npos);
     CHECK(v.dump().find("Joindre a.cpp") != std::string::npos);
 }
@@ -205,4 +209,14 @@ TEST_CASE("vue : installation d'un modele", "[ai]") {
     CHECK(v["input"]["placeholder"] == "Question sur add (a.py)…");
     CHECK(v.dump().find("Retirer add (a.py)") != std::string::npos);
     CHECK(v.dump().find("\"models\"") != std::string::npos);
+}
+
+TEST_CASE("le point d'acces n'a pas de valeur par defaut dans le schema", "[ai]") {
+    // Une valeur par defaut serait appliquee par le Core et masquerait le
+    // modele telecharge (toutes les requetes partiraient vers ce point d'acces).
+    std::ifstream in(std::string(EUROPA_INTELLIGENCE_DIR) + "/resources/configuration/settings.schema.json");
+    REQUIRE(in);
+    const Json schema = Json::parse(in);
+    CHECK_FALSE(schema["properties"]["endpoint"].contains("default"));
+    CHECK_FALSE(parse_settings(Json{{"inlineCompletion", true}}).endpoint_set);
 }

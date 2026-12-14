@@ -102,10 +102,6 @@ private:
 [[nodiscard]] std::string with_attachment(std::string_view question, std::string_view file_name,
                                           std::string_view content, std::size_t max_bytes = 32 * 1024);
 
-// Coupe le texte en lignes d'au plus `width` caracteres (mots entiers quand
-// c'est possible ; les blocs de code ne sont pas reformates, seulement coupes).
-[[nodiscard]] std::vector<std::string> wrap(std::string_view text, std::size_t width);
-
 // ── Modeles locaux telechargeables depuis l'IDE ──
 
 struct CatalogModel {
