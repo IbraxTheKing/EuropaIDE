@@ -28,11 +28,13 @@ mod generate;
 mod jdk;
 mod jvm;
 mod language;
+pub mod look;
 mod mod_views;
 mod navigation;
 mod panel;
 mod run_targets;
 mod sidebar;
+mod structure;
 mod terminal;
 mod templates;
 mod uml;
@@ -57,14 +59,16 @@ pub use code_editor::EditCommand;
 pub use files::FileTemplate;
 pub use sidebar::{Sidebar, View};
 
-/// Charge l'apparence d'EuropaIDE : ui/europaide.nuis (embarqué), puis
-/// `theme.nuis` du dossier de configuration de l'utilisateur, s'il existe,
-/// rechargé dès qu'il est enregistré. Avec `NATIVEUI_HOT_RELOAD=1`, les
+/// Charge l'apparence d'EuropaIDE : ui/europaide.nuis (embarqué), le thème
+/// choisi (ui/themes/, Ardoise sombre par défaut), puis `theme.nuis` du
+/// dossier de configuration de l'utilisateur, s'il existe, rechargé dès
+/// qu'il est enregistré. Avec `NATIVEUI_HOT_RELOAD=1`, les
 /// fichiers .nuiv et .nuis du dépôt sont relus et surveillés.
 pub fn install_styles() {
     if let Err(e) = nativeui::markup::load_style("europaide", nativeui::include_ui!("ui/europaide.nuis")) {
         eprintln!("Style : {e}");
     }
+    look::apply(&look::Prefs::load());
     if let Some(theme) = recent::config_dir().map(|d| d.join("theme.nuis")).filter(|p| p.is_file()) {
         match nativeui::markup::load_style_file("user", &theme) {
             Ok(()) => eprintln!("Thème : {}", theme.display()),
@@ -80,7 +84,11 @@ pub struct Workbench {
     pub(crate) panel: Rc<Panel>,
     pub(crate) status: StatusBar,
     side_split: Splitter,
+    /// Volet de gauche (vues et structure), masqué par Ctrl+B.
+    left_split: Splitter,
     panel_split: Splitter,
+    structure: structure::Structure,
+    goto_file: LineEdit,
     /// Vue de la fenêtre (ui/workbench.nuiv).
     #[allow(dead_code)]
     view: nativeui::View,
@@ -158,6 +166,9 @@ impl Workbench {
         view.fill("editors", &editors.tabs);
         view.fill("panel", &panel.root);
         let side_split: Splitter = view.get("side-split");
+        let left_split: Splitter = view.get("left-split");
+        let structure = structure::Structure::new(&view);
+        let goto_file: LineEdit = view.get("goto-file");
         let panel_split: Splitter = view.get("panel-split");
         // Tailles par défaut : attribut position de la vue.
         let (side_width, panel_height) = (side_split.position(), panel_split.position());
@@ -171,7 +182,10 @@ impl Workbench {
             panel,
             status,
             side_split,
+            left_split,
             panel_split,
+            structure,
+            goto_file,
             view,
             side_width: Cell::new(side_width),
             panel_height: Cell::new(panel_height),
@@ -232,6 +246,8 @@ impl Workbench {
             }
         });
         wb.wire_debug();
+        wb.wire_structure();
+        wb.status.wire_branch(&wb);
         wb.wire_run_targets();
         wb.wire_drops();
         wb.sidebar.refresh_tree();
@@ -525,6 +541,7 @@ impl Workbench {
     pub fn toggle_sidebar(&self) {
         let visible = !self.sidebar.is_visible();
         self.sidebar.set_visible(visible);
+        self.left_split.set_visible(visible);
         self.side_split.set_position(if visible { self.side_width.get() } else { 0 });
     }
 
@@ -539,6 +556,16 @@ impl Workbench {
             self.toggle_sidebar();
         }
         self.sidebar.show(v);
+    }
+
+    /// Change le thème ou le schéma, l'applique et l'enregistre.
+    fn set_look(&self, change: impl FnOnce(&mut look::Prefs)) {
+        let mut prefs = look::Prefs::load();
+        change(&mut prefs);
+        look::apply(&prefs);
+        if let Err(e) = prefs.save() {
+            self.status.set_message(&format!("Thème non enregistré : {e}"));
+        }
     }
 
     // ── Actions et menus ──
@@ -885,6 +912,19 @@ impl Workbench {
         let target_current = self.action("run.target_current", "Exécuter le document courant (oublier le choix)", None, |w| w.set_run_target(None));
         let breakpoint = self.action("run.toggle_breakpoint", "Basculer le point d'arrêt", Some("F9"), |w| w.toggle_breakpoint());
 
+        // Thèmes : mêmes couleurs sur tous les OS.
+        let mut theme_menu = Menu::new("Thème");
+        for t in look::themes() {
+            let id = t.id;
+            let a = self.action(&format!("look.theme.{id}"), t.title, None, move |w| w.set_look(|p| p.theme = id.to_string()));
+            theme_menu = theme_menu.action(&a);
+        }
+        theme_menu = theme_menu.separator();
+        for (id, title, scheme) in [("dark", "Sombre", ColorScheme::Dark), ("light", "Clair", ColorScheme::Light), ("system", "Comme le système", ColorScheme::System)] {
+            let a = self.action(&format!("look.scheme.{id}"), title, None, move |w| w.set_look(|p| p.scheme = scheme));
+            theme_menu = theme_menu.action(&a);
+        }
+
         let about = self.action("help.about", "À propos d'EuropaIDE", None, |w| {
             let m = format!("EuropaIDE {} — Core {} — licence MIT", env!("CARGO_PKG_VERSION"), w.core_version);
             w.status.set_message(&m);
@@ -946,6 +986,8 @@ impl Workbench {
                 .action(&problems)
                 .action(&terminal)
                 .separator()
+                .submenu(theme_menu)
+                .separator()
                 .action(&refresh),
             Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
             Menu::new("Exécuter")
@@ -968,12 +1010,10 @@ impl Workbench {
         ];
         self.window.set_menu_bar(&menus);
         *self.base_menus.borrow_mut() = menus;
-        self.window.add_action(&build);
-        self.window.add_action(&start);
-        self.window.add_action(&stop);
-        self.window.enable_search("Aller au fichier…");
+        // Construire, exécuter, déboguer et « Aller au fichier » sont dans la
+        // barre d'outils de la fenêtre (ui/workbench.nuiv).
         let me = Rc::downgrade(self);
-        self.window.search_changed().connect(move |q| {
+        self.goto_file.text_changed().connect(move |q| {
             if let Some(me) = me.upgrade() {
                 me.sidebar.filter(q);
             }
@@ -997,8 +1037,12 @@ fn recent_others(root: &Path) -> Vec<PathBuf> {
 
 /// Barre d'état : branche, message, langage, encodage, fin de ligne, Core.
 pub struct StatusBar {
-    branch_box: HBoxLayout,
-    branch: Label,
+    /// Branche Git, dans la barre d'outils (clic : contrôle de code source,
+    /// ou la commande du Mod Git quand il la fournit).
+    branch: PushButton,
+    branch_command: RefCell<Option<String>>,
+    /// Nom du projet ou de l'espace de travail, dans la barre d'outils.
+    pub project: PushButton,
     /// Éléments posés par les Mods (branche Git, conteneurs…), par id.
     mod_box: HBoxLayout,
     mod_items: RefCell<Vec<(String, PushButton)>>,
@@ -1024,8 +1068,9 @@ impl StatusBar {
     /// Barre d'état décrite dans ui/workbench.nuiv (`#status-bar`).
     fn new(view: &nativeui::View) -> Self {
         Self {
-            branch_box: view.get("branch-box"),
-            branch: view.get("branch"),
+            branch: view.get("branch-button"),
+            branch_command: RefCell::new(None),
+            project: view.get("project-button"),
             mod_box: view.get("mod-items"),
             mod_items: RefCell::new(Vec::new()),
             message: view.get("message"),
@@ -1039,15 +1084,27 @@ impl StatusBar {
         }
     }
 
-    /// Nom du fichier lancé par F5 (masqué sans choix).
+    /// Nom du fichier lancé par F5 (sans choix : le document courant).
     pub fn set_run_target(&self, name: Option<String>) {
-        match name {
-            Some(n) => {
-                self.run_target.set_text(n);
-                self.run_target.set_visible(true);
+        self.run_target.set_text(name.unwrap_or_else(|| "Document courant".into()));
+    }
+
+    /// Clic sur la branche : commande du Mod Git, sinon la vue Git.
+    fn wire_branch(&self, wb: &Rc<Workbench>) {
+        let me = Rc::downgrade(wb);
+        self.branch.clicked().connect(move |_| {
+            let Some(me) = me.upgrade() else { return };
+            let command = me.status.branch_command.borrow().clone();
+            match command.as_deref() {
+                Some(c) if c.starts_with("workbench:") => me.trigger_action(&c["workbench:".len()..]),
+                Some(c) if !c.is_empty() => me.run_mod_command(c, json!([]), |w, r| {
+                    if let Err(e) = r {
+                        w.status.set_message(&e);
+                    }
+                }),
+                _ => me.show_view(View::SourceControl),
             }
-            None => self.run_target.set_visible(false),
-        }
+        });
     }
 
     /// Élément de la barre d'état posé par un Mod : `{id, text, tooltip,
@@ -1059,6 +1116,17 @@ impl StatusBar {
         if id.is_empty() {
             return;
         }
+        // La branche du Mod Git prend la place de la branche intégrée, dans
+        // la barre d'outils.
+        if id == "git.branch" {
+            let command = e.get("command").and_then(Value::as_str).map(str::to_string);
+            *self.branch_command.borrow_mut() = if text.is_empty() { None } else { command };
+            if !text.is_empty() {
+                self.branch.set_text(text);
+                self.branch.set_tool_tip(e.get("tooltip").and_then(Value::as_str).unwrap_or_default());
+            }
+            return;
+        }
         let mut items = self.mod_items.borrow_mut();
         let existing = items.iter().position(|(i, _)| *i == id);
         if text.is_empty() {
@@ -1066,9 +1134,6 @@ impl StatusBar {
                 let (_, b) = items.remove(i);
                 self.mod_box.remove_widget(&b);
                 b.delete_later();
-            }
-            if id == "git.branch" {
-                self.branch_box.set_visible(true);
             }
             return;
         }
@@ -1106,13 +1171,12 @@ impl StatusBar {
         button.set_tool_tip(e.get("tooltip").and_then(Value::as_str).unwrap_or_default());
         let command = e.get("command").and_then(Value::as_str).unwrap_or_default().to_string();
         self.mod_commands.borrow_mut().insert(id.clone(), command);
-        if id == "git.branch" {
-            self.branch_box.set_visible(false);
-        }
     }
 
     fn update(&self, branch: Option<&str>, doc: Option<&DocInfo>, core: &str) {
-        self.branch.set_text(branch.unwrap_or("aucun dépôt Git"));
+        if self.branch_command.borrow().is_none() {
+            self.branch.set_text(branch.unwrap_or("pas de dépôt Git"));
+        }
         match doc {
             Some(d) => {
                 self.language.set_text(d.language);

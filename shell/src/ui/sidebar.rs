@@ -83,9 +83,8 @@ const VIEWS: [(View, StandardIcon, &str); 5] = [
 
 pub struct Sidebar {
     pub root: VBoxLayout,
-    /// Barre d'activité verticale (vues), à gauche de la barre latérale ;
-    /// elle reste visible quand la barre latérale est masquée.
-    pub bar: VBoxLayout,
+    /// Sélecteur de vue (une icône par vue), en haut du volet de gauche.
+    pub bar: HBoxLayout,
     current: Cell<usize>,
     /// Clic sur la vue déjà affichée, ou sur une vue quand la barre est
     /// masquée : afficher ou masquer la barre latérale.
@@ -159,7 +158,7 @@ impl Sidebar {
         let root: VBoxLayout = view.get("sidebar");
 
         // Sélecteur de vue.
-        let bar = VBoxLayout::new();
+        let bar = HBoxLayout::new();
         bar.set_object_name("activity-bar");
         let buttons: Vec<PushButton> = VIEWS
             .iter()
@@ -506,13 +505,9 @@ impl Sidebar {
         }
     }
 
-    /// Clic dans la barre d'activité : même vue -> masquer ; barre masquée
-    /// -> l'afficher sur cette vue.
+    /// Clic dans le sélecteur de vue : afficher cette vue (et le volet de
+    /// gauche s'il était masqué).
     fn on_activity(&self, i: usize) {
-        if self.visible.get() && self.current.get() == i {
-            self.toggle_requested.emit(&());
-            return;
-        }
         if !self.visible.get() {
             self.toggle_requested.emit(&());
         }

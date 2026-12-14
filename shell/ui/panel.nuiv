@@ -1,41 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Panneau du bas : Problèmes, Sortie, Terminal, Références, Débogage.
-  Des vues fixes, pas des documents : un sélecteur segmenté (boutons liés
-  GNOME, SelectorBar WinUI, NSSegmentedControl) au-dessus d'une pile de pages.
-  L'ordre des pages suit celui du sélecteur (voir shell/src/ui/panel.rs).
+  Panneau du bas, en deux volets côte à côte :
+  - à gauche, Terminal, Sortie, Références et Débogage : un sélecteur
+    segmenté (boutons liés GNOME, SelectorBar WinUI, NSSegmentedControl)
+    au-dessus d'une pile de pages, dans l'ordre du sélecteur
+    (voir shell/src/ui/panel.rs) ;
+  - à droite, les Problèmes, toujours visibles.
 -->
-<VBox id="panel">
-  <HBox id="panel-bar">
-    <Segmented id="panel-switcher">
-      <Item>Problèmes</Item>
-      <Item>Sortie</Item>
-      <Item>Terminal</Item>
-      <Item>Références</Item>
-      <Item>Débogage</Item>
-    </Segmented>
-    <Spacer/>
-  </HBox>
-  <Separator/>
-  <Stack id="panel-pages">
-    <VBox id="problems-page">
-      <VBox id="problems-empty" class="empty-page">
-        <Label>Aucun problème détecté dans les fichiers ouverts.</Label>
-        <Label class="dim">Les diagnostics viennent des serveurs de langage (LSP) lancés par les Mods.</Label>
-        <Spacer/>
+<HSplitter id="panel" keep="end" position="380">
+  <VBox id="panel-main" class="tool-pane">
+    <HBox id="panel-bar" class="pane-header">
+      <Segmented id="panel-switcher">
+        <Item>Terminal</Item>
+        <Item>Sortie</Item>
+        <Item>Références</Item>
+        <Item>Débogage</Item>
+      </Segmented>
+      <Spacer/>
+    </HBox>
+    <Stack id="panel-pages">
+      <VBox id="terminal-page"/>
+      <ScrollArea id="output-scroll">
+        <VBox id="output-box">
+          <Label id="output"/>
+        </VBox>
+      </ScrollArea>
+      <VBox id="results-page">
+        <Label id="results-title"/>
+        <List id="results-list"/>
       </VBox>
-      <List id="problems-list" visible="false"/>
+      <VBox id="debug-page"/>
+    </Stack>
+  </VBox>
+  <VBox id="problems-page" class="tool-pane">
+    <HBox class="pane-header">
+      <Label class="pane-title">Problèmes</Label>
+      <Label id="problems-count" class="dim"/>
+    </HBox>
+    <VBox id="problems-empty" class="empty-page">
+      <Label>Aucun problème détecté dans les fichiers ouverts.</Label>
+      <Label class="dim">Les diagnostics viennent des serveurs de langage (LSP) lancés par les Mods.</Label>
+      <Spacer/>
     </VBox>
-    <ScrollArea id="output-scroll">
-      <VBox id="output-box">
-        <Label id="output"/>
-      </VBox>
-    </ScrollArea>
-    <VBox id="terminal-page"/>
-    <VBox id="results-page">
-      <Label id="results-title"/>
-      <List id="results-list"/>
-    </VBox>
-    <VBox id="debug-page"/>
-  </Stack>
-</VBox>
+    <List id="problems-list" visible="false"/>
+  </VBox>
+</HSplitter>

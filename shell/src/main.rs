@@ -62,6 +62,8 @@ fn main() -> ExitCode {
     };
     let root = spec.folders[0].clone();
 
+    // Mêmes icônes et polices sur tous les OS (avant la création de l'interface).
+    ui::look::install();
     let app = nativeui::Application::new("org.europaide.EuropaIDE");
     ui::install_styles();
     let workbench = ui::Workbench::with_workspace(spec, core_version);
