@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "europa/base/json.hpp"
 
@@ -160,6 +161,37 @@ public:
     // Outil installe ? {name | names, paths, versionArgs, versionRegex,
     // version (plage)} -> {found, path, version, satisfies, output}.
     Json detect_tool(Json query);
+
+    // ── Mod API 1.3 : fichiers et documents ──
+    // Acces au disque par le Core, verifie par les permissions fs.read /
+    // fs.write (portee « paths ») ; le dossier du Mod est toujours lisible.
+    // Chemins absolus. Une ecriture previent l'interface et les autres Mods.
+    std::string read_file(const std::filesystem::path& path);
+    void write_file(const std::filesystem::path& path, std::string_view text);
+    Json stat(const std::filesystem::path& path);           // {exists, type, size, mtime}
+    Json list_dir(const std::filesystem::path& path);       // [{name, type}]
+    void make_dir(const std::filesystem::path& path);
+    void remove_path(const std::filesystem::path& path, bool recursive = false);
+    void rename_path(const std::filesystem::path& from, const std::filesystem::path& to);
+    // Surveillance (motifs relatifs aux dossiers de l'espace de travail) :
+    // `handler` recoit [{path, type: created|changed|deleted}] sur le fil de travail.
+    void watch_files(std::string id, std::vector<std::string> patterns, std::function<void(const Json& changes)> handler);
+    void unwatch_files(std::string_view id);
+    // Type de document d'un fichier : {type, candidates}.
+    Json document_type(const std::filesystem::path& path);
+    // Documents ouverts dans l'IDE ; texte courant (non enregistre compris).
+    Json open_documents();
+    Json document(const std::filesystem::path& path);  // {path, open, text, language?, version?}
+    // Modification (WorkspaceEdit LSP) appliquee par l'interface.
+    void apply_edit(Json workspace_edit, std::string_view label = {});
+    // Participant a l'enregistrement : avant chaque enregistrement d'un
+    // document concerne, `handler(path, language, text)` renvoie des TextEdit
+    // LSP (tableau, vide = rien). Delai court : l'enregistrement n'attend pas.
+    // Declarer aussi contributes.saveParticipants, ou appeler
+    // register_save_participant apres run().
+    using WillSaveHandler = std::function<Json(const std::filesystem::path& path, const std::string& language, const std::string& text)>;
+    void on_will_save(WillSaveHandler handler);
+    void register_save_participant(std::vector<std::string> languages, std::vector<std::string> patterns = {});
 
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);

@@ -699,6 +699,84 @@
               }
             }
           }
+        },
+        "documentTypes": {
+          "type": "array",
+          "description": "Types de documents reconnus (nom exact > extension la plus longue > motif, puis priorité). Un langage déclaré est aussi un type de document texte.",
+          "items": {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "language": {
+                "type": "string",
+                "description": "Langage du texte, s'il y en a un."
+              },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Extensions, point compris (« .uml.json »)."
+              },
+              "filenames": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Noms de fichiers exacts (« pom.xml »)."
+              },
+              "patterns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Motifs glob sur le nom ou le chemin."
+              },
+              "binary": {
+                "type": "boolean",
+                "default": false
+              },
+              "editor": {
+                "type": "string",
+                "description": "Éditeur spécialisé préféré (phase « éditeurs »)."
+              },
+              "priority": {
+                "type": "integer",
+                "default": 0
+              }
+            }
+          }
+        },
+        "saveParticipants": {
+          "type": "array",
+          "description": "Le Mod reçoit documents/willSave avant l'enregistrement des documents concernés et renvoie des TextEdit.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "languages": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "patterns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
         }
       }
     },

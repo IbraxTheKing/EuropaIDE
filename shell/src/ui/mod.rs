@@ -21,6 +21,7 @@
 mod assistant;
 mod code_editor;
 mod debug;
+mod documents;
 mod drops;
 mod editors;
 mod errors;
@@ -108,6 +109,9 @@ pub struct Workbench {
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
     task_definitions: RefCell<Vec<Value>>,
+    /// Participants des Mods à l'enregistrement, et documents en attente d'eux.
+    save_participants: RefCell<Vec<Value>>,
+    saving: RefCell<std::collections::HashSet<PathBuf>>,
     next_request: Cell<u64>,
     pending: RefCell<HashMap<u64, Box<dyn Fn(&Workbench, Result<Value, String>)>>>,
     lang: RefCell<language::LanguageState>,
@@ -204,6 +208,8 @@ impl Workbench {
             mod_commands: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
             task_definitions: RefCell::new(Vec::new()),
+            save_participants: RefCell::new(Vec::new()),
+            saving: RefCell::new(std::collections::HashSet::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
@@ -260,6 +266,7 @@ impl Workbench {
         wb.status.wire_branch(&wb);
         wb.wire_run_targets();
         wb.wire_drops();
+        wb.wire_documents();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
         wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("EUROPA_APP_VERSION"), wb.core_version));
@@ -404,6 +411,8 @@ impl Workbench {
                 }
             }
             "applyEdit" => self.on_apply_edit(e),
+            "documentTypes" => self.on_document_types(e),
+            "filesChanged" => self.on_files_changed(e),
             "debug" => self.on_debug_event(e),
             "result" => {
                 let id = e.get("requestId").and_then(Value::as_u64).unwrap_or(0);

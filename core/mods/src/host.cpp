@@ -15,6 +15,7 @@
 #include "europa/base/log.hpp"
 #include "europa/base/path.hpp"
 #include "europa/mods/manifest.hpp"
+#include "europa/mods/files.hpp"
 #include "europa/mods/semver.hpp"
 #include "europa/mods/settings.hpp"
 #include "europa/mods/tasks.hpp"
@@ -30,11 +31,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.2";
+constexpr std::string_view kModApi = "1.3";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -194,6 +195,17 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     std::map<std::string, std::set<std::string>> task_diagnostic_paths;
     // Resultats de tools/detect (cle : requete).
     std::map<std::string, Json> tool_cache;
+    // Surveillance des fichiers (abonnements « id.du.mod/id »).
+    std::unique_ptr<FileWatcher> watcher;
+    // Types de documents (contributes.documentTypes et languages) : {mod, ...}.
+    std::vector<Json> document_types;
+    // Participants a la sauvegarde : Mod, langages, motifs.
+    struct SaveParticipant {
+        std::size_t mod = 0;
+        std::vector<std::string> languages;
+        std::vector<std::string> patterns;
+    };
+    std::vector<SaveParticipant> save_participants;
     std::map<std::string, std::size_t> view_owner;
     std::deque<Json> events;
     std::function<void()> wakeup;
@@ -535,6 +547,349 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         refresh_settings(true);
         std::lock_guard lock(mutex);
         return Json{{"settings", mods[i].settings}};
+    }
+
+    // ── Documents et fichiers ──
+
+    static std::string lower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return s;
+    }
+
+    // Type de document d'un fichier : le plus precis (nom exact, puis
+    // extension la plus longue, puis motif), a priorite egale le premier Mod.
+    Json document_type(const std::string& path_utf8) const {
+        const auto p = path_from_utf8(path_utf8);
+        const std::string name = lower(path_to_utf8(p.filename()));
+        Json best;
+        int best_score = -1;
+        Json candidates = Json::array();
+        std::lock_guard lock(mutex);
+        for (const auto& t : document_types) {
+            int score = -1;
+            for (const auto& f : t.value("filenames", Json::array())) {
+                if (f.is_string() && lower(f.get<std::string>()) == name) score = std::max(score, 3000);
+            }
+            for (const auto& e : t.value("extensions", Json::array())) {
+                if (!e.is_string()) continue;
+                const auto ext = lower(e.get<std::string>());
+                if (name.size() > ext.size() && name.ends_with(ext)) score = std::max(score, 1000 + static_cast<int>(ext.size()));
+            }
+            for (const auto& g : t.value("patterns", Json::array())) {
+                if (g.is_string() && (glob_match(g.get<std::string>(), name) || glob_match(g.get<std::string>(), path_utf8))) score = std::max(score, 500);
+            }
+            if (score < 0) continue;
+            score += t.value("priority", 0);
+            candidates.push_back(t);
+            if (score > best_score) {
+                best_score = score;
+                best = t;
+            }
+        }
+        return Json{{"type", best}, {"candidates", std::move(candidates)}};
+    }
+
+    void load_document_types() {
+        std::lock_guard lock(mutex);
+        document_types.clear();
+        save_participants.clear();
+        for (std::size_t i = 0; i < mods.size(); ++i) {
+            const auto& m = mods[i];
+            if (!usable(m)) continue;
+            for (const auto& t : m.manifest.contributes.value("documentTypes", Json::array())) {
+                if (!t.is_object() || t.value("id", std::string()).empty()) continue;
+                Json j = t;
+                j["mod"] = m.manifest.id;
+                document_types.push_back(std::move(j));
+            }
+            // Un langage declare est aussi un type de document texte.
+            for (const auto& l : m.manifest.contributes.value("languages", Json::array())) {
+                if (!l.is_object() || l.value("id", std::string()).empty()) continue;
+                Json j{{"id", l["id"]},
+                       {"name", l.value("aliases", Json::array()).empty() ? l["id"] : l["aliases"][0]},
+                       {"language", l["id"]},
+                       {"extensions", l.value("extensions", Json::array())},
+                       {"filenames", l.value("filenames", Json::array())},
+                       {"mod", m.manifest.id},
+                       {"priority", -1}};  // un documentType explicite l'emporte
+                document_types.push_back(std::move(j));
+            }
+            for (const auto& sp : m.manifest.contributes.value("saveParticipants", Json::array())) {
+                SaveParticipant p{i, {}, {}};
+                for (const auto& l : sp.value("languages", Json::array())) {
+                    if (l.is_string()) p.languages.push_back(l.get<std::string>());
+                }
+                for (const auto& g : sp.value("patterns", Json::array())) {
+                    if (g.is_string()) p.patterns.push_back(g.get<std::string>());
+                }
+                save_participants.push_back(std::move(p));
+            }
+        }
+    }
+
+    void emit_document_types() {
+        Json types = Json::array(), participants = Json::array();
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& t : document_types) types.push_back(t);
+            for (const auto& p : save_participants) {
+                participants.push_back(Json{{"mod", mods[p.mod].manifest.id}, {"languages", p.languages}, {"patterns", p.patterns}});
+            }
+        }
+        emit(Json{{"type", "documentTypes"}, {"types", std::move(types)}, {"saveParticipants", std::move(participants)}});
+    }
+
+    // Le Mod i peut-il lire (write = false) ou ecrire ce chemin ? Son propre
+    // dossier est toujours lisible. Message d'erreur si refuse.
+    std::string check_fs(std::size_t i, const std::filesystem::path& path, bool write) const {
+        Manifest mf;
+        PathScope vars;
+        {
+            std::lock_guard lock(mutex);
+            mf = mods[i].manifest;
+            vars.workspace = config.workspace;
+            vars.folders = config.folders;
+            vars.mod_dir = mf.dir;
+        }
+        if (path.empty() || path.is_relative()) return "chemin absolu attendu";
+        if (!write && path_in_scope(path, Json::array({"${modDir}"}), vars)) return {};
+        const char* wanted = write ? "fs.write" : "fs.read";
+        const Permission* perm = mf.permission(wanted);
+        if (!perm && !write) perm = mf.permission("fs.write");  // ecrire implique lire
+        if (!perm) return mf.id + " n'a pas la permission " + wanted;
+        if (!path_in_scope(path, perm->scope.value("paths", Json::array()), vars)) {
+            return mf.id + " : " + path_to_utf8(path) + " hors de la portee de " + perm->id;
+        }
+        return {};
+    }
+
+    // Changements releves pour l'abonnement « id.du.mod/id ».
+    void on_watch(const std::string& sub, const std::vector<FileWatcher::Change>& changes) {
+        const auto slash = sub.find('/');
+        const std::string mod = sub.substr(0, slash), id = sub.substr(slash + 1);
+        Json list = Json::array();
+        for (const auto& c : changes) list.push_back(Json{{"path", c.path}, {"type", c.type}});
+        std::shared_ptr<rpc::ChildConnection> conn;
+        {
+            std::lock_guard lock(mutex);
+            if (auto i = find_locked(mod); i && mods[*i].state == State::Running) conn = mods[*i].conn;
+        }
+        if (conn) conn->peer().notify("fs/didChange", Json{{"id", id}, {"changes", std::move(list)}});
+    }
+
+    // Fichiers modifies par le Core (fs/*) ou l'interface : Mods et bus prevenus.
+    void files_changed(const Json& changes, const std::string& source) {
+        if (changes.empty()) return;
+        emit(Json{{"type", "filesChanged"}, {"changes", changes}, {"source", source}});
+        publish("core.files.changed", Json{{"changes", changes}, {"source", source}}, "core");
+    }
+
+    rpc::Result fs_request(std::size_t i, const std::string& op, const Json& params) {
+        auto fail = [](int code, std::string m) -> rpc::Result { return std::unexpected(rpc::ResponseError{code, std::move(m), nullptr}); };
+        const auto path = path_from_utf8(params.value("path", std::string()));
+        const bool write = op == "write" || op == "mkdir" || op == "delete" || op == "rename";
+        if (auto err = check_fs(i, path, write); !err.empty()) return fail(kPermissionDenied, err);
+        std::error_code ec;
+        const std::string id = mod_id(i);
+        if (op == "stat") {
+            const auto st = std::filesystem::status(path, ec);
+            if (ec || !std::filesystem::exists(st)) return Json{{"exists", false}};
+            Json j{{"exists", true}, {"type", std::filesystem::is_directory(st) ? "directory" : "file"}};
+            if (!std::filesystem::is_directory(st)) j["size"] = std::filesystem::file_size(path, ec);
+            const auto t = std::filesystem::last_write_time(path, ec);
+            j["mtime"] = std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+            return j;
+        }
+        if (op == "list") {
+            Json out = Json::array();
+            for (auto it = std::filesystem::directory_iterator(path, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                std::error_code e2;
+                out.push_back(Json{{"name", path_to_utf8(it->path().filename())}, {"type", it->is_directory(e2) ? "directory" : "file"}});
+            }
+            if (ec) return fail(rpc::codes::InvalidParams, path_to_utf8(path) + " : " + ec.message());
+            return out;
+        }
+        if (op == "read") {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return fail(rpc::codes::InvalidParams, "lecture impossible : " + path_to_utf8(path));
+            std::stringstream ss;
+            ss << in.rdbuf();
+            std::string data = ss.str();
+            if (params.value("encoding", std::string("utf8")) == "base64") return Json{{"base64", base64_encode(data)}};
+            return Json{{"text", std::move(data)}};
+        }
+        if (op == "write") {
+            const bool existed = std::filesystem::exists(path, ec);
+            std::string data;
+            if (params.contains("base64")) {
+                data = base64_decode(params.value("base64", std::string()));
+            } else {
+                data = params.value("text", std::string());
+            }
+            if (params.value("createParents", true)) std::filesystem::create_directories(path.parent_path(), ec);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (!out) return fail(rpc::codes::InvalidParams, "ecriture impossible : " + path_to_utf8(path));
+            out << data;
+            out.close();
+            files_changed(Json::array({Json{{"path", path_to_utf8(path)}, {"type", existed ? "changed" : "created"}}}), id);
+            return Json::object();
+        }
+        if (op == "mkdir") {
+            std::filesystem::create_directories(path, ec);
+            if (ec) return fail(rpc::codes::InvalidParams, ec.message());
+            files_changed(Json::array({Json{{"path", path_to_utf8(path)}, {"type", "created"}}}), id);
+            return Json::object();
+        }
+        if (op == "delete") {
+            if (params.value("recursive", false)) {
+                std::filesystem::remove_all(path, ec);
+            } else {
+                std::filesystem::remove(path, ec);
+            }
+            if (ec) return fail(rpc::codes::InvalidParams, ec.message());
+            files_changed(Json::array({Json{{"path", path_to_utf8(path)}, {"type", "deleted"}}}), id);
+            return Json::object();
+        }
+        if (op == "rename") {
+            const auto to = path_from_utf8(params.value("to", std::string()));
+            if (auto err = check_fs(i, to, true); !err.empty()) return fail(kPermissionDenied, err);
+            std::filesystem::create_directories(to.parent_path(), ec);
+            std::filesystem::rename(path, to, ec);
+            if (ec) return fail(rpc::codes::InvalidParams, ec.message());
+            files_changed(Json::array({Json{{"path", path_to_utf8(path)}, {"type", "deleted"}, {"renamedTo", path_to_utf8(to)}},
+                                       Json{{"path", path_to_utf8(to)}, {"type", "created"}, {"renamedFrom", path_to_utf8(path)}}}),
+                          id);
+            return Json::object();
+        }
+        return fail(rpc::codes::MethodNotFound, "fs/" + op);
+    }
+
+    static std::string base64_encode(std::string_view in) {
+        static constexpr char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        unsigned v = 0;
+        int bits = -6;
+        for (unsigned char c : in) {
+            v = (v << 8) + c;
+            bits += 8;
+            while (bits >= 0) {
+                out += t[(v >> bits) & 0x3F];
+                bits -= 6;
+            }
+        }
+        if (bits > -6) out += t[((v << 8) >> (bits + 8)) & 0x3F];
+        while (out.size() % 4) out += '=';
+        return out;
+    }
+
+    static std::string base64_decode(std::string_view in) {
+        std::string out;
+        unsigned v = 0;
+        int bits = -8;
+        for (char c : in) {
+            int d;
+            if (c >= 'A' && c <= 'Z') d = c - 'A';
+            else if (c >= 'a' && c <= 'z') d = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') d = c - '0' + 52;
+            else if (c == '+') d = 62;
+            else if (c == '/') d = 63;
+            else continue;
+            v = (v << 6) + static_cast<unsigned>(d);
+            bits += 6;
+            if (bits >= 0) {
+                out += static_cast<char>((v >> bits) & 0xFF);
+                bits -= 8;
+            }
+        }
+        return out;
+    }
+
+    // Chemins touches par un WorkspaceEdit (changes et documentChanges).
+    static std::vector<std::filesystem::path> edit_paths(const Json& edit) {
+        std::vector<std::filesystem::path> out;
+        const Json changes = edit.value("changes", Json::object());
+        for (const auto& [uri, edits] : changes.items()) out.push_back(uri_to_path(uri));
+        for (const auto& dc : edit.value("documentChanges", Json::array())) {
+            if (dc.contains("textDocument")) out.push_back(uri_to_path(dc["textDocument"].value("uri", std::string())));
+            for (const char* k : {"uri", "oldUri", "newUri"}) {
+                if (dc.contains(k)) out.push_back(uri_to_path(dc.value(k, std::string())));
+            }
+        }
+        return out;
+    }
+
+    // Avant l'enregistrement : modifications des Mods participants.
+    void will_save(const Json& msg) {
+        const std::string path = msg.value("path", std::string());
+        std::string language = msg.value("language", std::string());
+        const Json request_id = msg.value("requestId", Json());
+        std::vector<std::size_t> targets;
+        std::string text;
+        {
+            std::lock_guard lock(mutex);
+            if (auto d = docs.find(path); d != docs.end()) {
+                text = d->second.text;
+                if (language.empty()) language = d->second.language;
+            }
+            const std::string name = path_to_utf8(path_from_utf8(path).filename());
+            for (const auto& p : save_participants) {
+                bool match = p.languages.empty() && p.patterns.empty();
+                for (const auto& l : p.languages) match = match || l == language || l == "*";
+                for (const auto& g : p.patterns) match = match || glob_match(g, name) || glob_match(g, path);
+                if (match && usable(mods[p.mod]) && std::find(targets.begin(), targets.end(), p.mod) == targets.end()) targets.push_back(p.mod);
+            }
+        }
+        struct Collect {
+            std::mutex m;
+            Json edits = Json::array();
+            Json participants = Json::array();
+            std::size_t pending = 0;
+            bool sent = false;
+        };
+        auto col = std::make_shared<Collect>();
+        col->pending = targets.size();
+        std::weak_ptr<Impl> weak = weak_from_this();
+        const std::string uri = path_to_uri(path_from_utf8(path));
+        auto send = [weak, col, request_id, uri, path]() {
+            auto self = weak.lock();
+            Json result;
+            {
+                std::lock_guard lock(col->m);
+                if (col->sent) return;
+                col->sent = true;
+                Json changes = Json::object();
+                if (!col->edits.empty()) changes[uri] = col->edits;
+                result = Json{{"path", path}, {"edit", {{"changes", changes}}}, {"participants", col->participants}};
+            }
+            if (self) self->emit(Json{{"type", "result"}, {"requestId", request_id}, {"result", std::move(result)}});
+        };
+        if (targets.empty()) {
+            send();
+            return;
+        }
+        // Delai global : l'enregistrement ne doit jamais attendre longtemps.
+        const auto budget = std::chrono::milliseconds(msg.value("timeoutMs", 1500));
+        std::thread([send, budget] {
+            std::this_thread::sleep_for(budget);
+            send();
+        }).detach();
+        for (auto i : targets) {
+            const std::string id = mod_id(i);
+            deliver(i, Outgoing{"documents/willSave", Json{{"path", path}, {"language", language}, {"text", text}, {"reason", msg.value("reason", std::string("manual"))}},
+                                true, nullptr, [col, send, id](rpc::Result r) {
+                                    bool last = false;
+                                    {
+                                        std::lock_guard lock(col->m);
+                                        if (r) {
+                                            const Json edits = r->is_array() ? *r : r->value("edits", Json::array());
+                                            for (const auto& e : edits) col->edits.push_back(e);
+                                            if (!edits.empty()) col->participants.push_back(id);
+                                        }
+                                        last = --col->pending == 0;
+                                    }
+                                    if (last) send();
+                                }});
+        }
     }
 
     // ── Taches ──
@@ -1288,6 +1643,91 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!self) return respond(rpc_error("hote arrete"));
             std::thread([self, params, respond] { respond(self->detect_tool(params)); }).detach();
         });
+        for (const char* op : {"read", "write", "stat", "list", "mkdir", "delete", "rename"}) {
+            peer.on_request_async(std::string("fs/") + op, [weak, i, op = std::string(op)](const Json& params, rpc::Responder respond) {
+                auto self = weak.lock();
+                if (!self) return respond(rpc_error("hote arrete"));
+                // Disque : hors du fil de lecture et du fil de travail.
+                std::thread([self, i, op, params, respond] { respond(self->fs_request(i, op, params)); }).detach();
+            });
+        }
+        peer.on_request("fs/watch", [weak, i, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self || !self->watcher) return nullptr;
+            {
+                std::lock_guard lock(self->mutex);
+                const auto& mf = self->mods[i].manifest;
+                if (!mf.permission("fs.read") && !mf.permission("fs.write")) throw rpc::RpcException(kPermissionDenied, id + " n'a pas la permission fs.read");
+            }
+            std::vector<std::string> patterns;
+            for (const auto& p : params.value("patterns", Json::array())) {
+                if (p.is_string()) patterns.push_back(p.get<std::string>());
+            }
+            if (patterns.empty()) throw rpc::RpcException(rpc::codes::InvalidParams, "patterns requis");
+            self->watcher->watch(id + "/" + params.value("id", std::string("defaut")), std::move(patterns));
+            return Json::object();
+        });
+        peer.on_request("fs/unwatch", [weak, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (self && self->watcher) self->watcher->unwatch(id + "/" + params.value("id", std::string("defaut")));
+            return Json::object();
+        });
+        peer.on_request("documents/typeOf", [weak](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            return self->document_type(params.value("path", std::string()));
+        });
+        peer.on_request("documents/list", [weak](const Json&) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return Json::array();
+            std::lock_guard lock(self->mutex);
+            Json out = Json::array();
+            for (const auto& [path, d] : self->docs) out.push_back(Json{{"path", path}, {"language", d.language}, {"version", d.version}});
+            return out;
+        });
+        peer.on_request_async("documents/get", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            const std::string path = params.value("path", std::string());
+            {
+                std::lock_guard lock(self->mutex);
+                if (auto d = self->docs.find(path); d != self->docs.end()) {
+                    return respond(Json{{"path", path}, {"open", true}, {"language", d->second.language}, {"version", d->second.version}, {"text", d->second.text}});
+                }
+            }
+            std::thread([self, i, path, respond] {
+                auto r = self->fs_request(i, "read", Json{{"path", path}});
+                if (!r) return respond(std::move(r));
+                respond(Json{{"path", path}, {"open", false}, {"text", (*r)["text"]}});
+            }).detach();
+        });
+        peer.on_request("documents/applyEdit", [weak, i, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            const Json edit = params.value("edit", Json::object());
+            for (const auto& p : edit_paths(edit)) {
+                if (auto err = self->check_fs(i, p, true); !err.empty()) throw rpc::RpcException(kPermissionDenied, err);
+            }
+            self->emit(Json{{"type", "applyEdit"}, {"server", id}, {"label", params.value("label", std::string())}, {"edit", edit}});
+            return Json::object();
+        });
+        peer.on_request("documents/registerSaveParticipant", [weak, i](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            {
+                std::lock_guard lock(self->mutex);
+                SaveParticipant p{i, {}, {}};
+                for (const auto& l : params.value("languages", Json::array())) {
+                    if (l.is_string()) p.languages.push_back(l.get<std::string>());
+                }
+                for (const auto& g : params.value("patterns", Json::array())) {
+                    if (g.is_string()) p.patterns.push_back(g.get<std::string>());
+                }
+                self->save_participants.push_back(std::move(p));
+            }
+            self->schedule([self] { self->emit_document_types(); });
+            return Json::object();
+        });
         peer.on_request_async("settings/update", [weak, i](const Json& params, rpc::Responder respond) {
             auto self = weak.lock();
             if (!self) return respond(rpc_error("hote arrete"));
@@ -1461,8 +1901,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (final_state == State::Disabled) m.state = State::Disabled;
             c = m.conn;
         }
-        // Les taches d'un Mod desactive s'arretent avec lui.
+        // Les taches et surveillances d'un Mod desactive s'arretent avec lui.
         if (final_state == State::Disabled && task_manager) task_manager->cancel_owner(mod_id(i));
+        if (final_state == State::Disabled && watcher) watcher->unwatch_prefix(mod_id(i) + "/");
         if (c) {
             (void)c->peer().call("shutdown", nullptr, std::chrono::milliseconds(1500));
             c->peer().notify("exit", nullptr);
@@ -2061,6 +2502,26 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             } else if (!r) {
                 message("error", r.error().message);
             }
+        } else if (type == "willSave") {
+            will_save(msg);
+        } else if (type == "documentType") {
+            emit(Json{{"type", "result"}, {"requestId", msg.value("requestId", Json())}, {"result", document_type(msg.value("path", std::string()))}});
+        } else if (type == "didCreateFiles" || type == "didDeleteFiles" || type == "didRenameFiles") {
+            // Operations de l'interface (explorateur) : Mods, bus, surveillance.
+            const std::string kind = type == "didCreateFiles" ? "created" : type == "didDeleteFiles" ? "deleted" : "renamed";
+            Json params{{"files", msg.value("files", Json::array())}};
+            broadcast("workspace/" + type, params);
+            Json changes = Json::array();
+            for (const auto& f : params["files"]) {
+                if (kind == "renamed") {
+                    changes.push_back(Json{{"path", f.value("from", std::string())}, {"type", "deleted"}, {"renamedTo", f.value("to", std::string())}});
+                    changes.push_back(Json{{"path", f.value("to", std::string())}, {"type", "created"}, {"renamedFrom", f.value("from", std::string())}});
+                } else {
+                    changes.push_back(Json{{"path", f.is_string() ? f.get<std::string>() : f.value("path", std::string())}, {"type", kind}});
+                }
+            }
+            publish("core.files." + kind, params, "ui");
+            publish("core.files.changed", Json{{"changes", changes}, {"source", "ui"}}, "core");
         } else if (type == "cancelTask") {
             if (task_manager) (void)task_manager->cancel(msg.value("runId", std::string()));
         } else if (type == "reloadSettings") {
@@ -2256,6 +2717,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         const Json event{{"event", {{"added", added}, {"removed", removed}}}};
         for (auto& s : sessions) s->notify("workspace/didChangeWorkspaceFolders", event);
         broadcast("workspace/didChangeFolders", workspace_json());
+        if (watcher) watcher->set_roots(roots());
         publish("core.workspace.foldersChanged", Json{{"workspace", workspace_json()}, {"added", added}, {"removed", removed}}, "core");
         scan_workspace();
     }
@@ -2387,9 +2849,18 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
         }
         for (auto& [i, spec] : declared) register_server(i, std::move(spec));
+        {
+            std::weak_ptr<Impl> weak = weak_from_this();
+            watcher = std::make_unique<FileWatcher>([weak](const std::string& sub, const std::vector<FileWatcher::Change>& changes) {
+                if (auto self = weak.lock()) self->on_watch(sub, changes);
+            });
+            watcher->set_roots(roots());
+        }
+        load_document_types();
         emit_list();
         emit_commands();
         emit_task_definitions();
+        emit_document_types();
         scan_workspace();
     }
 
@@ -2407,6 +2878,12 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             stopping_tasks = std::move(task_manager);
         }
         stopping_tasks.reset();
+        std::unique_ptr<FileWatcher> stopping_watcher;
+        {
+            std::lock_guard lock(mutex);
+            stopping_watcher = std::move(watcher);
+        }
+        stopping_watcher.reset();
         debug_stop();
         // Arret en parallele : chaque Mod a droit a son delai de grace.
         std::vector<std::thread> stoppers;

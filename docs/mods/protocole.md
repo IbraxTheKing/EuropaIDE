@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.2)
+# Protocole des Mods hors processus (Mod API 1.3)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -279,6 +279,66 @@ Lancer une tâche ponctuelle, ou une tâche nommée, demande `process.spawn`
 Interface : `{"type": "runTask", "task" | tâche, "requestId"}`,
 `{"type": "cancelTask", "runId"}` ; elle reçoit `tasks` (`{definitions}`)
 et `task` (chaque évènement, sortie comprise).
+
+## Mod API 1.3 : documents et fichiers
+
+Les fichiers passent par le Core, qui vérifie les permissions, prévient
+l'interface et les autres Mods. `host.capabilities` contient `documents`
+et `files`.
+
+### Accès au disque
+
+Chemins absolus (UTF-8). Lire demande `fs.read`, écrire `fs.write` (qui
+permet aussi de lire). La portée `paths` liste des dossiers (tout leur
+contenu) ou des motifs ; variables `${workspace}` (chaque dossier de
+l'espace de travail), `${modDir}`, `${home}`. Portée absente : tout chemin.
+Le dossier du Mod est toujours lisible. Un refus répond l'erreur `-32010`.
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `fs/read` `{path, encoding: "utf8" \| "base64"}` | `{text}` ou `{base64}` |
+| Mod → hôte | requête `fs/write` `{path, text \| base64, createParents}` | écrit (dossiers parents créés par défaut) |
+| Mod → hôte | requête `fs/stat` `{path}` | `{exists, type, size, mtime}` |
+| Mod → hôte | requête `fs/list` `{path}` | `[{name, type}]` |
+| Mod → hôte | requêtes `fs/mkdir`, `fs/delete` `{path, recursive}`, `fs/rename` `{path, to}` | les deux chemins de `rename` sont vérifiés |
+| Mod → hôte | requête `fs/watch` `{id, patterns}` | surveillance ; motifs relatifs aux dossiers de l'espace de travail (`*` traverse les `/`) ; `.git`, `node_modules`, `build`… ignorés |
+| Mod → hôte | requête `fs/unwatch` `{id}` | |
+| hôte → Mod | notification `fs/didChange` `{id, changes: [{path, type}]}` | `created`, `changed`, `deleted` (relevés périodiques, portables) |
+
+Chaque écriture du Core émet vers l'interface `{"type": "filesChanged",
+changes, source}` et publie `core.files.changed`.
+
+### Types de documents
+
+`contributes.documentTypes` : `{id, name, language, extensions, filenames,
+patterns, binary, editor, priority}`. Chaque langage déclaré est aussi un
+type de document (priorité -1). Le type d'un fichier est le plus précis :
+nom exact, puis extension la plus longue, puis motif ; ensuite la
+priorité. L'interface reçoit `documentTypes` (`{types, saveParticipants}`)
+et peut demander `{"type": "documentType", path, requestId}`.
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `documents/typeOf` `{path}` | `{type, candidates}` |
+| Mod → hôte | requête `documents/list` | documents ouverts `[{path, language, version}]` |
+| Mod → hôte | requête `documents/get` `{path}` | texte courant, non enregistré compris (`open: true`), sinon lu sur le disque (`fs.read`) |
+| Mod → hôte | requête `documents/applyEdit` `{edit, label}` | WorkspaceEdit LSP appliqué par l'interface ; `fs.write` vérifié pour chaque fichier |
+| Mod → hôte | requête `documents/registerSaveParticipant` `{languages, patterns}` | comme `contributes.saveParticipants` |
+| hôte → Mod | requête `documents/willSave` `{path, language, text, reason}` | le Mod renvoie des `TextEdit` à appliquer avant l'enregistrement |
+
+### Avant l'enregistrement
+
+L'interface envoie `{"type": "willSave", path, language, requestId}` ;
+l'hôte interroge les participants concernés et répond `{path, edit,
+participants}` en 1,5 s au plus (un participant trop lent est ignoré).
+L'interface applique `edit` puis enregistre.
+
+### Opérations de l'explorateur
+
+L'interface signale `didCreateFiles` / `didDeleteFiles` (`{files: [path]}`)
+et `didRenameFiles` (`{files: [{from, to}]}`) : les Mods reçoivent
+`workspace/didCreateFiles`… et le bus `core.files.created|deleted|renamed`
+puis `core.files.changed`.
 
 ## Débogage
 

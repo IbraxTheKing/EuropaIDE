@@ -93,6 +93,10 @@ pub struct Editors {
     /// Modèle d'IA disponible : complétion en ligne et entrées « Assistant »
     /// du menu contextuel.
     ai: Cell<AiMenu>,
+    /// Avant l'enregistrement demandé d'un document texte : si le crochet
+    /// renvoie true, il appellera lui-même `save_path_now` (participants
+    /// des Mods : modifications appliquées d'abord).
+    pub before_save: RefCell<Option<Rc<dyn Fn(&Path) -> bool>>>,
 }
 
 /// Ce que l'IA propose dans l'éditeur.
@@ -130,6 +134,7 @@ impl Editors {
             context_command: Signal::new(),
             hover_requested: Signal::new(),
             generate_requested: Signal::new(),
+            before_save: RefCell::new(None),
             choices_checked: Signal::new(),
             inline_requested: Signal::new(),
             ai: Cell::new(AiMenu::default()),
@@ -512,7 +517,33 @@ impl Editors {
 
     pub fn save_current(&self) {
         if let Some(i) = self.tabs.current_index() {
-            self.save(i);
+            self.save_requested(i);
+        }
+    }
+
+    /// Enregistrement demandé : passe d'abord par `before_save`.
+    fn save_requested(&self, i: usize) -> bool {
+        let path = {
+            let docs = self.docs.borrow();
+            match docs.get(i) {
+                Some(Doc { page: Page::Editor(..), path: Some(p), .. }) => Some(p.clone()),
+                _ => None,
+            }
+        };
+        let hook = self.before_save.borrow().clone();
+        if let (Some(path), Some(hook)) = (path, hook) {
+            if hook(&path) {
+                return true;
+            }
+        }
+        self.save(i)
+    }
+
+    /// Enregistre tout de suite le document `path` s'il est encore ouvert.
+    pub fn save_path_now(&self, path: &Path) -> bool {
+        match self.index_of(path) {
+            Some(i) => self.save(i),
+            None => false,
         }
     }
 
@@ -520,7 +551,7 @@ impl Editors {
         let n = self.docs.borrow().len();
         let mut saved = 0;
         for i in 0..n {
-            if self.docs.borrow()[i].modified && self.save(i) {
+            if self.docs.borrow()[i].modified && self.save_requested(i) {
                 saved += 1;
             }
         }

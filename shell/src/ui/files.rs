@@ -136,6 +136,7 @@ impl Workbench {
             } else {
                 match workspace::create_dir(&path) {
                     Ok(()) => {
+                        me.files_created(std::slice::from_ref(&path));
                         me.sidebar.expand(&path);
                         me.sidebar.set_focused(Some(path.clone()));
                         me.sidebar.refresh_tree();
@@ -288,6 +289,7 @@ impl Workbench {
         let done = if !from.exists() && to.exists() { Ok(()) } else { workspace::rename(from, to) };
         match done {
             Ok(()) => {
+                self.file_renamed(from, to);
                 self.sidebar.renamed(from, to);
                 self.editors.path_renamed(from, to);
                 // Les documents ouverts modifiés par la refactorisation sont
@@ -343,6 +345,7 @@ impl Workbench {
     }
 
     fn after_delete(&self, path: &Path, name: &str) {
+        self.files_deleted(&[path.to_path_buf()]);
         self.sidebar.removed(path);
         self.editors.path_deleted(path);
         self.refresh_status();
