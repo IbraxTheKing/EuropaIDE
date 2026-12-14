@@ -10,8 +10,14 @@
 #
 # Les paquets sont des artefacts du workflow (onglet Actions, 14 jours).
 # Sur un tag de version (v0.1.0, 0.1.0…), ils sont aussi attachés à la
-# release GitHub du tag, créée si besoin. Pour une release dont le tag existe
-# déjà : Actions > Éditions > Run workflow, avec le nom du tag.
+# release GitHub du tag, créée si besoin.
+#
+# Release en un clic : Actions > Éditions > Run workflow, choisir la branche
+# (main), écrire la version (ex. 0.1.0). Si le tag n'existe pas, il est créé
+# sur le dernier commit de la branche choisie ; s'il existe, c'est son commit
+# qui est construit. Toutes les éditions sont construites sur les 3 systèmes,
+# puis la release est créée avec tous les paquets. Elle n'est publiée que si
+# tous les paquets ont réussi.
 #
 # Les runners macOS et Windows coûtent cher en minutes sur un dépôt privé :
 # sur une pull request, le workflow ne tourne que si la construction ou
@@ -35,9 +41,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release à compléter (vide : paquets en artefacts seulement)"
+        description: "Version à publier, ex. 0.1.0 (tag créé s'il n'existe pas ; vide : paquets en artefacts seulement)"
         required: false
         default: ""
+      prerelease:
+        description: "Marquer la release comme pré-version"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -50,8 +60,38 @@ env:
   VCPKG_COMMIT: ba0a3af9dbabc56fb515bf9d43f0ab12f95668f0  # = builtin-baseline de vcpkg.json
 
 jobs:
+  # Lancement manuel avec une version : crée le tag s'il n'existe pas encore,
+  # sur le commit de la branche choisie. (Un tag créé avec le jeton du
+  # workflow ne relance pas ce workflow : pas de double construction.)
+  tag:
+    name: Tag
+    if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Créer le tag si besoin
+        shell: bash
+        run: |
+          if ! git check-ref-format "refs/tags/$TAG"; then
+            echo "::error::Nom de tag invalide : $TAG"; exit 1
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::notice::Le tag $TAG existe déjà : son commit est construit."
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
+            echo "::notice::Tag $TAG créé sur $GITHUB_SHA ($GITHUB_REF_NAME)."
+          fi
+
   package:
     name: ${{ matrix.edition }} · ${{ matrix.platform.name }}
+    needs: tag
+    # Tourne aussi quand le job tag est ignoré (push, pull request…).
+    if: ${{ !cancelled() && needs.tag.result != 'failure' }}
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -145,7 +185,10 @@ jobs:
   release:
     name: Release
     needs: package
-    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    # Uniquement si tous les paquets (toutes éditions, tous systèmes) ont réussi.
+    if: >-
+      !cancelled() && needs.package.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.tag != ''))
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -153,6 +196,7 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      PRERELEASE: ${{ inputs.prerelease && '--prerelease' || '' }}
     steps:
       - name: Récupérer les paquets
         uses: actions/download-artifact@v4
@@ -166,6 +210,9 @@ jobs:
         run: |
           ls -l paquets
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "EuropaIDE $TAG" --generate-notes
+            gh release create "$TAG" --verify-tag --title "EuropaIDE $TAG" --generate-notes $PRERELEASE
           fi
           gh release upload "$TAG" paquets/* --clobber
+          echo "### Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
+          (cd paquets && ls -1) | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
