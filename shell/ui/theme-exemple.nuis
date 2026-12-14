@@ -1,0 +1,37 @@
+// Exemple de thème EuropaIDE.
+//
+// Copiez ce fichier sous le nom theme.nuis dans votre dossier de configuration :
+//   Linux   : ~/.config/europaide/theme.nuis
+//   Windows : %APPDATA%\EuropaIDE\theme.nuis
+//   macOS   : ~/Library/Application Support/EuropaIDE/theme.nuis
+// Il s'applique après ui/europaide.nuis et se recharge à chaque enregistrement.
+// Langage : external/nativeui/docs/vues-et-styles.md.
+
+// Barre d'état un peu plus aérée, textes à l'accent du système.
+#status-bar { margin: 2 12; }
+#status-bar Label { tone: accent; }
+
+// Titre de la barre latérale plus visible.
+#sidebar-title { text-style: heading; tone: neutral; }
+
+// Éditeur : police plus grande et fond « papier » en clair.
+Canvas.code-editor { font: monospace 15; }
+
+@scheme light {
+    Canvas.code-editor {
+        --editor-background: #fbf7ee;
+        --editor-current-line: #f1ead8;
+        --syntax-keyword: #0033b3;
+        --syntax-string: #067d17;
+        --syntax-comment: #8c8c8c;
+    }
+}
+
+@scheme dark {
+    Canvas.code-editor {
+        --editor-background: #1b1d21;
+        --editor-current-line: #23262b;
+        --syntax-keyword: #cf8e6d;
+        --syntax-string: #6aab73;
+    }
+}

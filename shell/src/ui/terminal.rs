@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use nativeui::prelude::*;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
-const FONT_SIZE: f32 = 13.0;
 const SCROLLBACK: usize = 5000;
 const PAD: f32 = 6.0;
 
@@ -73,7 +72,8 @@ impl Terminal {
         let canvas = Canvas::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        canvas.set_font(CanvasFont { family: FontFamily::Monospace, size: FONT_SIZE });
+        // Police : règle `Canvas.terminal` de ui/europaide.nuis.
+        canvas.add_class("terminal");
         canvas.set_cursor(CursorShape::Text);
         canvas.capture_shortcuts(CAPTURED);
         root.add_widget(&canvas);

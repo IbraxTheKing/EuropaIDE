@@ -742,12 +742,14 @@ impl DiagramView {
                     _ => {}
                 }
             }
-            PointerPhase::Up => {
+            // Geste interrompu (capture perdue) : comme un relâchement.
+            PointerPhase::Up | PointerPhase::Cancel => {
                 let drag = std::mem::replace(&mut self.st.borrow_mut().drag, Drag::None);
                 if let Drag::Class { moved: true, .. } = drag {
                     self.changed();
                 }
             }
+            PointerPhase::Enter | PointerPhase::Leave => {}
         }
     }
 

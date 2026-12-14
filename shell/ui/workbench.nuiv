@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Fenêtre principale d'EuropaIDE (« workbench »).
+
+  ┌ barre de titre native : EuropaIDE — dossier · Construire · Exécuter · ☰ ┐
+  ├──┬───────────┬──────────────────────────────────────────────────────────┤
+  │▣ │EXPLORATEUR│ main.rs ●  CMakeLists.txt ×                              │
+  │⌕ │▸ core     │   éditeurs                                               │
+  │⑂ │▾ shell    ├──────────────────────────────────────────────────────────┤
+  │▷ │  main.rs  │ Problèmes · Sortie · Terminal                            │
+  ├──┴───────────┴──────────────────────────────────────────────────────────┤
+  │ ⑂ main                               Rust · UTF-8 · LF · Core 0.1.0     │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  Chaque élément est un widget natif de l'OS (NativeUI). Les emplacements
+  (<Slot>) sont remplis par le code Rust : barre d'activité, barre latérale
+  (sidebar.nuiv), onglets des éditeurs, panneau du bas (panel.nuiv).
+  L'apparence est dans europaide.nuis.
+-->
+<VBox id="workbench">
+  <HBox id="main-row">
+    <Slot id="activity-bar"/>
+    <!-- La barre latérale garde sa largeur, le panneau du bas sa hauteur. -->
+    <HSplitter id="side-split" keep="start" position="280">
+      <Slot id="sidebar"/>
+      <VSplitter id="panel-split" keep="end" position="200">
+        <Slot id="editors"/>
+        <Slot id="panel"/>
+      </VSplitter>
+    </HSplitter>
+  </HBox>
+  <Separator/>
+  <HBox id="status-bar">
+    <HBox id="branch-box">
+      <Icon icon="branch"/>
+      <Label id="branch"/>
+    </HBox>
+    <!-- Éléments posés par les Mods (branche Git, conteneurs…). -->
+    <HBox id="mod-items"/>
+    <Button id="run-target" icon="play" visible="false" action="run.choose_target"
+            tooltip="Fichier exécuté par F5 et Ctrl+F5 (cliquer pour en choisir un autre)"/>
+    <Label id="message" class="dim"/>
+    <Spacer/>
+    <Label id="position"/>
+    <Label id="language"/>
+    <Label id="encoding">UTF-8</Label>
+    <Label id="eol"/>
+    <Label id="core" class="dim"/>
+  </HBox>
+</VBox>
