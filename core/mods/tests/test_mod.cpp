@@ -5,6 +5,7 @@
 #include <map>
 #include <cstdlib>
 #include <thread>
+#include <vector>
 
 #include "europa/rpc/stdio.hpp"
 
@@ -49,6 +50,12 @@ int main() {
         if (cmd == "settings") return respond(init["settings"]);
         if (cmd == "init") return respond(init);
         if (cmd == "crash") std::exit(3);
+        if (cmd == "allocate") {
+            // Memoire residente reelle : chaque page est ecrite.
+            static std::vector<std::vector<char>> held;
+            held.emplace_back(static_cast<std::size_t>(arg(0).get<int>()) * 1024 * 1024, 'x');
+            return respond(eu::Json(held.size()));
+        }
         if (cmd == "dyn") return respond(eu::Json("dynamique"));
         if (cmd == "run") return ask("commands/execute", {{"command", arg(0)}, {"args", arg(1).is_null() ? eu::Json::array() : arg(1)}}, respond);
         if (cmd == "subscribe") return ask("events/subscribe", {{"events", args}}, respond);

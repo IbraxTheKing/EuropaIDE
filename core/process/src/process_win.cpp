@@ -15,6 +15,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+// Apres windows.h.
+#include <psapi.h>
 
 #include <algorithm>
 #include <cwctype>
@@ -352,6 +354,18 @@ Expected<std::filesystem::path> find_executable(std::string_view name) {
         start = semi + 1;
     }
     return make_error(ErrorCode::NotFound, std::string(name) + " introuvable dans le PATH");
+}
+
+std::optional<std::uint64_t> resident_bytes(long pid) {
+    if (pid <= 0) return std::nullopt;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return std::nullopt;
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof counters;
+    const BOOL ok = K32GetProcessMemoryInfo(h, &counters, sizeof counters);
+    CloseHandle(h);
+    if (!ok) return std::nullopt;
+    return static_cast<std::uint64_t>(counters.WorkingSetSize);
 }
 
 std::optional<std::string> get_env(std::string_view name) {

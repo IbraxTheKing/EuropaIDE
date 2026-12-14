@@ -65,6 +65,19 @@ TEST_CASE("kill arrete un enfant bloque", "[process]") {
     CHECK((*c)->read_stdout(buf, sizeof buf) == 0);
 }
 
+TEST_CASE("resident_bytes mesure un enfant vivant", "[process]") {
+    auto c = eu::process::Child::spawn(child({"sleep"}));
+    REQUIRE(c);
+    const auto bytes = eu::process::resident_bytes((*c)->pid());
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    REQUIRE(bytes.has_value());
+    CHECK(*bytes > 0);
+#endif
+    (*c)->kill();
+    (*c)->wait();
+    CHECK_FALSE(eu::process::resident_bytes(-1).has_value());
+}
+
 TEST_CASE("find_executable et current_executable", "[process]") {
     CHECK_FALSE(eu::process::find_executable("europa-executable-qui-n-existe-pas"));
     CHECK(std::filesystem::exists(eu::process::current_executable()));

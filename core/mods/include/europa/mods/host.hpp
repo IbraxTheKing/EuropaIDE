@@ -10,6 +10,8 @@
 //  - poll() : ce que les Mods demandent d'afficher (vues, barre d'etat,
 //    sortie, notifications), a vider regulierement sur le thread UI.
 
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -40,6 +42,11 @@ struct HostConfig {
     // ce que demandent les Mods (settings/update).
     std::filesystem::path user_settings_file;
     std::filesystem::path workspace_settings_file;
+    // Limite de memoire residente des Mods sans runtime.maxMemoryMb
+    // (0 = aucune). Au-dela, le Mod est arrete et marque en echec.
+    std::uint64_t default_memory_limit_mb = 0;
+    // Intervalle de surveillance des ressources des Mods.
+    std::chrono::milliseconds watchdog_interval{2000};
 };
 
 class Host {

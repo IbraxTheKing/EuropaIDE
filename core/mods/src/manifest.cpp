@@ -98,6 +98,12 @@ Expected<Manifest> parse_manifest(const Json& j, const std::filesystem::path& di
     if (auto rt = j.find("runtime"); rt != j.end() && rt->is_object()) {
         m.isolation = str(*rt, "isolation", m.isolation);
         m.restart_policy = str(*rt, "restartPolicy", m.restart_policy);
+        if (auto mem = rt->find("maxMemoryMb"); mem != rt->end()) {
+            if (!mem->is_number_unsigned() || mem->get<std::uint64_t>() < 16) {
+                return make_error(ErrorCode::Parse, m.id + " : runtime.maxMemoryMb doit etre un entier >= 16");
+            }
+            m.memory_limit_mb = mem->get<std::uint64_t>();
+        }
     }
     if (auto c = j.find("contributes"); c != j.end() && c->is_object()) m.contributes = *c;
     if (auto ep = j.find("entryPoints"); ep != j.end() && ep->is_object()) {

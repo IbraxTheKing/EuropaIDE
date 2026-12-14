@@ -33,11 +33,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.7";
+constexpr std::string_view kModApi = "1.8";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui", "editors", "window", "services", "trace"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui", "editors", "window", "services", "trace", "limits"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -95,6 +95,9 @@ struct ModRuntime {
     Json settings = Json::object();
     // Dernier etat publie (core.mod.stateChanged).
     std::string published_state;
+    // Memoire residente mesuree par la surveillance (octets) : derniere, pic.
+    std::uint64_t resident = 0;
+    std::uint64_t resident_peak = 0;
 };
 
 // Commande du registre (contributes.commands ou commands/register).
@@ -240,6 +243,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     WorkspaceIndex ws_index;
 
     std::thread worker;
+    // Surveillance des ressources des Mods (memoire residente).
+    std::thread watchdog;
+    std::condition_variable watchdog_cv;
     std::mutex task_mutex;
     // Messages traces en attente d'envoi a l'interface (setTrace).
     std::mutex trace_mutex;
@@ -305,6 +311,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         j["engines"] = Json{{"core", m.manifest.engine_core}, {"modApi", m.manifest.engine_mod_api}};
         j["restarts"] = m.restarts;
         if (m.conn) j["pid"] = m.conn->pid();
+        if (const auto limit = memory_limit_mb(m)) j["limits"] = Json{{"maxMemoryMb", limit}};
+        if (m.resident_peak > 0) {
+            j["memory"] = Json{{"residentMB", m.resident / (1024 * 1024)}, {"peakMB", m.resident_peak / (1024 * 1024)}};
+        }
         j["trace"] = m.trace->on.load();
         j["messages"] = Json{{"sent", m.trace->sent.load()}, {"received", m.trace->received.load()}};
         return j;
@@ -1559,7 +1569,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 const auto* perm = mod->permission("process.spawn");
                 if (!perm) return std::unexpected(rpc::ResponseError{kPermissionDenied, owner + " n'a pas la permission process.spawn", nullptr});
                 const auto stem = executable_stem(path_to_utf8(def->program));
-                if (!scope_allows(*perm, "executables", stem)) mod_log(owner, "process.spawn : « " + stem + " » hors de la portee declaree (autorise pour l'instant)");
+                if (!scope_allows(*perm, "executables", stem)) {
+                    return std::unexpected(rpc::ResponseError{kPermissionDenied, owner + " : process.spawn ne couvre pas « " + stem + " »", nullptr});
+                }
             }
             id = task_manager->run(std::move(*def));
         }
@@ -1773,6 +1785,53 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
     }
 
+    std::uint64_t memory_limit_mb(const ModRuntime& m) const {
+        return m.manifest.memory_limit_mb > 0 ? m.manifest.memory_limit_mb : config.default_memory_limit_mb;
+    }
+
+    // Toutes les watchdog_interval : mesure chaque Mod en cours ; celui qui
+    // depasse sa limite est arrete (echec, sans relance).
+    void run_watchdog() {
+        for (;;) {
+            {
+                std::unique_lock lock(task_mutex);
+                watchdog_cv.wait_for(lock, config.watchdog_interval, [&] { return quitting; });
+                if (quitting) return;
+            }
+            struct Probe {
+                std::size_t i;
+                std::uint64_t generation;
+                long pid;
+                std::uint64_t limit;
+            };
+            std::vector<Probe> probes;
+            {
+                std::lock_guard lock(mutex);
+                for (std::size_t i = 0; i < mods.size(); ++i) {
+                    const auto& m = mods[i];
+                    if (!m.conn || (m.state != State::Starting && m.state != State::Running)) continue;
+                    probes.push_back({i, m.generation, m.conn->pid(), memory_limit_mb(m)});
+                }
+            }
+            for (const auto& p : probes) {
+                const auto bytes = process::resident_bytes(p.pid);
+                if (!bytes) continue;
+                {
+                    std::lock_guard lock(mutex);
+                    auto& m = mods[p.i];
+                    if (m.generation != p.generation) continue;
+                    m.resident = *bytes;
+                    m.resident_peak = std::max(m.resident_peak, *bytes);
+                }
+                const std::uint64_t mb = *bytes / (1024 * 1024);
+                if (p.limit > 0 && mb > p.limit) {
+                    fail(p.i, p.generation,
+                         "limite mémoire dépassée (" + std::to_string(mb) + " Mo, limite " + std::to_string(p.limit) + " Mo)");
+                }
+            }
+        }
+    }
+
     void schedule(std::function<void()> task) {
         {
             std::lock_guard lock(task_mutex);
@@ -1850,6 +1909,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             return;
         }
         std::shared_ptr<rpc::ChildConnection> c = std::move(*conn);
+        c->peer().set_strict_params(true);
         install_handlers(*c, i, id);
         install_tap(*c, i, id);
         {
@@ -1984,19 +2044,16 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
             // Le serveur est un processus lance pour le Mod : il lui faut process.spawn.
             const std::string exe = executable_stem(path_to_utf8(spec.process.program));
-            std::string mod, audit;
-            bool allowed = false;
+            std::string mod, refused;
             {
                 std::lock_guard lock(self->mutex);
                 const auto& mf = self->mods[i].manifest;
                 mod = mf.id;
-                if (const auto* perm = mf.permission("process.spawn")) {
-                    allowed = true;
-                    if (!scope_allows(*perm, "executables", exe)) audit = "process.spawn : « " + exe + " » hors de la portee declaree (autorise pour l'instant)";
-                }
+                const auto* perm = mf.permission("process.spawn");
+                if (!perm) refused = mod + " n'a pas la permission process.spawn";
+                else if (!scope_allows(*perm, "executables", exe)) refused = mod + " : process.spawn ne couvre pas « " + exe + " »";
             }
-            if (!allowed) throw rpc::RpcException(kPermissionDenied, mod + " n'a pas la permission process.spawn");
-            if (!audit.empty()) self->mod_log(mod, audit);
+            if (!refused.empty()) throw rpc::RpcException(kPermissionDenied, refused);
             self->schedule([self, i, start_now, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec), start_now); });
             return Json::object();
         });
@@ -3421,6 +3478,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                         mod_log(mf.id, "tache « " + t->name + " » hors des espaces de noms du Mod");
                     } else if (!mf.permission("process.spawn")) {
                         mod_log(mf.id, "tache « " + t->name + " » ignoree : permission process.spawn non declaree");
+                    } else if (!scope_allows(*mf.permission("process.spawn"), "executables", executable_stem(path_to_utf8(t->program)))) {
+                        mod_log(mf.id, "tache « " + t->name + " » ignoree : process.spawn ne couvre pas « " +
+                                           executable_stem(path_to_utf8(t->program)) + " »");
                     } else {
                         task_manager->define(std::move(*t));
                     }
@@ -3429,6 +3489,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         // Serveurs de langage declares dans les manifestes.
         std::vector<std::pair<std::size_t, LspServerSpec>> declared;
+        std::vector<std::pair<std::string, std::string>> refused_servers;
         {
             std::lock_guard lock(mutex);
             for (std::size_t i = 0; i < mods.size(); ++i) {
@@ -3443,10 +3504,17 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                     for (const auto& a : ls.args) spec.process.args.push_back(expand_variables(a, mods[i].manifest));
                     spec.initialization_options = ls.raw.value("initializationOptions", Json::object());
                     spec.settings = ls.raw.value("settings", Json::object());
+                    const auto* perm = mods[i].manifest.permission("process.spawn");
+                    const auto stem = executable_stem(path_to_utf8(program));
+                    if (!perm || !scope_allows(*perm, "executables", stem)) {
+                        refused_servers.emplace_back(mods[i].manifest.id, "serveur « " + ls.id + " » ignore : process.spawn ne couvre pas « " + stem + " »");
+                        continue;
+                    }
                     declared.emplace_back(i, std::move(spec));
                 }
             }
         }
+        for (auto& [mod, why] : refused_servers) mod_log(mod, why);
         for (auto& [i, spec] : declared) register_server(i, std::move(spec));
         {
             std::weak_ptr<Impl> weak = weak_from_this();
@@ -3470,7 +3538,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             quitting = true;
         }
         task_cv.notify_all();
+        watchdog_cv.notify_all();
         if (worker.joinable()) worker.join();
+        if (watchdog.joinable()) watchdog.join();
         // Taches : arretees avant les Mods (et leurs sous-processus avec).
         std::unique_ptr<TaskManager> stopping_tasks;
         {
@@ -3529,6 +3599,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
 
 Host::Host(HostConfig config) : impl_(std::make_shared<Impl>(std::move(config))) {
     impl_->worker = std::thread([impl = impl_.get()] { impl->run_worker(); });
+    impl_->watchdog = std::thread([impl = impl_.get()] { impl->run_watchdog(); });
 }
 
 Host::~Host() { impl_->shutdown(); }

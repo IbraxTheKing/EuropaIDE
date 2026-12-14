@@ -122,3 +122,35 @@ TEST_CASE("trace des messages envoyes et recus", "[rpc]") {
     p.a->notify("x", Json::object());
     CHECK(seen.size() == 2);
 }
+
+TEST_CASE("validation stricte des params", "[rpc]") {
+    Pair p;
+    p.b->set_strict_params(true);
+    int calls = 0;
+    p.b->on_request("get", [&](const Json& params) -> Result {
+        ++calls;
+        return params.at("x").get<int>();
+    });
+    std::optional<Result> got;
+    p.a->request("get", Json::array({1}), [&](Result r) { got = std::move(r); });
+    REQUIRE(got);
+    CHECK(got->error().code == codes::InvalidParams);
+    CHECK(calls == 0);
+
+    p.a->request("get", Json{{"y", 1}}, [&](Result r) { got = std::move(r); });
+    CHECK(got->error().code == codes::InvalidParams);
+    p.a->request("get", Json{{"x", "texte"}}, [&](Result r) { got = std::move(r); });
+    CHECK(got->error().code == codes::InvalidParams);
+    p.a->request("get", Json{{"x", 4}}, [&](Result r) { got = std::move(r); });
+    REQUIRE(got->has_value());
+    CHECK(**got == 4);
+    // Sans params : objet vide.
+    p.a->request("get", nullptr, [&](Result r) { got = std::move(r); });
+    CHECK(got->error().code == codes::InvalidParams);
+
+    int notes = 0;
+    p.b->on_notification("n", [&](const Json&) { ++notes; });
+    p.a->notify("n", Json::array({1}));
+    p.a->notify("n", Json{{"a", 1}});
+    CHECK(notes == 1);
+}

@@ -1099,6 +1099,19 @@ fn mod_details(m: &Value) -> Vec<String> {
         }
         out.push(format!("{l}."));
     }
+    let resident = m.pointer("/memory/residentMB").and_then(Value::as_u64);
+    let peak = m.pointer("/memory/peakMB").and_then(Value::as_u64);
+    let limit = m.pointer("/limits/maxMemoryMb").and_then(Value::as_u64);
+    if resident.is_some() || limit.is_some() {
+        let mut l = String::from("Mémoire");
+        if let (Some(r), Some(p)) = (resident, peak) {
+            l.push_str(&format!(" : {r} Mo (pic {p} Mo)"));
+        }
+        if let Some(max) = limit {
+            l.push_str(&format!(", limite {max} Mo"));
+        }
+        out.push(format!("{l}."));
+    }
     let services = strings(m.get("services"));
     if !services.is_empty() {
         out.push(format!("Services offerts : {}.", services.join(", ")));

@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -21,6 +22,7 @@
 #endif
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <libproc.h>
 #include <mach-o/dyld.h>
 #define environ (*_NSGetEnviron())
 #else
@@ -276,6 +278,25 @@ Expected<std::filesystem::path> find_executable(std::string_view name) {
         dirs.remove_prefix(colon + 1);
     }
     return make_error(ErrorCode::NotFound, std::string(name) + " introuvable dans le PATH");
+}
+
+std::optional<std::uint64_t> resident_bytes(long pid) {
+    if (pid <= 0) return std::nullopt;
+#if defined(__linux__)
+    std::ifstream statm("/proc/" + std::to_string(pid) + "/statm");
+    std::uint64_t size = 0;
+    std::uint64_t resident = 0;
+    if (!(statm >> size >> resident)) return std::nullopt;
+    const long page = sysconf(_SC_PAGESIZE);
+    return resident * static_cast<std::uint64_t>(page > 0 ? page : 4096);
+#elif defined(__APPLE__)
+    proc_taskinfo info{};
+    const int n = proc_pidinfo(static_cast<int>(pid), PROC_PIDTASKINFO, 0, &info, sizeof info);
+    if (n != static_cast<int>(sizeof info)) return std::nullopt;
+    return static_cast<std::uint64_t>(info.pti_resident_size);
+#else
+    return std::nullopt;
+#endif
 }
 
 std::optional<std::string> get_env(std::string_view name) {

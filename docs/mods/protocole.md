@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.7)
+# Protocole des Mods hors processus (Mod API 1.8)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -54,6 +54,8 @@ déclare l'exécutable et ce que le Mod apporte :
   pas dans le menu **Outils**.
 - `runtime.restartPolicy` : `on-failure` (défaut) relance un Mod qui s'arrête
   anormalement, trois fois au plus.
+- `runtime.maxMemoryMb` : mémoire résidente maximale du processus du Mod
+  (entier ≥ 16) ; voir « Mod API 1.8 : sécurité ».
 
 Les Mods sont cherchés dans `EUROPA_MODS_DIR` puis dans `mods/` à côté de
 l'exécutable de l'IDE ou dans son dossier parent (`build/<preset>/mods`).
@@ -218,9 +220,9 @@ Les permissions déclarées (`permissions[]`) sont listées dans `mods` et
 données au Mod à l'initialisation. Le Core vérifie celles des opérations
 qu'il fait au nom d'un Mod : `commands.execute` (commandes d'autres Mods),
 `process.spawn` (serveurs de langage lancés par `languageServers/register`).
-Les portées (`executables`, `paths`, `hosts`…) sont pour l'instant
-seulement journalisées quand elles ne correspondent pas ; elles seront
-appliquées strictement avec l'accès aux fichiers et les tâches du Core.
+Les portées sont appliquées strictement (Mod API 1.8) : `paths` pour
+`fs.read`/`fs.write`, `executables` pour `process.spawn`, `services` et
+`commands` ; voir « Mod API 1.8 : sécurité ».
 
 ## Mod API 1.2 : tâches, processus et outils
 
@@ -274,7 +276,7 @@ précédents. `progress` : expression dont le groupe 1 est un pourcentage.
 | Mod → hôte | requête `tools/detect` `{name \| names, paths, versionArgs, versionRegex, version, timeoutMs, refresh}` | `{found, path, version, satisfies, output}` ; résultat gardé pour la session |
 
 Lancer une tâche ponctuelle, ou une tâche nommée, demande `process.spawn`
-(portée `executables` journalisée). Désactiver un Mod annule ses tâches.
+(portée `executables` appliquée). Désactiver un Mod annule ses tâches.
 Évènements du bus : `core.task.started`, `core.task.ended`.
 
 Interface : `{"type": "runTask", "task" | tâche, "requestId"}`,
@@ -611,6 +613,54 @@ La description d'un Mod (évènement `mods`) donne aussi `pid`, `restarts`,
 `sdk/modele/` est un Mod complet et testé à copier pour en commencer un :
 commande, vue `.nuiv`/`.nuis`, paramètre, abonnement à un évènement du Core
 et service. Voir `sdk/modele/README.md`.
+
+## Mod API 1.8 : sécurité
+
+`host.capabilities` contient `limits`.
+
+### Portées des permissions
+
+Les portées déclarées sont appliquées, plus seulement journalisées :
+
+| Permission | Portée | Vérifiée pour |
+| --- | --- | --- |
+| `fs.read`, `fs.write` | `paths` (motifs, `${workspaceFolder}`…) | `fs/*`, `documents/applyEdit` |
+| `process.spawn` | `executables` (noms ou motifs, sans extension) | `tasks/run`, tâches de `contributes.tasks`, `languageServers/register`, `entryPoints.languageServers` |
+| `commands.execute` | `commands` (motifs) | `commands/execute` vers un autre Mod |
+| `mod.services` | `services` (motifs) | `services/call` |
+
+Sans portée, la permission couvre tout. Hors portée, la requête échoue avec
+`-32010` et un message « process.spawn ne couvre pas « node » ». Une tâche
+contribuée ou un serveur de langage du manifeste hors portée (ou sans
+`process.spawn`) est ignoré et signalé dans la sortie.
+
+`network.http` et `secrets` sont déclaratives : un Mod qui ouvre lui-même une
+connexion (curl, bibliothèque) n'est pas vu par le Core. Elles servent à
+informer l'utilisateur (page Mods) et restent à respecter par le Mod.
+
+### Validation des messages
+
+- Un message de plus de 64 Mio (`Content-Length`) rend le flux invalide :
+  le Mod est arrêté et marqué en échec.
+- Les `params` d'une requête ou d'une notification d'un Mod doivent être un
+  objet (ou absents) : sinon `-32602`, et la notification est ignorée. Un
+  identifiant de requête qui n'est ni nombre, ni chaîne, ni `null` donne
+  `-32600`.
+- Un champ manquant ou du mauvais type dans `params` donne `-32602`
+  (« params invalides : … ») au lieu d'une erreur interne.
+
+### Limite de mémoire
+
+Le Core mesure la mémoire résidente de chaque processus de Mod toutes les
+deux secondes (Linux `/proc/<pid>/statm`, macOS `proc_pidinfo`, Windows
+`WorkingSetSize`). Au-delà de `runtime.maxMemoryMb` (ou de la limite par
+défaut de l'hôte, `HostConfig::default_memory_limit_mb`, 0 = aucune), le Mod
+est arrêté et marqué en échec, sans relance : « limite mémoire dépassée
+(N Mo, limite M Mo) ». Les serveurs et tâches que le Mod lance sont des
+processus distincts et ne comptent pas.
+
+La description du Mod (évènement `mods`) donne `limits {maxMemoryMb}` et
+`memory {residentMB, peakMB}` ; la page Mods les affiche.
 
 ## Débogage
 

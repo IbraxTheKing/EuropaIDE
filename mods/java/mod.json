@@ -47,7 +47,7 @@
     },
     {
       "id": "process.spawn",
-      "scope": { "executables": ["java", "curl", "tar", "mvn", "gradle", "mvnw", "gradlew"] },
+      "scope": { "executables": ["java", "curl", "tar", "mvn", "gradle", "mvnw", "gradlew", "intellij-server", "kotlin-lsp*", "cmd"] },
       "reason": "Installer et lancer les serveurs, Maven et Gradle."
     }
   ],

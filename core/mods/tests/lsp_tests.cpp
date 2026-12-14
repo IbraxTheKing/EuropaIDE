@@ -47,6 +47,7 @@ TEST_CASE("l'hote lance le serveur de langage d'un Mod et relaie diagnostics et 
            {"id", "com.europaide.testweb"},
            {"name", "Web de test"},
            {"version", "1.0.0"},
+           {"permissions", Json::array({{{"id", "process.spawn"}, {"reason", "Serveur de langage de test."}}})},
            {"entryPoints",
             {{"languageServers",
               {{{"id", "test-ls"},
@@ -96,6 +97,7 @@ TEST_CASE("diagnostics tires (textDocument/diagnostic) pour un serveur qui ne le
            {"id", "com.europaide.testts"},
            {"name", "TS de test"},
            {"version", "1.0.0"},
+           {"permissions", Json::array({{{"id", "process.spawn"}, {"reason", "Serveur de langage de test."}}})},
            {"entryPoints",
             {{"languageServers",
               {{{"id", "test-pull"}, {"command", eu::path_to_utf8(EUROPA_TEST_LSP)}, {"args", {"--pull"}}, {"languages", {"typescript"}}}}}}}};

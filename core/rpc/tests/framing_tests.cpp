@@ -40,3 +40,16 @@ TEST_CASE("FrameReader signale un en-tete invalide", "[rpc]") {
     CHECK_FALSE(r2.next());
     CHECK(r2.corrupted());
 }
+
+TEST_CASE("FrameReader refuse un message trop gros", "[rpc]") {
+    FrameReader r(16);
+    r.feed(eu::rpc::frame("0123456789"));
+    CHECK(r.next() == std::optional<std::string>("0123456789"));
+    r.feed("Content-Length: 17\r\n\r\n");
+    CHECK_FALSE(r.next());
+    CHECK(r.corrupted());
+    FrameReader defaut;
+    defaut.feed("Content-Length: 99999999999\r\n\r\n");
+    CHECK_FALSE(defaut.next());
+    CHECK(defaut.corrupted());
+}

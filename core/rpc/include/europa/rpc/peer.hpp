@@ -100,6 +100,11 @@ public:
     using Tap = std::function<void(bool outgoing, std::string_view message)>;
     void set_tap(Tap tap);
 
+    // Validation stricte des messages recus (hote des mods) : les `params`
+    // d'une requete ou d'une notification doivent etre un objet (ou absents),
+    // sinon -32602 ; une notification invalide est ignoree.
+    void set_strict_params(bool strict);
+
     // Echoue toutes les requetes en attente ; plus rien n'est envoye ensuite.
     void close(std::string reason = "connexion fermee");
     [[nodiscard]] bool closed() const;
@@ -122,6 +127,7 @@ private:
     std::function<void(std::string_view, const Json&)> other_;
     std::unordered_map<std::int64_t, ResponseCallback> pending_;
     std::shared_ptr<const Tap> tap_;  // sous mutex_
+    bool strict_params_ = false;      // sous mutex_
     [[nodiscard]] std::shared_ptr<const Tap> tap() const;
 };
 

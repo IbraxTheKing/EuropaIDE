@@ -20,14 +20,22 @@ namespace eu::rpc {
 // quelconques (feed) ; next() rend chaque message complet, dans l'ordre.
 class FrameReader {
 public:
+    // Taille maximale d'un message (corps). Au-dela, le flux est declare
+    // corrompu : un pair qui annonce 2 Go ne fait pas grossir le tampon.
+    static constexpr std::size_t kDefaultMaxMessage = std::size_t{64} * 1024 * 1024;
+
+    FrameReader() = default;
+    explicit FrameReader(std::size_t max_message) : max_message_(max_message) {}
+
     void feed(std::string_view bytes);
     [[nodiscard]] std::optional<std::string> next();
-    // En-tete invalide : le flux est inutilisable.
+    // En-tete invalide ou message trop gros : le flux est inutilisable.
     [[nodiscard]] bool corrupted() const noexcept { return corrupted_; }
 
 private:
     std::string buffer_;
     std::size_t start_ = 0;
+    std::size_t max_message_ = kDefaultMaxMessage;
     bool corrupted_ = false;
 };
 
