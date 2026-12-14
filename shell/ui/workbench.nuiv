@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Fenêtre principale d'EuropaIDE, disposition « Poste de travail ».
+
+  ┌ barre de titre native : EuropaIDE Café — projet · menu ────────────────┐
+  │ ▭ projet  ⑂ main │ ▷ Commande ▾ ▶ 🐞 ■ 🔨           ⌕ Aller au fichier │
+  ├─────────────┬──────────────────────────────────────────────────────────┤
+  │▣ ⌕ ⑂ ▷ ▦    │ Commande.java ×  pom.xml ×                               │
+  │PROJET       │   éditeurs                                               │
+  │▾ src        │                                                          │
+  ├─────────────┼────────────────────────────────┬─────────────────────────┤
+  │STRUCTURE    │ Terminal · Sortie · Réf. · Déb.│ Problèmes               │
+  │ Commande    │ $ mvn test                     │ ⚠ variable inutilisée   │
+  ├─────────────┴────────────────────────────────┴─────────────────────────┤
+  │ message                        Java · 18:9 · UTF-8 · LF · Core 0.1.0   │
+  └────────────────────────────────────────────────────────────────────────┘
+
+  Chaque élément est un widget natif de l'OS (NativeUI). Les emplacements
+  (<Slot>) sont remplis par le code Rust : sélecteur de vue et barre
+  latérale (sidebar.nuiv), onglets des éditeurs, panneau du bas (panel.nuiv).
+  L'apparence est dans europaide.nuis et le thème choisi (ui/themes/).
+-->
+<VBox id="workbench">
+  <HBox id="toolbar">
+    <Button id="project-button" icon="folder" action="file.open_folder"
+            tooltip="Ouvrir un autre dossier (Ctrl+Alt+O)"/>
+    <Button id="branch-button" icon="branch" tooltip="Contrôle de code source (Ctrl+Maj+G)"/>
+    <Separator/>
+    <Button id="run-target" icon="document" action="run.choose_target"
+            tooltip="Fichier exécuté par F5 et Ctrl+F5 (cliquer pour en choisir un autre)">Document courant</Button>
+    <Button id="run-button" icon="play" action="run.start_nodebug" tooltip="Exécuter (Ctrl+F5)"/>
+    <Button id="debug-button" icon="bug" action="run.start" tooltip="Déboguer (F5)"/>
+    <Button id="stop-button" icon="stop" action="run.stop" tooltip="Arrêter (Maj+F5)"/>
+    <Button id="build-button" icon="build" action="run.build" tooltip="Construire (Ctrl+Maj+B)"/>
+    <Spacer/>
+    <SearchField id="goto-file" placeholder="Aller au fichier…"/>
+  </HBox>
+  <Separator/>
+  <!-- Le volet de gauche garde sa largeur, le panneau du bas sa hauteur. -->
+  <HSplitter id="side-split" keep="start" position="270">
+    <VSplitter id="left-split" keep="end" position="230">
+      <VBox id="left-pane" class="tool-pane">
+        <Slot id="activity-bar"/>
+        <Separator/>
+        <Slot id="sidebar"/>
+      </VBox>
+      <VBox id="structure-pane" class="tool-pane">
+        <HBox class="pane-header">
+          <Label class="pane-title">Structure</Label>
+          <Label id="structure-file" class="dim"/>
+        </HBox>
+        <List id="structure-list"/>
+        <Label id="structure-empty" class="dim">Structure du fichier ouvert (serveur de langage).</Label>
+      </VBox>
+    </VSplitter>
+    <VSplitter id="panel-split" keep="end" position="230">
+      <Slot id="editors"/>
+      <Slot id="panel"/>
+    </VSplitter>
+  </HSplitter>
+  <Separator/>
+  <HBox id="status-bar">
+    <!-- Éléments posés par les Mods (conteneurs…). -->
+    <HBox id="mod-items"/>
+    <Label id="message" class="dim"/>
+    <Spacer/>
+    <Label id="language"/>
+    <Label id="position"/>
+    <Label id="encoding">UTF-8</Label>
+    <Label id="eol"/>
+    <Label id="core" class="dim"/>
+  </HBox>
+</VBox>

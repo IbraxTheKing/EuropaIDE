@@ -54,8 +54,10 @@ endfunction()
 
 add_custom_target(europa_mods_all)
 
+add_subdirectory(node)
 add_subdirectory(git)
 add_subdirectory(docker)
 add_subdirectory(web)
 add_subdirectory(intelligence)
 add_subdirectory(java)
+add_subdirectory(typescript)

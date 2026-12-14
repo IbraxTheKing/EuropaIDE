@@ -31,7 +31,6 @@ pub enum EditCommand {
     Paste,
     SelectAll,
 }
-const FONT_SIZE: f32 = 14.0;
 const SCROLLBAR: f32 = 12.0;
 const CARET_BLINK_MS: u64 = 530;
 /// Dimensions de repli tant que le backend n'a pas mesuré la police (tests).
@@ -103,7 +102,61 @@ fn hexes(h: [&str; 13]) -> [Color; 13] {
     h.map(Color::hex)
 }
 
+/// Propriétés `--editor-*` et `--syntax-*` de la feuille de style, dans
+/// l'ordre de [`token_index`] pour la coloration.
+const SYNTAX_VARS: [&str; 13] = [
+    "--syntax-comment",
+    "--syntax-string",
+    "--syntax-number",
+    "--syntax-keyword",
+    "--syntax-constant",
+    "--syntax-tag",
+    "--syntax-attribute",
+    "--syntax-property",
+    "--syntax-type",
+    "--syntax-function",
+    "--syntax-variable",
+    "--syntax-operator",
+    "--syntax-punctuation",
+];
+
 impl Palette {
+    /// Couleurs de la feuille de style (ui/europaide.nuis, thème de
+    /// l'utilisateur) ; celles qu'elle ne donne pas restent par défaut.
+    fn styled(a: CanvasAppearance, w: &impl WidgetExt) -> Self {
+        let mut p = Self::new(a);
+        let set = |field: &mut Color, name: &str| {
+            if let Some(c) = w.style_color(name) {
+                *field = c;
+            }
+        };
+        set(&mut p.background, "--editor-background");
+        set(&mut p.text, "--editor-text");
+        set(&mut p.gutter_text, "--editor-gutter-text");
+        set(&mut p.gutter_current, "--editor-gutter-current");
+        set(&mut p.run, "--editor-run");
+        set(&mut p.current_line, "--editor-current-line");
+        set(&mut p.selection, "--editor-selection");
+        set(&mut p.selection_inactive, "--editor-selection-inactive");
+        set(&mut p.caret, "--editor-caret");
+        set(&mut p.scrollbar, "--editor-scrollbar");
+        set(&mut p.indent_guide, "--editor-indent-guide");
+        set(&mut p.error, "--editor-error");
+        set(&mut p.warning, "--editor-warning");
+        set(&mut p.info, "--editor-info");
+        set(&mut p.popup, "--editor-popup");
+        set(&mut p.popup_border, "--editor-popup-border");
+        set(&mut p.popup_selected, "--editor-popup-selected");
+        set(&mut p.dim, "--editor-dim");
+        set(&mut p.occurrence, "--editor-occurrence");
+        set(&mut p.brace, "--editor-brace");
+        for (i, name) in SYNTAX_VARS.iter().enumerate() {
+            set(&mut p.tokens[i], name);
+        }
+        p
+    }
+
+    /// Couleurs par défaut, sans feuille de style.
     fn new(a: CanvasAppearance) -> Self {
         if a.dark {
             Self {
@@ -1048,11 +1101,13 @@ impl CodeEditor {
         let canvas = Canvas::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        canvas.set_font(CanvasFont { family: FontFamily::Monospace, size: FONT_SIZE });
+        // Police et couleurs : règle `Canvas.code-editor` de ui/europaide.nuis.
+        canvas.add_class("code-editor");
         canvas.set_cursor(CursorShape::Text);
         canvas.capture_shortcuts(CAPTURED);
         let buf = TextBuffer::new(text);
         let version = buf.version();
+        let palette = Palette::styled(CanvasAppearance::default(), &canvas);
         let me = Rc::new(Self {
             canvas,
             st: RefCell::new(State {
@@ -1063,7 +1118,7 @@ impl CodeEditor {
                 scroll_x: 0.0,
                 scroll_y: 0.0,
                 metrics: CanvasMetrics::default(),
-                palette: Palette::new(CanvasAppearance::default()),
+                palette,
                 size: (0.0, 0.0),
                 focused: false,
                 caret_on: true,
@@ -1130,10 +1185,20 @@ impl CodeEditor {
         let w = Rc::downgrade(self);
         c.appearance_changed().connect(move |a| {
             if let Some(me) = w.upgrade() {
-                me.st.borrow_mut().palette = Palette::new(*a);
+                me.st.borrow_mut().palette = Palette::styled(*a, &me.canvas);
                 me.redraw();
             }
         });
+        // Feuille de style rechargée ou thème changé : nouvelles couleurs.
+        let w = Rc::downgrade(self);
+        let conn = nativeui::markup::style_changed().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                let a = me.canvas.appearance();
+                me.st.borrow_mut().palette = Palette::styled(a, &me.canvas);
+                me.redraw();
+            }
+        });
+        c.own(conn);
         let w = Rc::downgrade(self);
         c.focus_changed().connect(move |&f| {
             if let Some(me) = w.upgrade() {

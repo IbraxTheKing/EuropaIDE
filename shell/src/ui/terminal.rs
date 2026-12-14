@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use nativeui::prelude::*;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 
-const FONT_SIZE: f32 = 13.0;
 const SCROLLBACK: usize = 5000;
 const PAD: f32 = 6.0;
 
@@ -73,7 +72,8 @@ impl Terminal {
         let canvas = Canvas::new();
         canvas.set_hexpand(true);
         canvas.set_vexpand(true);
-        canvas.set_font(CanvasFont { family: FontFamily::Monospace, size: FONT_SIZE });
+        // Police : règle `Canvas.terminal` de ui/europaide.nuis.
+        canvas.add_class("terminal");
         canvas.set_cursor(CursorShape::Text);
         canvas.capture_shortcuts(CAPTURED);
         root.add_widget(&canvas);
@@ -132,6 +132,14 @@ impl Terminal {
                 me.redraw();
             }
         });
+        // Thème changé ou feuille rechargée : nouvelles couleurs.
+        let w = Rc::downgrade(&me);
+        let conn = nativeui::markup::style_changed().connect(move |_| {
+            if let Some(me) = w.upgrade() {
+                me.redraw();
+            }
+        });
+        me.canvas.own(conn);
         let w = Rc::downgrade(&me);
         me.canvas.key_pressed().connect(move |k| {
             if let Some(me) = w.upgrade() {
@@ -381,7 +389,7 @@ impl Terminal {
             return;
         }
         let a = self.appearance.get();
-        let pal = Palette::new(a.dark);
+        let pal = Palette::styled(a.dark, &self.canvas);
         let (w, h) = self.canvas.size();
         let mut ops = vec![DrawOp::Rect { x: 0.0, y: 0.0, width: w, height: h, color: pal.bg }];
         let p = self.parser.borrow();
@@ -427,7 +435,7 @@ impl Terminal {
                 }
                 let at_cursor = show_cursor && r == cr && c == cc;
                 if at_cursor {
-                    bg = a.accent;
+                    bg = pal.cursor.unwrap_or(a.accent);
                     fg = pal.bg;
                 }
                 let width = if cell.is_wide() { 2.0 } else { 1.0 };
@@ -545,16 +553,38 @@ fn shell_command(profile: Option<&Profile>) -> CommandBuilder {
 struct Palette {
     bg: Color,
     fg: Color,
+    /// Couleur du curseur (sinon l'accent).
+    cursor: Option<Color>,
     ansi: [Color; 16],
 }
 
 impl Palette {
+    /// Couleurs du thème (`--terminal-*`, ui/themes/) ; celles qu'il ne
+    /// donne pas restent par défaut.
+    fn styled(dark: bool, w: &impl WidgetExt) -> Self {
+        let mut p = Self::new(dark);
+        if let Some(c) = w.style_color("--terminal-background") {
+            p.bg = c;
+        }
+        if let Some(c) = w.style_color("--terminal-text") {
+            p.fg = c;
+        }
+        p.cursor = w.style_color("--terminal-cursor");
+        for (i, slot) in p.ansi.iter_mut().enumerate() {
+            if let Some(c) = w.style_color(&format!("--terminal-ansi-{i}")) {
+                *slot = c;
+            }
+        }
+        p
+    }
+
     fn new(dark: bool) -> Self {
         let hex = |s: &str| Color::hex(s);
         if dark {
             Self {
                 bg: hex("#1e1f22"),
                 fg: hex("#d4d4d4"),
+                cursor: None,
                 ansi: [
                     hex("#3b3b3b"), hex("#f0645d"), hex("#5fc15f"), hex("#e5c07b"), hex("#5c9ded"), hex("#c678dd"), hex("#4cc2c2"), hex("#d4d4d4"),
                     hex("#7a7a7a"), hex("#ff7b72"), hex("#7ee787"), hex("#f2d58b"), hex("#79b8ff"), hex("#d2a8ff"), hex("#76e3ea"), hex("#ffffff"),
@@ -564,6 +594,7 @@ impl Palette {
             Self {
                 bg: hex("#ffffff"),
                 fg: hex("#1f2328"),
+                cursor: None,
                 ansi: [
                     hex("#1f2328"), hex("#c4302b"), hex("#1a7f37"), hex("#9a6700"), hex("#0a5bd6"), hex("#8250df"), hex("#1b7c83"), hex("#6e7781"),
                     hex("#57606a"), hex("#e5534b"), hex("#2da44e"), hex("#bf8700"), hex("#218bff"), hex("#a475f9"), hex("#3192aa"), hex("#8c959f"),

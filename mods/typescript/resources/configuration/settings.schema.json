@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paramètres du Mod JavaScript et TypeScript (clé « com.europaide.typescript » de settings.json)",
+  "type": "object",
+  "properties": {
+    "tscPath": { "type": "string", "description": "Compilateur TypeScript natif (tsc de TypeScript 7 ou plus) à utiliser comme serveur de langage, à la place de celui que le Mod télécharge." },
+    "typescriptVersion": { "type": "string", "default": "7.0.2", "description": "Version de TypeScript téléchargée par le Mod." },
+    "nodePath": { "type": "string", "description": "Node.js à utiliser pour exécuter et déboguer (sinon : celui installé par les Mods, puis celui du PATH, version 22 ou plus)." },
+    "jsDebugVersion": { "type": "string", "default": "1.140.1", "description": "Version de js-debug (débogueur JavaScript de VS Code) téléchargée au premier débogage." },
+    "jsDebugPath": { "type": "string", "description": "dapDebugServer.js d'une copie de js-debug déjà installée." },
+    "autoInstall": { "type": "boolean", "default": true, "description": "Télécharger TypeScript, Node.js et js-debug s'ils manquent." },
+    "componentsDir": { "type": "string", "description": "Dossier des composants téléchargés (partagé avec le Mod HTML/CSS/JSON)." }
+  }
+}

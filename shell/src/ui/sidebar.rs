@@ -83,9 +83,8 @@ const VIEWS: [(View, StandardIcon, &str); 5] = [
 
 pub struct Sidebar {
     pub root: VBoxLayout,
-    /// Barre d'activité verticale (vues), à gauche de la barre latérale ;
-    /// elle reste visible quand la barre latérale est masquée.
-    pub bar: VBoxLayout,
+    /// Sélecteur de vue (une icône par vue), en haut du volet de gauche.
+    pub bar: HBoxLayout,
     current: Cell<usize>,
     /// Clic sur la vue déjà affichée, ou sur une vue quand la barre est
     /// masquée : afficher ou masquer la barre latérale.
@@ -152,20 +151,21 @@ pub struct Sidebar {
 }
 
 impl Sidebar {
+    /// Barre latérale décrite dans ui/sidebar.nuiv ; la barre d'activité
+    /// (un bouton par vue, classe `.activity`) est construite ici.
     pub fn new(tree: FileTree) -> Self {
-        let root = VBoxLayout::with_spacing(0);
-        root.set_minimum_size(180, -1);
+        let view = nativeui::View::from_source(nativeui::include_ui!("ui/sidebar.nuiv")).expect("ui/sidebar.nuiv");
+        let root: VBoxLayout = view.get("sidebar");
 
         // Sélecteur de vue.
-        let bar = VBoxLayout::with_spacing(2);
-        bar.set_contents_margins(4, 6, 2, 6);
-        bar.set_alignment(Align::Center, Align::Start);
+        let bar = HBoxLayout::new();
+        bar.set_object_name("activity-bar");
         let buttons: Vec<PushButton> = VIEWS
             .iter()
             .map(|(_, icon, tip)| {
                 let b = PushButton::new("");
                 b.set_icon(*icon);
-                b.set_style(ButtonStyle::Flat);
+                b.add_class("activity");
                 b.set_tool_tip(tip);
                 bar.add_widget(&b);
                 b
@@ -173,84 +173,21 @@ impl Sidebar {
             .collect();
         let titles = VIEWS.iter().map(|(_, _, t)| t.to_string()).collect();
 
-        // Titre de la vue, avec les actions de l'explorateur à droite
-        // (comme l'en-tête de l'explorateur de VS Code ou de Xcode).
-        let header = HBoxLayout::with_spacing(2);
-        header.set_contents_margins(12, 6, 6, 2);
-        let title = Label::styled("", TextStyle::Caption);
-        title.set_hexpand(true);
-        title.set_tone(Tone::Dim);
-        header.add_widget(&title);
-        let explorer_tools = HBoxLayout::with_spacing(0);
-        header.add_widget(&explorer_tools);
-        root.add_widget(&header);
-
-        let pages = StackedWidget::new();
-        pages.set_vexpand(true);
-        root.add_widget(&pages);
-
-        // Explorateur.
-        let explorer = ListWidget::new();
-        explorer.set_compact(true);
+        let title: Label = view.get("sidebar-title");
+        let explorer_tools: HBoxLayout = view.get("explorer-tools");
+        let pages: StackedWidget = view.get("sidebar-pages");
+        let explorer: ListWidget = view.get("explorer");
         explorer.set_drag_and_drop(true);
-        let scroll = ScrollArea::new();
-        scroll.set_widget(&explorer);
-        scroll.set_vexpand(true);
-        pages.add_widget(&scroll);
-
-        // Recherche.
-        let search_page = VBoxLayout::with_spacing(8);
-        search_page.set_contents_margins(10, 4, 10, 8);
-        let query = LineEdit::search();
-        query.set_placeholder_text("Rechercher dans les fichiers");
-        let search_summary = Label::styled("", TextStyle::Caption);
-        search_summary.set_tone(Tone::Dim);
-        let search_results = ListWidget::new();
-        let results_scroll = ScrollArea::new();
-        results_scroll.set_widget(&search_results);
-        results_scroll.set_vexpand(true);
-        search_page.add_widget(&query);
-        search_page.add_widget(&search_summary);
-        search_page.add_widget(&results_scroll);
-        pages.add_widget(&search_page);
-
-        // Contrôle de code source : vues des Mods (Git), sinon la branche.
-        let scm = VBoxLayout::with_spacing(4);
-        let scm_placeholder = VBoxLayout::with_spacing(8);
-        scm_placeholder.set_contents_margins(12, 4, 12, 8);
-        let branch_row = HBoxLayout::with_spacing(6);
-        branch_row.add_widget(&Icon::sized(StandardIcon::Branch, 16));
-        let branch_label = Label::new("");
-        branch_row.add_widget(&branch_label);
-        scm_placeholder.add_widget(&branch_row);
-        let scm_note = note("Le Mod Git (com.europaide.git) n'est pas chargé : les modifications et les commits apparaîtront ici.");
-        scm_placeholder.add_widget(&scm_note);
-        scm.add_widget(&scm_placeholder);
-        let scm_scroll = ScrollArea::new();
-        scm_scroll.set_widget(&scm);
-        scm_scroll.set_vexpand(true);
-        pages.add_widget(&scm_scroll);
-
-        // Exécution et débogage.
-        // (contenu posé par le workbench : fichiers à exécuter, ui/run_targets.rs).
-        let run = VBoxLayout::with_spacing(6);
-        run.set_contents_margins(10, 4, 10, 8);
-        pages.add_widget(&run);
-
-        // Mods : ceux que l'hôte a trouvés, avec leur état.
-        let mods = VBoxLayout::with_spacing(8);
-        mods.set_contents_margins(12, 4, 12, 8);
-        let mods_list = ListWidget::new();
-        let mods_scroll = ScrollArea::new();
-        mods_scroll.set_widget(&mods_list);
-        mods_scroll.set_vexpand(true);
-        let mod_detail = note("Aucun Mod trouvé. Ils sont cherchés dans le dossier mods/ à côté d'EuropaIDE (ou EUROPA_MODS_DIR).");
-        let mod_toggle = PushButton::new("Désactiver");
-        mod_toggle.set_visible(false);
-        mods.add_widget(&mods_scroll);
-        mods.add_widget(&mod_detail);
-        mods.add_widget(&mod_toggle);
-        pages.add_widget(&mods);
+        let query: LineEdit = view.get("search-query");
+        let search_summary: Label = view.get("search-summary");
+        let search_results: ListWidget = view.get("search-results");
+        let scm: VBoxLayout = view.get("scm");
+        let scm_placeholder: VBoxLayout = view.get("scm-placeholder");
+        let branch_label: Label = view.get("scm-branch");
+        let run: VBoxLayout = view.get("run-page");
+        let mods_list: ListWidget = view.get("mods-list");
+        let mod_detail: Label = view.get("mod-detail");
+        let mod_toggle: PushButton = view.get("mod-toggle");
 
         let s = Self {
             root,
@@ -507,7 +444,7 @@ impl Sidebar {
         }
         let b = PushButton::new("");
         b.set_icon(mod_views::icon(icon).unwrap_or(StandardIcon::Extensions));
-        b.set_style(ButtonStyle::Flat);
+        b.add_class("activity");
         b.set_tool_tip(title);
         // Avant le bouton Mods, qui reste le dernier.
         let index = self.buttons.borrow().len();
@@ -558,9 +495,8 @@ impl Sidebar {
         }
         // Plusieurs vues dans un conteneur : chacune sous son titre.
         if !c.views.is_empty() || title != c.title {
-            let h = Label::styled(&title.to_uppercase(), TextStyle::Caption);
-            h.set_tone(Tone::Dim);
-            h.set_contents_margins(10, 8, 10, 0);
+            let h = Label::new(&title.to_uppercase());
+            h.add_class("view-heading");
             c.page.add_widget(&h);
         }
         c.page.add_widget(&view.root);
@@ -579,13 +515,9 @@ impl Sidebar {
         }
     }
 
-    /// Clic dans la barre d'activité : même vue -> masquer ; barre masquée
-    /// -> l'afficher sur cette vue.
+    /// Clic dans le sélecteur de vue : afficher cette vue (et le volet de
+    /// gauche s'il était masqué).
     fn on_activity(&self, i: usize) {
-        if self.visible.get() && self.current.get() == i {
-            self.toggle_requested.emit(&());
-            return;
-        }
         if !self.visible.get() {
             self.toggle_requested.emit(&());
         }
@@ -793,7 +725,7 @@ impl Sidebar {
         ];
         let module = PushButton::new("");
         module.set_icon(StandardIcon::Extensions);
-        module.set_style(ButtonStyle::Flat);
+        module.add_class("explorer-tool");
         module.set_tool_tip("Nouveau module Java ou Kotlin…");
         module.set_visible(self.jvm.get());
         let me = Rc::downgrade(self);
@@ -807,7 +739,7 @@ impl Sidebar {
         for (icon, tip, what) in tools {
             let b = PushButton::new("");
             b.set_icon(icon);
-            b.set_style(ButtonStyle::Flat);
+            b.add_class("explorer-tool");
             b.set_tool_tip(tip);
             let me = Rc::downgrade(self);
             b.clicked().connect(move |_| {
@@ -1075,9 +1007,3 @@ fn state_label(state: &str) -> &'static str {
     }
 }
 
-fn note(text: &str) -> Label {
-    let l = Label::new(text);
-    l.set_word_wrap(true);
-    l.set_tone(Tone::Dim);
-    l
-}

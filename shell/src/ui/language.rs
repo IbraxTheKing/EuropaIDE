@@ -202,6 +202,11 @@ impl Workbench {
             }
         }
         self.refresh_problems();
+        // Premier diagnostic du document courant : son serveur est prêt,
+        // sa structure peut être demandée.
+        if self.editors.current_path().as_deref() == Some(path.as_path()) && self.structure_is_empty() {
+            self.schedule_structure();
+        }
     }
 
     /// Met à jour « Problèmes » et les soulignés des éditeurs.

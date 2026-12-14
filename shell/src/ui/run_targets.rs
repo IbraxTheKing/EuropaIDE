@@ -45,6 +45,11 @@ pub fn find_targets(roots: &[PathBuf], languages: &[String]) -> Vec<PathBuf> {
             if !languages.iter().any(|l| l == lang) {
                 continue;
             }
+            // Déclarations TypeScript (types seulement) : rien à exécuter.
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| name.ends_with(e)) {
+                continue;
+            }
             let Ok(text) = workspace::read_text(&p) else { continue };
             if is_launchable(lang, &text) {
                 out.push(p);

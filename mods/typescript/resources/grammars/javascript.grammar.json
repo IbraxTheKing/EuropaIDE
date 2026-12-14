@@ -1,0 +1,207 @@
+{
+  "states": {
+    "root": [
+      {
+        "match": "/\\*",
+        "token": "comment",
+        "push": "comment"
+      },
+      {
+        "match": "//.*",
+        "token": "comment"
+      },
+      {
+        "match": "\"(?:[^\"\\\\]|\\\\.)*\"?",
+        "token": "string"
+      },
+      {
+        "match": "'(?:[^'\\\\]|\\\\.)*'?",
+        "token": "string"
+      },
+      {
+        "match": "`",
+        "token": "string",
+        "push": "template"
+      },
+      {
+        "match": "@[A-Za-z_$][\\w$.]*",
+        "token": "attribute"
+      },
+      {
+        "match": "#[A-Za-z_$][\\w$]*",
+        "token": "property"
+      },
+      {
+        "match": "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*\\.?[0-9_]*(?:[eE][+-]?[0-9]+)?)n?\\b|\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?\\b",
+        "token": "number"
+      },
+      {
+        "match": "\\b(?:true|false|null|undefined|NaN|Infinity)\\b",
+        "token": "constant"
+      },
+      {
+        "match": "\\b(?:async|await|break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|from|function|get|if|import|in|instanceof|let|new|of|return|set|static|super|switch|this|throw|try|typeof|var|void|while|with|yield)\\b",
+        "token": "keyword"
+      },
+      {
+        "match": "(\\.)([A-Za-z_$][\\w$]*)(\\s*)(\\()",
+        "tokens": [
+          "punctuation",
+          "function",
+          null,
+          "punctuation"
+        ]
+      },
+      {
+        "match": "\\b[A-Z][\\w$]*\\b",
+        "token": "type"
+      },
+      {
+        "match": "([a-z_$][\\w$]*)(\\s*)(\\()",
+        "tokens": [
+          "function",
+          null,
+          "punctuation"
+        ]
+      },
+      {
+        "match": "(\\.)([A-Za-z_$][\\w$]*)",
+        "tokens": [
+          "punctuation",
+          "property"
+        ]
+      },
+      {
+        "match": "[A-Za-z_$][\\w$]*"
+      },
+      {
+        "match": "=>|\\.\\.\\.|\\?\\.|[-+*/%=!<>&|^~?:]+",
+        "token": "operator"
+      },
+      {
+        "match": "[{}()\\[\\];,.]",
+        "token": "punctuation"
+      }
+    ],
+    "expr": [
+      {
+        "match": "/\\*",
+        "token": "comment",
+        "push": "comment"
+      },
+      {
+        "match": "//.*",
+        "token": "comment"
+      },
+      {
+        "match": "\"(?:[^\"\\\\]|\\\\.)*\"?",
+        "token": "string"
+      },
+      {
+        "match": "'(?:[^'\\\\]|\\\\.)*'?",
+        "token": "string"
+      },
+      {
+        "match": "`",
+        "token": "string",
+        "push": "template"
+      },
+      {
+        "match": "\\{",
+        "token": "punctuation",
+        "push": "expr"
+      },
+      {
+        "match": "\\}",
+        "token": "punctuation",
+        "pop": true
+      },
+      {
+        "match": "@[A-Za-z_$][\\w$.]*",
+        "token": "attribute"
+      },
+      {
+        "match": "#[A-Za-z_$][\\w$]*",
+        "token": "property"
+      },
+      {
+        "match": "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|[0-9][0-9_]*\\.?[0-9_]*(?:[eE][+-]?[0-9]+)?)n?\\b|\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?\\b",
+        "token": "number"
+      },
+      {
+        "match": "\\b(?:true|false|null|undefined|NaN|Infinity)\\b",
+        "token": "constant"
+      },
+      {
+        "match": "\\b(?:async|await|break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|from|function|get|if|import|in|instanceof|let|new|of|return|set|static|super|switch|this|throw|try|typeof|var|void|while|with|yield)\\b",
+        "token": "keyword"
+      },
+      {
+        "match": "(\\.)([A-Za-z_$][\\w$]*)(\\s*)(\\()",
+        "tokens": [
+          "punctuation",
+          "function",
+          null,
+          "punctuation"
+        ]
+      },
+      {
+        "match": "\\b[A-Z][\\w$]*\\b",
+        "token": "type"
+      },
+      {
+        "match": "([a-z_$][\\w$]*)(\\s*)(\\()",
+        "tokens": [
+          "function",
+          null,
+          "punctuation"
+        ]
+      },
+      {
+        "match": "(\\.)([A-Za-z_$][\\w$]*)",
+        "tokens": [
+          "punctuation",
+          "property"
+        ]
+      },
+      {
+        "match": "[A-Za-z_$][\\w$]*"
+      },
+      {
+        "match": "=>|\\.\\.\\.|\\?\\.|[-+*/%=!<>&|^~?:]+",
+        "token": "operator"
+      },
+      {
+        "match": "[{}()\\[\\];,.]",
+        "token": "punctuation"
+      }
+    ],
+    "comment": [
+      {
+        "match": "\\*/",
+        "token": "comment",
+        "pop": true
+      },
+      {
+        "match": "[^*]+|\\*",
+        "token": "comment"
+      }
+    ],
+    "template": [
+      {
+        "match": "`",
+        "token": "string",
+        "pop": true
+      },
+      {
+        "match": "\\$\\{",
+        "token": "punctuation",
+        "push": "expr"
+      },
+      {
+        "match": "\\\\.|[^`\\\\$]+|\\$",
+        "token": "string"
+      }
+    ]
+  }
+}

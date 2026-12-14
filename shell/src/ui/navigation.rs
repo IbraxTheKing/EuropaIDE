@@ -493,7 +493,7 @@ fn fnv(s: &str) -> u64 {
 }
 
 /// `DocumentSymbol[]` (arborescent) ou `SymbolInformation[]`.
-fn collect_symbols(v: &Value, path: &Path, depth: usize, out: &mut Vec<ResultItem>) {
+pub(super) fn collect_symbols(v: &Value, path: &Path, depth: usize, out: &mut Vec<ResultItem>) {
     for s in v.as_array().into_iter().flatten() {
         let name = str_of(s, "name");
         let range = s.get("selectionRange").or_else(|| s.pointer("/location/range")).or_else(|| s.get("range"));

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.typescript",
+  "name": "JavaScript et TypeScript",
+  "version": "0.1.0",
+  "description": "JavaScript, TypeScript, JSX et TSX : complétion, diagnostics, navigation, renommage, corrections rapides et formatage avec le compilateur natif TypeScript 7 ; exécution et débogage avec Node.js et js-debug ; scripts npm.",
+  "category": "language",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": ">=0.1.0 <1.0.0", "modApi": "^1.0" },
+  "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
+  "dependencies": {
+    "components": {
+      "typescript.native": {
+        "version": "7.0.2",
+        "install": "on-demand",
+        "reason": "Compilateur et serveur de langage TypeScript natifs (licence Apache 2.0), téléchargés depuis le registre npm."
+      },
+      "nodejs.node": {
+        "version": ">=22.6.0",
+        "install": "on-demand",
+        "detect": ["node --version"],
+        "reason": "Exécute les fichiers JavaScript et TypeScript et les scripts npm ; téléchargé depuis nodejs.org s'il n'est pas installé."
+      },
+      "microsoft.js-debug": {
+        "version": "1.140.1",
+        "install": "on-demand",
+        "reason": "Adaptateur de débogage JavaScript de VS Code (licence MIT), téléchargé au premier débogage."
+      }
+    }
+  },
+  "provides": { "language.javascript": "0.1.0", "language.typescript": "0.1.0", "debugger.node": "0.1.0" },
+  "permissions": [
+    { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Le serveur de langage lit les fichiers du projet." },
+    { "id": "network", "scope": { "hosts": ["registry.npmjs.org", "nodejs.org", "github.com", "objects.githubusercontent.com"] }, "reason": "Télécharger TypeScript, Node.js et js-debug au premier usage." },
+    { "id": "process.spawn", "scope": { "executables": ["tsc", "node", "npm", "curl", "tar"] }, "reason": "Installer et lancer le serveur, les programmes et les scripts npm." }
+  ],
+  "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
+  "activation": [
+    "onLanguage:javascript", "onLanguage:javascriptreact", "onLanguage:typescript", "onLanguage:typescriptreact",
+    "workspaceContains:package.json", "workspaceContains:tsconfig.json", "workspaceContains:jsconfig.json"
+  ],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-typescript${exe}" }
+  },
+  "contributes": {
+    "languages": [
+      { "id": "javascript", "aliases": ["JavaScript"], "extensions": [".js", ".mjs", ".cjs"], "grammar": "resources/grammars/javascript.grammar.json" },
+      { "id": "javascriptreact", "aliases": ["JavaScript JSX"], "extensions": [".jsx"], "grammar": "resources/grammars/javascript.grammar.json" },
+      { "id": "typescript", "aliases": ["TypeScript"], "extensions": [".ts", ".mts", ".cts"], "grammar": "resources/grammars/typescript.grammar.json" },
+      { "id": "typescriptreact", "aliases": ["TypeScript JSX"], "extensions": [".tsx"], "grammar": "resources/grammars/typescript.grammar.json" }
+    ],
+    "viewContainers": [
+      { "id": "npm", "title": "npm", "icon": "extensions" }
+    ],
+    "views": [
+      { "id": "npm.scripts", "title": "Scripts npm", "location": "sidebar", "container": "npm" }
+    ],
+    "commands": [
+      { "id": "typescript.setup", "title": "Réinstaller ou relancer le serveur TypeScript", "category": "TypeScript" },
+      { "id": "npm.refresh", "title": "Actualiser les scripts npm", "category": "npm" },
+      { "id": "npm.install", "title": "Installer les dépendances (npm install)", "category": "npm" },
+      { "id": "npm.stopAll", "title": "Arrêter les scripts npm en cours", "category": "npm" }
+    ],
+    "debuggers": [
+      { "type": "node", "label": "Node.js (js-debug)", "languages": ["javascript", "typescript", "html"] }
+    ],
+    "settings": "resources/configuration/settings.schema.json"
+  }
+}

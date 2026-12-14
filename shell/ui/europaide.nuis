@@ -1,0 +1,102 @@
+// Apparence d'EuropaIDE (feuille de style NativeUI) : disposition et densité.
+//
+// Un style ne dessine rien : il règle les propriétés natives que chaque OS
+// applique à ses propres contrôles (marges, espacements, typographie et tons
+// du système…). Densité compacte, à la manière des IDE JetBrains.
+//
+// Les couleurs (surfaces, éditeur, terminal, UML) viennent du thème choisi
+// dans Affichage › Thème : ui/themes/{ardoise,graphite,lin}.nuis, chargé
+// après cette feuille. Icônes et polices sont les mêmes sur tous les OS
+// (shell/src/ui/look.rs).
+//
+// Surcharger : créez theme.nuis dans le dossier de configuration
+// (~/.config/europaide, %APPDATA%\EuropaIDE, ~/Library/Application Support/EuropaIDE) ;
+// il s'applique en dernier et se recharge dès qu'il est enregistré.
+// Documentation du langage : external/nativeui/docs/vues-et-styles.md.
+
+// ── Fenêtre ──────────────────────────────────────────────────────────────
+
+#workbench { spacing: 0; }
+#side-split { expand: both; }
+#left-split, #panel-split { expand: both; }
+
+// ── Barre d'outils : projet, branche, exécution, aller au fichier ────────
+
+#toolbar { spacing: 2; margin: 3 8; }
+#toolbar Button { button-style: flat; compact: true; }
+#toolbar Separator { margin: 4 6; }
+#run-target { margin: 0 2 0 0; }
+#goto-file { min-width: 240; }
+
+// ── Volets d'outils (projet, structure, panneau du bas, problèmes) ───────
+
+.tool-pane { spacing: 0; min-width: 160; min-height: 60; }
+.pane-header { spacing: 6; margin: 5 8 3 10; min-height: 24; }
+.pane-title { text-style: strong; }
+.pane-header Label.dim { text-style: caption; align: start center; }
+
+// Sélecteur de vue (boutons créés par le code, classe .activity).
+#activity-bar { spacing: 0; margin: 3 4; }
+.activity { button-style: flat; compact: true; icon-size: 16; }
+
+// ── Barre latérale ───────────────────────────────────────────────────────
+
+#sidebar { spacing: 0; v-expand: true; }
+#sidebar-header { spacing: 2; margin: 4 6 2 10; }
+#sidebar-title { text-style: strong; h-expand: true; }
+#explorer-tools { spacing: 0; }
+.explorer-tool { button-style: flat; compact: true; }
+#sidebar-pages { v-expand: true; }
+#explorer { compact: true; }
+#explorer-scroll, #scm-scroll, .fill { v-expand: true; }
+.side-page { spacing: 8; margin: 4 10 8 10; }
+#run-page { spacing: 6; }
+#scm { spacing: 4; }
+#scm-placeholder { margin: 4 12 8 12; }
+#mods-page { margin: 4 12 8 12; }
+#scm-branch-row { spacing: 6; }
+#scm-branch-row Icon { icon-size: 16; }
+#search-summary { text-style: caption; }
+.note { wrap: true; tone: dim; }
+.view-heading { text-style: caption; tone: dim; margin: 8 10 0 10; }
+
+// ── Structure du document ────────────────────────────────────────────────
+
+#structure-list { v-expand: true; }
+
+// ── Page d'accueil ─────────────────────────────────────────────────────────
+
+#welcome { expand: both; }
+#structure-empty { margin: 4 12; text-style: caption; }
+
+// ── Panneau du bas : terminal, sortie, références, débogage | problèmes ──
+
+#panel { expand: both; min-height: 80; }
+#panel-main Stack, #panel-pages { v-expand: true; }
+#problems-page, #terminal-page, #results-page, #debug-page { spacing: 0; }
+#terminal-page { v-expand: true; }
+.empty-page { spacing: 6; margin: 6 12; }
+.empty-page Label { wrap: true; }
+#problems-list, #results-list { v-expand: true; compact: true; }
+#output-box { margin: 8 12; }
+#output { text-style: monospace; wrap: true; align: start; }
+#output-scroll { follow-end: true; }
+#results-title { text-style: caption; tone: dim; margin: 6 12 2 12; }
+
+// ── Barre d'état ─────────────────────────────────────────────────────────
+
+#status-bar { spacing: 12; margin: 0 10; min-height: 22; }
+#status-bar Label, #status-bar Icon, #status-bar Box { align: start center; }
+#status-bar Label { text-style: caption; }
+#mod-items { spacing: 4; }
+.status-item { button-style: flat; compact: true; }
+
+// ── Commun ───────────────────────────────────────────────────────────────
+
+.dim { tone: dim; }
+
+// ── Canevas dessinés par EuropaIDE (éditeur, terminal, UML) ──────────────
+// Polices embarquées, mêmes tailles sur tous les OS ; couleurs du thème.
+
+Canvas.code-editor { font: "JetBrains Mono" 13; }
+Canvas.terminal { font: "JetBrains Mono" 12; }

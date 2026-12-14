@@ -1,0 +1,73 @@
+// EuropaIDE — thème « Graphite » : gris neutres, accent bleu (esprit IntelliJ New UI).
+// Identique sous Windows, macOS et Linux : surfaces, éditeur, terminal et
+// diagrammes UML. Les contrôles restent ceux de l'OS, posés sur ces surfaces ;
+// icônes (Phosphor) et polices (Inter, JetBrains Mono) sont embarquées.
+// Accent : #3574f0 en clair, #548af7 en sombre (shell/src/ui/look.rs).
+
+@scheme dark {
+    #workbench { background: #2b2d30; }
+    #toolbar, #status-bar { background: #2b2d30; }
+    .tool-pane { background: #2b2d30; }
+    #welcome { background: #1e1f22; }
+    Canvas.code-editor {
+        --editor-background: #1e1f22; --editor-text: #bcbec4;
+        --editor-gutter-text: #4b5059; --editor-gutter-current: #bcbec4;
+        --editor-run: #5fb865; --editor-current-line: #26282e;
+        --editor-selection: alpha(#548af7, 90); --editor-selection-inactive: rgba(255, 255, 255, 30);
+        --editor-caret: #548af7; --editor-scrollbar: rgba(255, 255, 255, 40); --editor-indent-guide: rgba(255, 255, 255, 18);
+        --editor-error: #f75464; --editor-warning: #e0b050; --editor-info: #548af7;
+        --editor-popup: #2b2d30; --editor-popup-border: #43454a; --editor-popup-selected: alpha(#548af7, 110);
+        --editor-dim: #868a91; --editor-occurrence: rgba(255, 255, 255, 22); --editor-brace: alpha(#548af7, 60);
+        --syntax-comment: #7a7e85; --syntax-string: #6aab73; --syntax-number: #2aacb8;
+        --syntax-keyword: #cf8e6d; --syntax-constant: #c77dbb; --syntax-tag: #d5b778;
+        --syntax-attribute: #b3ae60; --syntax-property: #c77dbb; --syntax-type: #bcbec4;
+        --syntax-function: #56a8f5; --syntax-variable: #bcbec4; --syntax-operator: #bcbec4;
+        --syntax-punctuation: #868a91;
+    }
+    Canvas.terminal {
+        --terminal-background: #1e1f22; --terminal-text: #bcbec4; --terminal-cursor: #548af7;
+        --terminal-ansi-0: #393b40; --terminal-ansi-1: #f75464; --terminal-ansi-2: #6aab73; --terminal-ansi-3: #e0b050;
+        --terminal-ansi-4: #548af7; --terminal-ansi-5: #c77dbb; --terminal-ansi-6: #2aacb8; --terminal-ansi-7: #bcbec4;
+        --terminal-ansi-8: #6f737a; --terminal-ansi-9: #ff7b85; --terminal-ansi-10: #8fcf94; --terminal-ansi-11: #f2cd76;
+        --terminal-ansi-12: #7aa7ff; --terminal-ansi-13: #dca0d3; --terminal-ansi-14: #5bd0dc; --terminal-ansi-15: #ffffff;
+    }
+    Canvas.uml {
+        --uml-background: #1e1f22; --uml-grid: rgba(255, 255, 255, 10); --uml-box: #2b2d30;
+        --uml-header: #2e3a4f; --uml-border: #4e5157; --uml-text: #bcbec4;
+        --uml-dim: #868a91; --uml-line: #868a91; --uml-shadow: rgba(0, 0, 0, 90);
+    }
+}
+
+@scheme light {
+    #workbench { background: #f7f8fa; }
+    #toolbar, #status-bar { background: #f7f8fa; }
+    .tool-pane { background: #f7f8fa; }
+    #welcome { background: #ffffff; }
+    Canvas.code-editor {
+        --editor-background: #ffffff; --editor-text: #080808;
+        --editor-gutter-text: #aeb3c2; --editor-gutter-current: #080808;
+        --editor-run: #208a3c; --editor-current-line: #f5f8fe;
+        --editor-selection: alpha(#3574f0, 70); --editor-selection-inactive: rgba(0, 0, 0, 25);
+        --editor-caret: #3574f0; --editor-scrollbar: rgba(0, 0, 0, 45); --editor-indent-guide: rgba(0, 0, 0, 20);
+        --editor-error: #e55765; --editor-warning: #c27d04; --editor-info: #3574f0;
+        --editor-popup: #ffffff; --editor-popup-border: #dfe1e5; --editor-popup-selected: alpha(#3574f0, 70);
+        --editor-dim: #6c707e; --editor-occurrence: rgba(0, 0, 0, 18); --editor-brace: alpha(#3574f0, 60);
+        --syntax-comment: #8c8c8c; --syntax-string: #067d17; --syntax-number: #1750eb;
+        --syntax-keyword: #0033b3; --syntax-constant: #871094; --syntax-tag: #0033b3;
+        --syntax-attribute: #9e880d; --syntax-property: #871094; --syntax-type: #000000;
+        --syntax-function: #00627a; --syntax-variable: #080808; --syntax-operator: #080808;
+        --syntax-punctuation: #6c707e;
+    }
+    Canvas.terminal {
+        --terminal-background: #ffffff; --terminal-text: #080808; --terminal-cursor: #3574f0;
+        --terminal-ansi-0: #080808; --terminal-ansi-1: #e55765; --terminal-ansi-2: #208a3c; --terminal-ansi-3: #c27d04;
+        --terminal-ansi-4: #3574f0; --terminal-ansi-5: #871094; --terminal-ansi-6: #00627a; --terminal-ansi-7: #6c707e;
+        --terminal-ansi-8: #5a5d63; --terminal-ansi-9: #f07783; --terminal-ansi-10: #3da35a; --terminal-ansi-11: #d99a1e;
+        --terminal-ansi-12: #588cf5; --terminal-ansi-13: #a33bb0; --terminal-ansi-14: #1b8a9e; --terminal-ansi-15: #aeb3c2;
+    }
+    Canvas.uml {
+        --uml-background: #ffffff; --uml-grid: rgba(0, 0, 0, 10); --uml-box: #ffffff;
+        --uml-header: #edf3ff; --uml-border: #b8bcc6; --uml-text: #080808;
+        --uml-dim: #6c707e; --uml-line: #6c707e; --uml-shadow: rgba(0, 0, 0, 25);
+    }
+}
