@@ -4,13 +4,19 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <fstream>
 #include <map>
+#include <set>
+#include <sstream>
 #include <mutex>
 #include <thread>
 
 #include "europa/base/log.hpp"
 #include "europa/base/path.hpp"
 #include "europa/mods/manifest.hpp"
+#include "europa/mods/semver.hpp"
+#include "europa/mods/settings.hpp"
+#include "europa/mods/when.hpp"
 #include "europa/rpc/child_connection.hpp"
 #include "dap_session.hpp"
 #include "lsp_session.hpp"
@@ -19,9 +25,19 @@ namespace eu::mods {
 
 namespace {
 
-constexpr std::string_view kModApi = "1.0";
+// Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
+// compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
+constexpr std::string_view kModApi = "1.1";
 
-enum class State { Inactive, Starting, Running, Stopped, Failed, Disabled };
+// Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
+// pour qu'un Mod sache ce qu'il peut utiliser.
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug"};
+
+// Codes d'erreur propres a l'API des Mods.
+constexpr int kPermissionDenied = -32010;
+constexpr int kCommandUnavailable = -32011;
+
+enum class State { Inactive, Starting, Running, Stopped, Failed, Disabled, Incompatible };
 
 std::string_view to_string(State s) {
     switch (s) {
@@ -31,6 +47,7 @@ std::string_view to_string(State s) {
         case State::Stopped: return "stopped";
         case State::Failed: return "failed";
         case State::Disabled: return "disabled";
+        case State::Incompatible: return "incompatible";
     }
     return "inactive";
 }
@@ -57,7 +74,60 @@ struct ModRuntime {
     // Pourquoi le Mod a ete active : « pom.xml », « onStartup », « java »
     // (langage d'un fichier ouvert), « commande »… (vide : pas encore).
     std::string activated_by;
+    // Evenements suivis (events/subscribe) : noms exacts, « prefixe.* » ou « * ».
+    std::vector<std::string> subscriptions;
+    // Parametres effectifs (defauts du schema + utilisateur + projet).
+    Json settings = Json::object();
+    // Dernier etat publie (core.mod.stateChanged).
+    std::string published_state;
 };
+
+// Commande du registre (contributes.commands ou commands/register).
+struct CommandEntry {
+    std::size_t mod = 0;
+    Json meta;  // {id, title, description, category, icon, menu, enablement, keybindings, dynamic}
+    bool enabled = true;
+};
+
+bool event_matches(std::string_view pattern, std::string_view event) {
+    if (pattern == "*" || pattern == event) return true;
+    if (pattern.ends_with(".*")) return event.starts_with(pattern.substr(0, pattern.size() - 1));
+    return false;
+}
+
+Json read_json_file(const std::filesystem::path& file) {
+    if (file.empty()) return Json::object();
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return Json::object();
+    std::stringstream ss;
+    ss << in.rdbuf();
+    Json j = Json::parse(ss.str(), nullptr, false, /*ignore_comments=*/true);
+    return j.is_object() ? j : Json::object();
+}
+
+// Nom d'executable sans dossier ni extension Windows (« git », « node »).
+std::string executable_stem(std::string_view program) {
+    std::string name(program);
+    if (auto slash = name.find_last_of("/\\"); slash != std::string::npos) name = name.substr(slash + 1);
+    for (std::string_view ext : {".exe", ".cmd", ".bat", ".EXE", ".CMD", ".BAT"}) {
+        if (name.size() > ext.size() && name.ends_with(ext)) {
+            name.resize(name.size() - ext.size());
+            break;
+        }
+    }
+    return name;
+}
+
+// La portee `key` (paths, executables, commands…) de la permission
+// accepte-t-elle `value` ? Sans portee : tout.
+bool scope_allows(const Permission& p, const char* key, std::string_view value) {
+    auto it = p.scope.find(key);
+    if (it == p.scope.end() || !it->is_array() || it->empty()) return true;
+    for (const auto& pattern : *it) {
+        if (pattern.is_string() && glob_match(pattern.get<std::string>(), value)) return true;
+    }
+    return false;
+}
 
 // Serveur de langage declare par un Mod (manifeste ou languageServers/register).
 struct ServerEntry {
@@ -96,7 +166,18 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     HostConfig config;
     mutable std::mutex mutex;
     std::vector<ModRuntime> mods;
-    std::map<std::string, std::size_t> command_owner;
+    // Registre des commandes (id -> commande), toutes sources confondues.
+    std::map<std::string, CommandEntry> commands;
+    std::string commands_published;  // dernier evenement « commands » (evite les doublons)
+    // Espace de noms -> Mod (cles de contexte, evenements, commandes dynamiques).
+    std::map<std::string, std::size_t> namespace_owner;
+    // Contexte des clauses when : cles de l'interface et des Mods.
+    Json context = Json::object();
+    // Couches de parametres (objets { "id.du.mod": { ... } }).
+    Json user_settings = Json::object();
+    Json workspace_settings = Json::object();
+    // Mods en cours d'activation (dependances circulaires).
+    std::set<std::size_t> activating;
     std::map<std::string, std::size_t> view_owner;
     std::deque<Json> events;
     std::function<void()> wakeup;
@@ -158,6 +239,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         if (!m.error.empty()) j["error"] = m.error;
         if (!m.activated_by.empty()) j["activatedBy"] = m.activated_by;
         j["activation"] = m.manifest.activation;
+        Json perms = Json::array();
+        for (const auto& p : m.manifest.permissions) perms.push_back(Json{{"id", p.id}, {"scope", p.scope}, {"reason", p.reason}});
+        j["permissions"] = std::move(perms);
+        j["settings"] = Json{{"schema", m.manifest.settings_schema}, {"values", m.settings}};
+        j["namespaces"] = m.manifest.namespaces;
         return j;
     }
 
@@ -169,11 +255,366 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
 
     void emit_list() {
         Json list;
+        std::vector<Json> changes;
         {
             std::lock_guard lock(mutex);
             list = list_locked();
+            for (auto& m : mods) {
+                const std::string state(to_string(m.state));
+                if (state == m.published_state) continue;
+                m.published_state = state;
+                Json c{{"id", m.manifest.id}, {"state", state}};
+                if (!m.error.empty()) c["error"] = m.error;
+                changes.push_back(std::move(c));
+            }
         }
         emit(Json{{"type", "mods"}, {"mods", std::move(list)}});
+        for (auto& c : changes) publish("core.mod.stateChanged", std::move(c), "core");
+        // L'etat d'un Mod change la disponibilite de ses commandes.
+        if (!changes.empty()) emit_commands();
+    }
+
+    // ── Registre des commandes ──
+
+    static bool usable(const ModRuntime& m) { return m.state != State::Disabled && m.state != State::Incompatible; }
+
+    // Ajoute une commande ; message d'erreur si refusee.
+    std::string add_command_locked(std::size_t i, const Json& c, bool dynamic) {
+        if (!c.is_object()) return "commande invalide";
+        const std::string id = c.value("id", std::string());
+        if (id.empty()) return "commande sans identifiant";
+        if (!c.contains("title") || !c["title"].is_string()) return id + " : titre manquant";
+        if (auto it = commands.find(id); it != commands.end()) {
+            return id + " : deja fournie par " + mods[it->second.mod].manifest.id;
+        }
+        if (auto err = check_when(c.value("enablement", std::string())); !err.empty()) return id + " : enablement illisible (" + err + ")";
+        Json meta{{"id", id},
+                  {"title", c["title"]},
+                  {"description", c.value("description", std::string())},
+                  {"category", c.value("category", std::string())},
+                  {"menu", c.value("menu", true)},
+                  {"enablement", c.value("enablement", std::string())},
+                  {"keybindings", Json::array()},
+                  {"dynamic", dynamic}};
+        if (c.contains("icon")) meta["icon"] = c["icon"];
+        commands.emplace(id, CommandEntry{i, std::move(meta), true});
+        return {};
+    }
+
+    Json commands_locked() const {
+        Json arr = Json::array();
+        for (const auto& [id, c] : commands) {
+            Json j = c.meta;
+            j["mod"] = mods[c.mod].manifest.id;
+            j["enabled"] = c.enabled;
+            arr.push_back(std::move(j));
+        }
+        return arr;
+    }
+
+    // Recalcule la disponibilite des commandes et publie la liste si elle a change.
+    void emit_commands() {
+        Json list;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& [id, c] : commands) {
+                c.enabled = usable(mods[c.mod]) && evaluate_when(c.meta.value("enablement", std::string()), context);
+            }
+            list = commands_locked();
+            auto dump = list.dump();
+            if (dump == commands_published) return;
+            commands_published = std::move(dump);
+        }
+        emit(Json{{"type", "commands"}, {"commands", std::move(list)}});
+    }
+
+    // Execute une commande pour `caller` (nullopt : l'interface).
+    void execute_command(const std::string& command, Json args, std::optional<std::size_t> caller, Json ui_request_id,
+                         std::function<void(rpc::Result)> on_result) {
+        std::optional<std::size_t> target;
+        std::string refused;
+        int code = kCommandUnavailable;
+        {
+            std::lock_guard lock(mutex);
+            auto it = commands.find(command);
+            if (it == commands.end()) {
+                refused = "commande inconnue : " + command;
+            } else if (!it->second.enabled) {
+                refused = "commande indisponible : " + command;
+            } else {
+                target = it->second.mod;
+                if (caller && *caller != *target) {
+                    const auto* perm = mods[*caller].manifest.permission("commands.execute");
+                    if (!perm || !scope_allows(*perm, "commands", command)) {
+                        refused = mods[*caller].manifest.id + " n'a pas la permission commands.execute pour " + command;
+                        code = kPermissionDenied;
+                    }
+                }
+            }
+        }
+        if (!refused.empty()) {
+            if (on_result) on_result(std::unexpected(rpc::ResponseError{code, refused, nullptr}));
+            if (!ui_request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", ui_request_id}, {"error", refused}});
+            return;
+        }
+        Json params{{"command", command}, {"args", args.is_array() ? std::move(args) : Json::array()}};
+        if (caller) params["caller"] = mod_id(*caller);
+        deliver(*target, Outgoing{"command/execute", std::move(params), true, std::move(ui_request_id), std::move(on_result)});
+    }
+
+    std::string mod_id(std::size_t i) const {
+        std::lock_guard lock(mutex);
+        return mods[i].manifest.id;
+    }
+
+    // ── Contexte (clauses when) ──
+
+    // `values` : { cle: valeur } (null retire la cle).
+    void set_context(const Json& values, std::string_view source) {
+        Json changed = Json::object();
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& [k, v] : values.items()) {
+                if (v.is_null()) {
+                    if (context.erase(k) > 0) changed[k] = nullptr;
+                } else if (auto it = context.find(k); it == context.end() || *it != v) {
+                    context[k] = v;
+                    changed[k] = v;
+                }
+            }
+        }
+        if (changed.empty()) return;
+        emit(Json{{"type", "context"}, {"values", changed}, {"source", source}});
+        publish("core.context.changed", Json{{"values", changed}, {"source", source}}, "core");
+        emit_commands();
+    }
+
+    // ── Evenements entre composants ──
+
+    // Transmet `event` aux Mods abonnes (sauf `except`, l'emetteur).
+    void publish(const std::string& event, Json data, const std::string& source, std::optional<std::size_t> except = std::nullopt) {
+        std::vector<std::shared_ptr<rpc::ChildConnection>> targets;
+        {
+            std::lock_guard lock(mutex);
+            for (std::size_t i = 0; i < mods.size(); ++i) {
+                const auto& m = mods[i];
+                if ((except && *except == i) || m.state != State::Running || !m.conn) continue;
+                for (const auto& pattern : m.subscriptions) {
+                    if (event_matches(pattern, event)) {
+                        targets.push_back(m.conn);
+                        break;
+                    }
+                }
+            }
+        }
+        if (targets.empty()) return;
+        const Json params{{"event", event}, {"source", source}, {"data", std::move(data)}};
+        for (auto& c : targets) c->peer().notify("events/notify", params);
+    }
+
+    void mod_log(const std::string& mod, std::string text) { emit(Json{{"type", "log"}, {"mod", mod}, {"text", std::move(text)}}); }
+
+    // ── Parametres ──
+
+    bool has_settings_files() const { return !config.user_settings_file.empty() || !config.workspace_settings_file.empty(); }
+
+    // Relit les couches (fichiers, ou parametres fusionnes donnes par l'interface).
+    void load_settings_layers(const Json* merged = nullptr) {
+        Json user, workspace;
+        if (has_settings_files()) {
+            user = read_json_file(config.user_settings_file);
+            workspace = read_json_file(config.workspace_settings_file);
+        } else {
+            user = merged ? *merged : config.settings;
+            workspace = Json::object();
+        }
+        std::lock_guard lock(mutex);
+        if (merged && !has_settings_files()) config.settings = *merged;
+        user_settings = std::move(user);
+        workspace_settings = std::move(workspace);
+    }
+
+    // Recalcule les parametres effectifs ; previent les Mods dont les valeurs changent.
+    void refresh_settings(bool notify) {
+        std::vector<std::pair<std::shared_ptr<rpc::ChildConnection>, Json>> running;
+        std::vector<std::string> changed_ids;
+        std::vector<std::pair<std::string, std::string>> warnings;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& m : mods) {
+                std::vector<std::string> w;
+                Json fresh = effective_settings(m.manifest.settings_schema, user_settings.value(m.manifest.id, Json::object()),
+                                                workspace_settings.value(m.manifest.id, Json::object()), &w);
+                for (auto& line : w) warnings.emplace_back(m.manifest.id, "parametre ignore : " + line);
+                if (fresh == m.settings) continue;
+                m.settings = std::move(fresh);
+                changed_ids.push_back(m.manifest.id);
+                if (notify && m.state == State::Running && m.conn) running.emplace_back(m.conn, Json{{"settings", m.settings}});
+            }
+        }
+        for (auto& [mod, line] : warnings) mod_log(mod, line);
+        if (!notify) return;
+        for (auto& [c, params] : running) c->peer().notify("settings/didChange", params);
+        for (auto& id : changed_ids) publish("core.settings.changed", Json{{"mod", id}}, "core");
+        if (!changed_ids.empty()) emit_list();
+    }
+
+    // Ecrit un parametre du Mod i (settings/update, ou l'interface).
+    rpc::Result update_setting(std::size_t i, const Json& params) {
+        const std::string key = params.value("key", std::string());
+        const std::string target = params.value("target", std::string("user"));
+        const Json value = params.value("value", Json());
+        if (key.empty()) return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, "key manquant", nullptr});
+        if (target != "user" && target != "workspace") {
+            return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, "target : user ou workspace", nullptr});
+        }
+        std::string id;
+        Json schema;
+        {
+            std::lock_guard lock(mutex);
+            id = mods[i].manifest.id;
+            schema = mods[i].manifest.settings_schema;
+        }
+        const Json* props = schema.contains("properties") ? &schema["properties"] : nullptr;
+        if (props && props->is_object() && !props->contains(key)) {
+            return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, id + " : parametre inconnu « " + key + " »", nullptr});
+        }
+        if (!value.is_null() && props && props->contains(key)) {
+            if (auto err = validate_setting((*props)[key], value); !err.empty()) {
+                return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, key + " : " + err, nullptr});
+            }
+        }
+        if (!setting_scope_allows(schema, key, target)) {
+            return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, key + " ne peut pas etre defini dans la couche " + target, nullptr});
+        }
+        if (has_settings_files()) {
+            const auto& file = target == "user" ? config.user_settings_file : config.workspace_settings_file;
+            if (file.empty()) return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, "aucun fichier de parametres " + target, nullptr});
+            Json all = read_json_file(file);
+            Json& section = all[id];
+            if (!section.is_object()) section = Json::object();
+            if (value.is_null()) {
+                section.erase(key);
+            } else {
+                section[key] = value;
+            }
+            if (section.empty()) all.erase(id);
+            std::error_code ec;
+            std::filesystem::create_directories(file.parent_path(), ec);
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            if (!out) return std::unexpected(rpc::ResponseError{rpc::codes::InternalError, "ecriture impossible : " + path_to_utf8(file), nullptr});
+            out << all.dump(2) << '\n';
+            out.close();
+            load_settings_layers();
+        } else {
+            // Sans fichiers (tests, integrations) : en memoire seulement.
+            std::lock_guard lock(mutex);
+            Json& layer = target == "user" ? user_settings : workspace_settings;
+            if (value.is_null()) {
+                if (layer.contains(id)) layer[id].erase(key);
+            } else {
+                layer[id][key] = value;
+            }
+        }
+        refresh_settings(true);
+        std::lock_guard lock(mutex);
+        return Json{{"settings", mods[i].settings}};
+    }
+
+    // ── Compatibilite et dependances ──
+
+    std::optional<std::size_t> find_locked(const std::string& id) const {
+        for (std::size_t i = 0; i < mods.size(); ++i) {
+            if (mods[i].manifest.id == id) return i;
+        }
+        return std::nullopt;
+    }
+
+    // Mod qui fournit la capacite `cap` dans la plage `range`.
+    std::optional<std::size_t> provider_locked(const std::string& cap, const std::string& range) const {
+        for (std::size_t i = 0; i < mods.size(); ++i) {
+            if (mods[i].state == State::Incompatible) continue;
+            auto it = mods[i].manifest.provides.find(cap);
+            if (it != mods[i].manifest.provides.end() && it->is_string() && satisfies(it->get<std::string>(), range)) return i;
+        }
+        return std::nullopt;
+    }
+
+    // Mods dont depend le Mod i (dependances requises), ou erreur.
+    std::string required_locked(const Manifest& mf, std::vector<std::size_t>* out) const {
+        for (const auto& d : mf.mod_dependencies) {
+            if (d.presence != "required") continue;
+            auto dep = find_locked(d.id);
+            if (!dep) return "depend de " + d.id + ", qui n'est pas installe";
+            const auto& dm = mods[*dep];
+            if (!satisfies(dm.manifest.version, d.range)) return "depend de " + d.id + " " + d.range + " (installe : " + dm.manifest.version + ")";
+            if (dm.state == State::Incompatible) return "depend de " + d.id + ", incompatible";
+            if (out) out->push_back(*dep);
+        }
+        for (const auto& d : mf.capability_dependencies) {
+            if (d.presence != "required") continue;
+            auto p = provider_locked(d.id, d.range);
+            if (!p) return "a besoin de la capacite " + d.id + " " + d.range + ", fournie par aucun Mod";
+            if (out) out->push_back(*p);
+        }
+        return {};
+    }
+
+    // Marque incompatibles les Mods que cet hote ne peut pas servir.
+    void check_compatibility_locked() {
+        const auto platform = std::string(current_platform());
+        for (auto& m : mods) {
+            const auto& mf = m.manifest;
+            std::string why;
+            if (!mf.engine_mod_api.empty() && !satisfies(kModApi, mf.engine_mod_api)) {
+                why = "Mod API " + mf.engine_mod_api + " requise (hote : " + std::string(kModApi) + ")";
+            } else if (!mf.engine_core.empty() && Version::parse(config.core_version) && !satisfies(config.core_version, mf.engine_core)) {
+                why = "Core " + mf.engine_core + " requis (version : " + config.core_version + ")";
+            } else if (!mf.platforms.empty() && std::find(mf.platforms.begin(), mf.platforms.end(), platform) == mf.platforms.end() &&
+                       std::find(mf.platforms.begin(), mf.platforms.end(), "any") == mf.platforms.end()) {
+                why = "plateforme " + platform + " non prise en charge";
+            } else if (!mf.engine_mod_api.empty() && !valid_range(mf.engine_mod_api)) {
+                why = "engines.modApi illisible : " + mf.engine_mod_api;
+            }
+            if (!why.empty()) {
+                m.state = State::Incompatible;
+                m.error = std::move(why);
+            }
+        }
+        // Dependances : un Mod incompatible rend incompatibles ceux qui en dependent.
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto& m : mods) {
+                if (m.state == State::Incompatible) continue;
+                auto why = required_locked(m.manifest, nullptr);
+                if (!why.empty()) {
+                    m.state = State::Incompatible;
+                    m.error = std::move(why);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Le Mod i ne peut pas demarrer : echec sans relance, requetes en attente refusees.
+    void refuse_start(std::size_t i, std::string error) {
+        std::vector<Outgoing> dropped;
+        std::string name;
+        {
+            std::lock_guard lock(mutex);
+            auto& m = mods[i];
+            m.state = State::Failed;
+            m.error = error;
+            m.restarts = config.max_restarts + 1;
+            dropped.swap(m.queued);
+            name = m.manifest.name;
+        }
+        for (auto& o : dropped) {
+            if (o.on_result) o.on_result(rpc_error(error));
+            if (!o.ui_request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", o.ui_request_id}, {"error", error}});
+        }
+        message("error", name + " : " + error);
+        emit_list();
     }
 
     void message(std::string_view level, std::string text, std::string_view mod = {}) {
@@ -213,13 +654,38 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
 
     // Active le Mod i (sur le fil de travail) ; `reason` : voir activated_by.
     void activate(std::size_t i, std::string reason = {}) {
-        process::Spec spec;
-        std::uint64_t generation = 0;
-        std::string id;
+        // Dependances requises d'abord (dans l'ordre du manifeste).
+        if (activating.contains(i)) return;  // dependance circulaire : deja en cours
+        std::vector<std::size_t> deps;
+        std::string missing, name;
         {
             std::lock_guard lock(mutex);
             auto& m = mods[i];
-            if (m.state == State::Starting || m.state == State::Running || m.state == State::Disabled) return;
+            if (m.state == State::Starting || m.state == State::Running || !usable(m)) return;
+            name = m.manifest.id;
+            missing = required_locked(m.manifest, &deps);
+            for (auto d : deps) {
+                if (missing.empty() && mods[d].state == State::Disabled) missing = "depend de " + mods[d].manifest.id + ", qui est desactive";
+            }
+        }
+        if (!missing.empty()) {
+            refuse_start(i, missing);
+            return;
+        }
+        activating.insert(i);
+        for (auto d : deps) activate(d, "dependance de " + name);
+        activating.erase(i);
+
+        process::Spec spec;
+        std::uint64_t generation = 0;
+        std::string id;
+        Json settings, permissions = Json::array();
+        {
+            std::lock_guard lock(mutex);
+            auto& m = mods[i];
+            if (m.state == State::Starting || m.state == State::Running || !usable(m)) return;
+            settings = m.settings;
+            for (const auto& p : m.manifest.permissions) permissions.push_back(p.id);
             id = m.manifest.id;
             if (!reason.empty() || m.activated_by.empty()) m.activated_by = reason.empty() ? std::string("demande") : reason;
             if (!m.manifest.process) {
@@ -272,11 +738,13 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                   }});
 
         Json init{{"modApi", kModApi},
+                  {"host", host_json()},
                   {"core", {{"version", config.core_version}}},
                   {"mod", {{"id", id}, {"dir", spec.env[1].second}}},
                   {"workspace", workspace_json()},
                   {"platform", current_platform()},
-                  {"settings", config.settings.value(id, Json::object())}};
+                  {"settings", std::move(settings)},
+                  {"permissions", std::move(permissions)}};
         c->peer().request("initialize", std::move(init), [weak, i, generation](rpc::Result r) {
             auto self = weak.lock();
             if (!self) return;
@@ -324,6 +792,21 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (spec.id.empty() || spec.languages.empty() || spec.process.program.empty()) {
                 throw rpc::RpcException(rpc::codes::InvalidParams, "id, languages et command sont requis");
             }
+            // Le serveur est un processus lance pour le Mod : il lui faut process.spawn.
+            const std::string exe = executable_stem(path_to_utf8(spec.process.program));
+            std::string mod, audit;
+            bool allowed = false;
+            {
+                std::lock_guard lock(self->mutex);
+                const auto& mf = self->mods[i].manifest;
+                mod = mf.id;
+                if (const auto* perm = mf.permission("process.spawn")) {
+                    allowed = true;
+                    if (!scope_allows(*perm, "executables", exe)) audit = "process.spawn : « " + exe + " » hors de la portee declaree (autorise pour l'instant)";
+                }
+            }
+            if (!allowed) throw rpc::RpcException(kPermissionDenied, mod + " n'a pas la permission process.spawn");
+            if (!audit.empty()) self->mod_log(mod, audit);
             self->schedule([self, i, start_now, spec = std::move(spec)]() mutable { self->register_server(i, std::move(spec), start_now); });
             return Json::object();
         });
@@ -336,8 +819,133 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             auto self = weak.lock();
             if (!self) return Json::object();
             return Json{{"modApi", kModApi},
+                        {"host", host_json()},
                         {"core", {{"version", self->config.core_version}}},
                         {"workspace", self->workspace_json()}};
+        });
+        install_api_handlers(c, i, id);
+    }
+
+    static Json host_json() {
+        Json caps = Json::array();
+        for (const char* c : kCapabilities) caps.push_back(c);
+        return Json{{"modApi", kModApi}, {"capabilities", std::move(caps)}};
+    }
+
+    // Mod API 1.1 : commandes, contexte, evenements, parametres.
+    void install_api_handlers(rpc::ChildConnection& c, std::size_t i, const std::string& id) {
+        std::weak_ptr<Impl> weak = weak_from_this();
+        auto& peer = c.peer();
+        peer.on_request_async("commands/execute", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            self->schedule([self, i, params, respond] {
+                self->execute_command(params.value("command", std::string()), params.value("args", Json::array()), i, nullptr,
+                                      [respond](rpc::Result r) { respond(std::move(r)); });
+            });
+        });
+        peer.on_request("commands/list", [weak](const Json&) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return Json::array();
+            std::lock_guard lock(self->mutex);
+            return self->commands_locked();
+        });
+        peer.on_request("commands/register", [weak, i, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            std::string err;
+            {
+                std::lock_guard lock(self->mutex);
+                const std::string cmd = params.value("id", std::string());
+                if (!self->mods[i].manifest.owns_name(cmd)) {
+                    err = id + " : « " + cmd + " » n'est pas dans ses espaces de noms";
+                } else {
+                    err = self->add_command_locked(i, params, true);
+                }
+            }
+            if (!err.empty()) throw rpc::RpcException(rpc::codes::InvalidParams, err);
+            self->schedule([self] { self->emit_commands(); });
+            return Json::object();
+        });
+        peer.on_request("commands/unregister", [weak, i](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            {
+                std::lock_guard lock(self->mutex);
+                auto it = self->commands.find(params.value("id", std::string()));
+                if (it == self->commands.end() || it->second.mod != i || !it->second.meta.value("dynamic", false)) {
+                    throw rpc::RpcException(rpc::codes::InvalidParams, "commande dynamique inconnue");
+                }
+                self->commands.erase(it);
+            }
+            self->schedule([self] { self->emit_commands(); });
+            return Json::object();
+        });
+        peer.on_notification("context/set", [weak, i, id](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            Json values = params.contains("values") ? params["values"] : Json{{params.value("key", std::string()), params.value("value", Json())}};
+            if (!values.is_object()) return;
+            Json accepted = Json::object();
+            {
+                std::lock_guard lock(self->mutex);
+                for (const auto& [k, v] : values.items()) {
+                    if (self->mods[i].manifest.owns_name(k)) accepted[k] = v;
+                }
+            }
+            if (accepted.size() != values.size()) self->mod_log(id, "context/set : cles hors des espaces de noms du Mod ignorees");
+            self->schedule([self, accepted, id] { self->set_context(accepted, id); });
+        });
+        peer.on_request("events/subscribe", [weak, i](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            std::lock_guard lock(self->mutex);
+            auto& subs = self->mods[i].subscriptions;
+            for (const auto& e : params.value("events", Json::array())) {
+                if (e.is_string() && std::find(subs.begin(), subs.end(), e.get<std::string>()) == subs.end()) subs.push_back(e.get<std::string>());
+            }
+            return Json{{"events", subs}};
+        });
+        peer.on_request("events/unsubscribe", [weak, i](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            std::lock_guard lock(self->mutex);
+            auto& subs = self->mods[i].subscriptions;
+            const Json wanted = params.value("events", Json::array());
+            if (wanted.empty()) {
+                subs.clear();
+            } else {
+                for (const auto& e : wanted) {
+                    if (e.is_string()) std::erase(subs, e.get<std::string>());
+                }
+            }
+            return Json{{"events", subs}};
+        });
+        peer.on_notification("events/publish", [weak, i, id](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            const std::string event = params.value("event", std::string());
+            bool owned = false;
+            {
+                std::lock_guard lock(self->mutex);
+                owned = self->mods[i].manifest.owns_name(event);
+            }
+            if (!owned) {
+                self->mod_log(id, "events/publish refuse : « " + event + " » n'est pas dans les espaces de noms du Mod");
+                return;
+            }
+            self->schedule([self, event, data = params.value("data", Json()), id, i] { self->publish(event, data, id, i); });
+        });
+        peer.on_request("settings/get", [weak, i](const Json&) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return Json::object();
+            std::lock_guard lock(self->mutex);
+            return Json{{"settings", self->mods[i].settings}, {"schema", self->mods[i].manifest.settings_schema}};
+        });
+        peer.on_request_async("settings/update", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            self->schedule([self, i, params, respond] { respond(self->update_setting(i, params)); });
         });
     }
 
@@ -418,6 +1026,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                     break;
                 case State::Disabled:
                     refused = m.manifest.name + " est desactive.";
+                    break;
+                case State::Incompatible:
+                    refused = m.manifest.name + " est incompatible : " + m.error;
                     break;
             }
         }
@@ -1085,15 +1696,31 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     void handle(const Json& msg) {
         const std::string type = msg.value("type", std::string());
         if (type == "command") {
-            const std::string command = msg.value("command", std::string());
-            const auto i = owner(command_owner, command);
-            const Json request_id = msg.value("requestId", Json());
-            if (!i) {
-                if (!request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", "commande inconnue : " + command}});
-                return;
+            execute_command(msg.value("command", std::string()), msg.value("args", Json::array()), std::nullopt, msg.value("requestId", Json()), nullptr);
+        } else if (type == "context") {
+            set_context(msg.value("values", Json::object()), "ui");
+        } else if (type == "reloadSettings") {
+            if (msg.contains("settings")) {
+                load_settings_layers(&msg["settings"]);
+            } else {
+                load_settings_layers();
             }
-            deliver(*i, Outgoing{"command/execute",
-                                 Json{{"command", command}, {"args", msg.value("args", Json::array())}}, true, request_id});
+            refresh_settings(true);
+        } else if (type == "updateSetting") {
+            const auto i = find(msg.value("mod", std::string()));
+            const Json request_id = msg.value("requestId", Json());
+            rpc::Result r = i ? update_setting(*i, msg) : rpc_error("Mod inconnu : " + msg.value("mod", std::string()));
+            if (!request_id.is_null()) {
+                Json e{{"type", "result"}, {"requestId", request_id}};
+                if (r) {
+                    e["result"] = *r;
+                } else {
+                    e["error"] = r.error().message;
+                }
+                emit(std::move(e));
+            } else if (!r) {
+                message("error", r.error().message);
+            }
         } else if (type == "viewAction") {
             const auto i = owner(view_owner, msg.value("view", std::string()));
             if (!i) return;
@@ -1111,7 +1738,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!language.empty()) activate_matching("onLanguage:" + language);
             Json notice = msg;
             notice.erase("text");
+            notice.erase("type");
             broadcast("workspace/didOpen", notice);
+            publish("core.document.opened", Json{{"path", path}, {"language", language}}, "core");
             if (path.empty() || !msg.contains("text")) return;
             Doc doc{language, 1, msg.value("text", std::string())};
             {
@@ -1131,6 +1760,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 doc = it->second;
             }
             for (auto& session : sessions_for(doc.language, false)) session->did_change(path_from_utf8(path), doc.version, doc.text);
+            publish("core.document.changed", Json{{"path", path}, {"language", doc.language}, {"version", doc.version}}, "core");
         } else if (type == "didClose") {
             const std::string path = msg.value("path", std::string());
             std::string language;
@@ -1142,6 +1772,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 docs.erase(it);
             }
             for (auto& session : sessions_for(language, false)) session->did_close(path_from_utf8(path));
+            publish("core.document.closed", Json{{"path", path}, {"language", language}}, "core");
         } else if (type == "lsp") {
             lsp_request(msg);
         } else if (type == "debug") {
@@ -1160,6 +1791,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (!language.empty()) {
                 for (auto& session : sessions_for(language, false)) session->did_save(path_from_utf8(path));
             }
+            publish("core.document.saved", Json{{"path", path}, {"language", language}}, "core");
         } else if (type == "setFolders") {
             set_folders(msg);
         } else if (type == "rescan") {
@@ -1216,7 +1848,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         const auto started_at = std::chrono::steady_clock::now();
         auto fresh = WorkspaceIndex::scan(r);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at).count();
-        emit(Json{{"type", "workspaceScanned"}, {"files", fresh.size()}, {"truncated", fresh.truncated()}, {"folders", r.size()}, {"ms", ms}});
+        const Json scanned{{"files", fresh.size()}, {"truncated", fresh.truncated()}, {"folders", r.size()}, {"ms", ms}};
+        Json e = scanned;
+        e["type"] = "workspaceScanned";
+        emit(std::move(e));
+        publish("core.workspace.scanned", scanned, "core");
         ws_index = std::move(fresh);
         std::size_t n;
         {
@@ -1256,6 +1892,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         const Json event{{"event", {{"added", added}, {"removed", removed}}}};
         for (auto& s : sessions) s->notify("workspace/didChangeWorkspaceFolders", event);
         broadcast("workspace/didChangeFolders", workspace_json());
+        publish("core.workspace.foldersChanged", Json{{"workspace", workspace_json()}, {"added", added}, {"removed", removed}}, "core");
         scan_workspace();
     }
 
@@ -1270,9 +1907,6 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                     if (d == r.manifest.id) r.state = State::Disabled;
                 }
                 const std::size_t index = mods.size();
-                if (auto cmds = r.manifest.contributes.find("commands"); cmds != r.manifest.contributes.end() && cmds->is_array()) {
-                    for (const auto& c : *cmds) command_owner.emplace(c.value("id", std::string()), index);
-                }
                 if (auto views = r.manifest.contributes.find("views"); views != r.manifest.contributes.end() && views->is_array()) {
                     for (const auto& v : *views) view_owner.emplace(v.value("id", std::string()), index);
                 }
@@ -1280,12 +1914,60 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
         }
         for (const auto& e : found.errors) message("warning", "Mod ignore : " + e);
+        std::vector<std::pair<std::string, std::string>> notes;  // (mod, texte) pour la sortie
+        {
+            std::lock_guard lock(mutex);
+            check_compatibility_locked();
+            for (std::size_t i = 0; i < mods.size(); ++i) {
+                auto& mf = mods[i].manifest;
+                if (mods[i].state == State::Incompatible) {
+                    notes.emplace_back(mf.id, "incompatible : " + mods[i].error);
+                    continue;
+                }
+                // Espaces de noms : le premier Mod qui en revendique un le garde.
+                std::vector<std::string> kept;
+                for (const auto& ns : mf.namespaces) {
+                    auto [it, inserted] = namespace_owner.emplace(ns, i);
+                    if (inserted || it->second == i) {
+                        kept.push_back(ns);
+                    } else {
+                        notes.emplace_back(mf.id, "espace de noms « " + ns + " » deja pris par " + mods[it->second].manifest.id);
+                    }
+                }
+                mf.namespaces = std::move(kept);
+                if (auto cmds = mf.contributes.find("commands"); cmds != mf.contributes.end() && cmds->is_array()) {
+                    for (const auto& c : *cmds) {
+                        if (auto err = add_command_locked(i, c, false); !err.empty()) notes.emplace_back(mf.id, err);
+                    }
+                }
+            }
+            // Raccourcis (contributes.keybindings) rattaches a leur commande.
+            for (std::size_t i = 0; i < mods.size(); ++i) {
+                const auto& mf = mods[i].manifest;
+                if (mods[i].state == State::Incompatible) continue;
+                auto kb = mf.contributes.find("keybindings");
+                if (kb == mf.contributes.end() || !kb->is_array()) continue;
+                for (const auto& k : *kb) {
+                    auto it = commands.find(k.value("command", std::string()));
+                    if (it == commands.end()) {
+                        notes.emplace_back(mf.id, "raccourci pour une commande inconnue : " + k.value("command", std::string()));
+                        continue;
+                    }
+                    Json binding{{"key", k.value("key", std::string())}, {"when", k.value("when", std::string())}};
+                    if (k.contains("mac")) binding["mac"] = k["mac"];
+                    it->second.meta["keybindings"].push_back(std::move(binding));
+                }
+            }
+        }
+        for (auto& [mod, text] : notes) mod_log(mod, text);
+        load_settings_layers();
+        refresh_settings(false);
         // Serveurs de langage declares dans les manifestes.
         std::vector<std::pair<std::size_t, LspServerSpec>> declared;
         {
             std::lock_guard lock(mutex);
             for (std::size_t i = 0; i < mods.size(); ++i) {
-                if (mods[i].state == State::Disabled) continue;
+                if (!usable(mods[i])) continue;
                 for (const auto& ls : mods[i].manifest.language_servers) {
                     LspServerSpec spec;
                     spec.id = ls.id;
@@ -1302,6 +1984,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         for (auto& [i, spec] : declared) register_server(i, std::move(spec));
         emit_list();
+        emit_commands();
         scan_workspace();
     }
 

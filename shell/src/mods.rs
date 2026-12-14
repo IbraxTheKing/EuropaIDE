@@ -36,6 +36,9 @@ pub struct Config {
     pub folders: Vec<PathBuf>,
     pub disabled: Vec<String>,
     pub settings: Value,
+    /// Fichiers de paramètres (utilisateur, projet) : le Core les lit
+    /// lui-même, applique les schémas des Mods et y écrit leurs changements.
+    pub settings_files: Option<(PathBuf, PathBuf)>,
 }
 
 impl ModHost {
@@ -46,6 +49,10 @@ impl ModHost {
             "folders": config.folders.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
             "disabled": config.disabled,
             "settings": config.settings,
+            "settingsFiles": config.settings_files.as_ref().map(|(user, ws)| json!({
+                "user": user.to_string_lossy(),
+                "workspace": ws.to_string_lossy(),
+            })),
         });
         let c = CString::new(cfg.to_string()).ok()?;
         // SAFETY: chaîne C valide ; le Core ne garde pas le pointeur.
@@ -131,6 +138,12 @@ pub fn edition_name(mod_dirs: &[PathBuf]) -> String {
             let java = mod_dirs.iter().any(|d| d.join("com.europaide.java").join("mod.json").is_file() || d.join("java").join("mod.json").is_file());
             if java { "EuropaIDE Café" } else { "EuropaIDE" }.to_string()
         })
+}
+
+/// Fichiers de paramètres de l'utilisateur et de l'espace de travail (voir
+/// `load_settings`).
+pub fn settings_files(workspace: &Path) -> (PathBuf, PathBuf) {
+    (config_dir().map(|d| d.join("settings.json")).unwrap_or_default(), workspace.join(".europaide").join("settings.json"))
 }
 
 /// Paramètres de l'utilisateur : `settings.json` dans le dossier de
@@ -278,7 +291,7 @@ mod tests {
     #[test]
     fn host_starts_with_an_empty_mod_dir() {
         let d = TempDir::new();
-        let h = ModHost::new(&Config { mod_dirs: vec![d.0.clone()], workspace: d.0.clone(), folders: vec![], disabled: vec![], settings: json!({}) }).unwrap();
+        let h = ModHost::new(&Config { mod_dirs: vec![d.0.clone()], workspace: d.0.clone(), folders: vec![], disabled: vec![], settings: json!({}), settings_files: None }).unwrap();
         h.start();
         // Premier évènement : la liste (vide) des Mods.
         let mut got = None;

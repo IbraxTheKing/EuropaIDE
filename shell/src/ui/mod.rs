@@ -278,11 +278,13 @@ impl Workbench {
     fn start_mods(self: &Rc<Self>) {
         let root = self.sidebar.root();
         let settings = mods::load_settings(&root);
+        let settings_files = mods::settings_files(&root);
         let config = mods::Config {
             mod_dirs: mods::default_mod_dirs(),
             disabled: mods::disabled_mods(&settings),
             workspace: root,
             folders: self.extra_folders(),
+            settings_files: Some(settings_files),
             settings,
         };
         let dirs: Vec<String> = config.mod_dirs.iter().map(|d| d.display().to_string()).collect();
@@ -408,7 +410,7 @@ impl Workbench {
     fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
         let mut cmds: Vec<(String, String, String)> = Vec::new();
         for m in mods {
-            if m.get("state").and_then(Value::as_str) == Some("disabled") {
+            if matches!(m.get("state").and_then(Value::as_str), Some("disabled" | "incompatible")) {
                 continue;
             }
             for c in m.pointer("/contributes/commands").and_then(Value::as_array).into_iter().flatten() {
