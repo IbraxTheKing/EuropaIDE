@@ -105,6 +105,9 @@ pub struct Workbench {
     terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
     mod_commands: RefCell<Vec<(String, String, String)>>,
+    /// Dernière liste des Mods et tâches définies (menu « Outils »).
+    last_mods: RefCell<Vec<Value>>,
+    task_definitions: RefCell<Vec<Value>>,
     next_request: Cell<u64>,
     pending: RefCell<HashMap<u64, Box<dyn Fn(&Workbench, Result<Value, String>)>>>,
     lang: RefCell<language::LanguageState>,
@@ -199,6 +202,8 @@ impl Workbench {
             mod_timer: Timer::with_interval(40),
             terminal: RefCell::new(None),
             mod_commands: RefCell::new(Vec::new()),
+            last_mods: RefCell::new(Vec::new()),
+            task_definitions: RefCell::new(Vec::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
@@ -345,6 +350,7 @@ impl Workbench {
                 let list = e.get("mods").and_then(Value::as_array).cloned().unwrap_or_default();
                 self.sidebar.set_mods(&list);
                 self.report_activations(&list);
+                *self.last_mods.borrow_mut() = list.clone();
                 self.install_mod_commands(&list);
                 self.on_languages_changed(&list);
                 self.on_debuggers_changed(&list);
@@ -379,6 +385,12 @@ impl Workbench {
                 self.status.set_message(&if done { String::new() } else { format!("{}…", text("title")) });
             }
             "workspaceScanned" => self.on_workspace_scanned(e),
+            "tasks" => {
+                *self.task_definitions.borrow_mut() = e.get("definitions").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mods = self.last_mods.borrow().clone();
+                self.install_mod_commands(&mods);
+            }
+            "task" => self.on_task_event(e),
             "diagnostics" => self.on_diagnostics(e),
             "languageServers" => self.on_language_servers(e),
             "open" => {
@@ -406,6 +418,42 @@ impl Workbench {
         }
     }
 
+    /// Évènement du gestionnaire de tâches : sortie dans « Sortie », état
+    /// dans la barre d'état (les problèmes arrivent par « diagnostics »).
+    fn on_task_event(self: &Rc<Self>, e: &Value) {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        let label = text("label");
+        match text("event").as_str() {
+            "started" => {
+                self.panel.log(&format!("> {label} : {} {}", text("command"), e.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default()));
+                self.status.set_message(&format!("{label}…"));
+            }
+            "output" => {
+                for line in text("text").lines() {
+                    self.panel.log(&format!("[{label}] {line}"));
+                }
+            }
+            "progress" => {
+                if let Some(p) = e.get("percent").and_then(Value::as_f64) {
+                    self.status.set_message(&format!("{label} : {p:.0} %"));
+                }
+            }
+            "ended" => {
+                let m = if e.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                    format!("{label} : annulée")
+                } else if let Some(err) = e.get("error").and_then(Value::as_str) {
+                    format!("{label} : {err}")
+                } else {
+                    let code = e.get("exitCode").and_then(Value::as_i64).unwrap_or(-1);
+                    if code == 0 { format!("{label} : terminée") } else { format!("{label} : échec (code {code})") }
+                };
+                self.panel.log(&m);
+                self.status.set_message(&m);
+            }
+            _ => {}
+        }
+    }
+
     /// Menu « Outils » : commandes contribuées par les Mods, par catégorie.
     fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
         let mut cmds: Vec<(String, String, String)> = Vec::new();
@@ -423,6 +471,15 @@ impl Workbench {
                 cmds.push((id, title, category));
             }
         }
+        // Tâches nommées des Mods (gestionnaire de tâches du Core).
+        for t in self.task_definitions.borrow().iter() {
+            let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let label = t.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).unwrap_or(name);
+            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string()));
+        }
         if *self.mod_commands.borrow() == cmds {
             return;
         }
@@ -432,6 +489,10 @@ impl Workbench {
             let cmd = id.clone();
             let a = self.action(&format!("mod.{id}"), title, None, move |w| {
                 let _ = &me;
+                if let Some(task) = cmd.strip_prefix("task:") {
+                    w.post_to_mods(json!({"type": "runTask", "task": task}));
+                    return;
+                }
                 w.run_mod_command(&cmd, json!([]), |w, r| {
                     if let Err(e) = r {
                         w.status.set_message(&e);

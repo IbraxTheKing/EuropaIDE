@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.1)
+# Protocole des Mods hors processus (Mod API 1.2)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -220,6 +220,65 @@ qu'il fait au nom d'un Mod : `commands.execute` (commandes d'autres Mods),
 Les portées (`executables`, `paths`, `hosts`…) sont pour l'instant
 seulement journalisées quand elles ne correspondent pas ; elles seront
 appliquées strictement avec l'accès aux fichiers et les tâches du Core.
+
+## Mod API 1.2 : tâches, processus et outils
+
+Le Core gère les processus externes pour les Mods et l'interface : un Mod
+n'a plus à écrire lui-même lancement, lecture des sorties, annulation ou
+ordonnancement. `host.capabilities` contient `tasks` et `tools`.
+
+### Tâches
+
+Une tâche : `{name, label, group, command, args, cwd, env, input,
+background, capture, dependsOn, dependsOrder, problemMatcher}`.
+
+- `command` : nom cherché dans le `PATH`, chemin absolu, ou chemin relatif
+  **au Mod** (outil livré avec lui). Variables : `${workspace}`,
+  `${modDir}`, `${exe}`, `${platform}`.
+- `cwd` : relatif à l'espace de travail (sa racine par défaut).
+- `background` : tâche longue (serveur, surveillance) ; hors de la limite
+  de 4 tâches simultanées, les autres attendent leur tour.
+- `dependsOn` : tâches nommées lancées avant, en séquence (défaut) ou en
+  parallèle (`dependsOrder: "parallel"`). Une dépendance en échec empêche la
+  tâche ; une dépendance circulaire est refusée.
+- `capture` : sortie complète (1 Mio par flux au plus) dans l'évènement de fin.
+- L'annulation arrête aussi les sous-processus (groupe de processus sous
+  Linux et macOS, Job Object sous Windows).
+
+Déclarées dans `contributes.tasks` (nom dans un espace de noms du Mod,
+permission `process.spawn` requise), elles apparaissent dans le menu
+**Outils › Tâches** de l'interface.
+
+### Analyseurs de sortie
+
+`contributes.problemMatchers` (ou `tasks/defineMatcher`) : `{name, regexp,
+file, line, column, severity, message, code, source, defaultSeverity,
+progress}`. `regexp` est appliquée à chaque ligne (stdout et stderr) ; les
+nombres sont les groupes de chaque champ (défauts : 1 à 5). Une ligne
+reconnue devient un diagnostic (lignes et colonnes de l'outil comptées à
+partir de 1, chemins relatifs au dossier de travail), affiché dans
+**Problèmes** sous la source `task:<nom>` ; relancer la tâche efface les
+précédents. `progress` : expression dont le groupe 1 est un pourcentage.
+
+### Messages
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `tasks/run` `{task: "nom"}` ou une tâche | renvoie `{runId}` ; avec `wait: true`, la réponse arrive à la fin (évènement `ended`). `forwardOutput: true` : la sortie est aussi envoyée au Mod |
+| Mod → hôte | requête `tasks/define` | tâche nommée (espace de noms du Mod) |
+| Mod → hôte | requête `tasks/defineMatcher` | analyseur nommé (espace de noms du Mod) |
+| Mod → hôte | requête `tasks/cancel` `{runId}` | annule une exécution du Mod (et celles de son groupe) |
+| Mod → hôte | requête `tasks/list` | `{definitions, runs}` |
+| hôte → Mod | notification `tasks/didChange` | évènements des tâches du Mod : `queued`, `started`, `progress`, `diagnostics`, `ended` (`output` si demandé) |
+| Mod → hôte | requête `tools/detect` `{name \| names, paths, versionArgs, versionRegex, version, timeoutMs, refresh}` | `{found, path, version, satisfies, output}` ; résultat gardé pour la session |
+
+Lancer une tâche ponctuelle, ou une tâche nommée, demande `process.spawn`
+(portée `executables` journalisée). Désactiver un Mod annule ses tâches.
+Évènements du bus : `core.task.started`, `core.task.ended`.
+
+Interface : `{"type": "runTask", "task" | tâche, "requestId"}`,
+`{"type": "cancelTask", "runId"}` ; elle reçoit `tasks` (`{definitions}`)
+et `task` (chaque évènement, sortie comprise).
 
 ## Débogage
 

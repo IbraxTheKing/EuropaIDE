@@ -6,6 +6,7 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <mutex>
@@ -16,6 +17,8 @@
 #include "europa/mods/manifest.hpp"
 #include "europa/mods/semver.hpp"
 #include "europa/mods/settings.hpp"
+#include "europa/mods/tasks.hpp"
+#include "europa/process/process.hpp"
 #include "europa/mods/when.hpp"
 #include "europa/rpc/child_connection.hpp"
 #include "dap_session.hpp"
@@ -27,11 +30,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.1";
+constexpr std::string_view kModApi = "1.2";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -178,6 +181,19 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     Json workspace_settings = Json::object();
     // Mods en cours d'activation (dependances circulaires).
     std::set<std::size_t> activating;
+    // Gestionnaire de taches (cree au demarrage, detruit a l'arret).
+    std::unique_ptr<TaskManager> task_manager;
+    // Requetes tasks/run {wait: true} en attente de la fin : runId -> reponse.
+    std::map<std::string, rpc::Responder> task_waiters;
+    // Fins recentes (une tache tres courte peut finir avant que tasks/run
+    // n'enregistre son attente) : runId -> evenement « ended ».
+    std::deque<std::pair<std::string, Json>> task_recent_ends;
+    // Executions dont le proprietaire veut la sortie (forwardOutput).
+    std::set<std::string> task_forward_output;
+    // Fichiers ou chaque tache a signale des diagnostics (effaces au relancement).
+    std::map<std::string, std::set<std::string>> task_diagnostic_paths;
+    // Resultats de tools/detect (cle : requete).
+    std::map<std::string, Json> tool_cache;
     std::map<std::string, std::size_t> view_owner;
     std::deque<Json> events;
     std::function<void()> wakeup;
@@ -519,6 +535,268 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         refresh_settings(true);
         std::lock_guard lock(mutex);
         return Json{{"settings", mods[i].settings}};
+    }
+
+    // ── Taches ──
+
+    // ${workspace}, ${workspaceFolder}, puis ${exe}, ${platform}, ${modDir}.
+    std::string expand_task(std::string_view text, const Manifest* mod) const {
+        std::string out(text);
+        const std::string ws = path_to_utf8(config.workspace);
+        for (std::string_view key : {"${workspaceFolder}", "${workspace}"}) {
+            for (auto p = out.find(key); p != std::string::npos; p = out.find(key, p + ws.size())) out.replace(p, key.size(), ws);
+        }
+        if (mod) return expand_variables(out, *mod);
+        Manifest none;
+        return expand_variables(out, none);
+    }
+
+    // Definition de tache depuis JSON (manifeste, tasks/define, tasks/run).
+    Expected<TaskDefinition> task_from_json(const Json& j, const Manifest* mod, const std::string& owner) const {
+        TaskDefinition t;
+        t.name = j.value("name", std::string());
+        t.label = j.value("label", std::string());
+        t.owner = owner;
+        t.group = j.value("group", std::string());
+        const std::string command = expand_task(j.value("command", std::string()), mod);
+        if (command.empty() && !j.contains("dependsOn")) return make_error(ErrorCode::InvalidArgument, "tache " + t.name + " : command manquant");
+        auto program = path_from_utf8(command);
+        // Chemin relatif avec dossier : relatif au Mod (outil livre avec lui).
+        if (mod && program.has_parent_path() && program.is_relative()) program = mod->dir / program;
+        t.program = program;
+        for (const auto& a : j.value("args", Json::array())) {
+            if (a.is_string()) t.args.push_back(expand_task(a.get<std::string>(), mod));
+        }
+        auto cwd = path_from_utf8(expand_task(j.value("cwd", std::string()), mod));
+        t.cwd = cwd.empty() ? config.workspace : (cwd.is_relative() ? config.workspace / cwd : cwd);
+        if (auto env = j.find("env"); env != j.end() && env->is_object()) {
+            for (const auto& [k, v] : env->items()) {
+                if (v.is_string()) t.env.emplace_back(k, expand_task(v.get<std::string>(), mod));
+            }
+        }
+        t.input = j.value("input", std::string());
+        t.background = j.value("background", false);
+        t.capture = j.value("capture", false);
+        for (const auto& d : j.value("dependsOn", Json::array())) {
+            if (d.is_string()) t.depends_on.push_back(d.get<std::string>());
+        }
+        t.parallel_dependencies = j.value("dependsOrder", std::string("sequence")) == "parallel";
+        const Json pm = j.value("problemMatcher", j.value("problemMatchers", Json()));
+        for (const auto& m : pm.is_array() ? pm : Json::array({pm})) {
+            if (m.is_string()) {
+                t.matcher_names.push_back(m.get<std::string>());
+            } else if (m.is_object()) {
+                auto parsed = ProblemMatcher::from_json(m);
+                if (!parsed) return std::unexpected(parsed.error());
+                t.matchers.push_back(std::move(*parsed));
+            }
+        }
+        // Tache composee (seulement des dependances) : rien a lancer elle-meme.
+        if (command.empty()) {
+#if defined(_WIN32)
+            t.program = "cmd.exe";
+            t.args = {"/c", "exit", "0"};
+#else
+            t.program = "true";
+#endif
+        }
+        return t;
+    }
+
+    void emit_task_definitions() {
+        if (!task_manager) return;
+        Json defs = Json::array();
+        for (const auto& d : task_manager->definitions()) defs.push_back(d.to_json());
+        emit(Json{{"type", "tasks"}, {"definitions", std::move(defs)}});
+    }
+
+    // Evenement du gestionnaire de taches (fils internes).
+    void on_task_event(const Json& e) {
+        const std::string event = e.value("event", std::string());
+        const std::string run_id = e.value("runId", std::string());
+        const std::string owner = e.value("owner", std::string());
+        const std::string key = "task:" + (e.value("task", std::string()).empty() ? e.value("label", std::string()) : e.value("task", std::string()));
+        if (event == "diagnostics") {
+            std::set<std::string> fresh, stale;
+            const Json files = e.value("files", Json::object());
+            for (const auto& [path, list] : files.items()) {
+                fresh.insert(path);
+                emit(Json{{"type", "diagnostics"}, {"server", key}, {"path", path}, {"diagnostics", list}});
+            }
+            {
+                std::lock_guard lock(mutex);
+                auto& known = task_diagnostic_paths[key];
+                for (const auto& p : known) {
+                    if (!fresh.contains(p)) stale.insert(p);
+                }
+                known = fresh;
+            }
+            for (const auto& p : stale) emit(Json{{"type", "diagnostics"}, {"server", key}, {"path", p}, {"diagnostics", Json::array()}});
+            return;
+        }
+        if (event == "started") {
+            // Nouvelle execution : les problemes de la precedente disparaissent.
+            std::set<std::string> old;
+            {
+                std::lock_guard lock(mutex);
+                old = std::exchange(task_diagnostic_paths[key], {});
+            }
+            for (const auto& p : old) emit(Json{{"type", "diagnostics"}, {"server", key}, {"path", p}, {"diagnostics", Json::array()}});
+        }
+        Json ui = e;
+        ui["type"] = "task";
+        emit(ui);
+        // Proprietaire (Mod) : etats, et sortie s'il l'a demandee.
+        std::shared_ptr<rpc::ChildConnection> conn;
+        bool forward = event != "output";
+        {
+            std::lock_guard lock(mutex);
+            if (event == "output") forward = task_forward_output.contains(run_id);
+            if (forward && owner != "ui") {
+                if (auto i = find_locked(owner); i && mods[*i].state == State::Running) conn = mods[*i].conn;
+            }
+        }
+        if (conn) conn->peer().notify("tasks/didChange", e);
+        if (event == "started" || event == "ended") {
+            Json data = e;
+            data.erase("event");
+            data.erase("stdout");
+            data.erase("stderr");
+            publish("core.task." + event, std::move(data), "core");
+        }
+        if (event == "ended") {
+            std::optional<rpc::Responder> waiter;
+            {
+                std::lock_guard lock(mutex);
+                task_forward_output.erase(run_id);
+                if (auto it = task_waiters.find(run_id); it != task_waiters.end()) {
+                    waiter = std::move(it->second);
+                    task_waiters.erase(it);
+                } else {
+                    task_recent_ends.emplace_back(run_id, e);
+                    if (task_recent_ends.size() > 64) task_recent_ends.pop_front();
+                }
+            }
+            if (waiter) (*waiter)(e);
+        }
+    }
+
+    // Lance une tache pour `caller` (nullopt : l'interface). Renvoie runId.
+    rpc::Result start_task(const Json& params, std::optional<std::size_t> caller) {
+        if (!task_manager) return rpc_error("gestionnaire de taches indisponible");
+        std::string owner = "ui";
+        Manifest mod_copy;
+        const Manifest* mod = nullptr;
+        if (caller) {
+            std::lock_guard lock(mutex);
+            mod_copy = mods[*caller].manifest;
+            owner = mod_copy.id;
+            mod = &mod_copy;
+        }
+        Expected<std::string> id = make_error(ErrorCode::Internal, "");
+        std::string exe;
+        if (params.contains("task") && params["task"].is_string()) {
+            exe = params["task"].get<std::string>();
+            if (mod && !mod->permission("process.spawn")) {
+                return std::unexpected(rpc::ResponseError{kPermissionDenied, owner + " n'a pas la permission process.spawn", nullptr});
+            }
+            id = task_manager->run(exe);
+        } else {
+            auto def = task_from_json(params, mod, owner);
+            if (!def) return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, def.error().message(), nullptr});
+            if (mod) {
+                const auto* perm = mod->permission("process.spawn");
+                if (!perm) return std::unexpected(rpc::ResponseError{kPermissionDenied, owner + " n'a pas la permission process.spawn", nullptr});
+                const auto stem = executable_stem(path_to_utf8(def->program));
+                if (!scope_allows(*perm, "executables", stem)) mod_log(owner, "process.spawn : « " + stem + " » hors de la portee declaree (autorise pour l'instant)");
+            }
+            id = task_manager->run(std::move(*def));
+        }
+        if (!id) return std::unexpected(rpc::ResponseError{rpc::codes::InvalidParams, id.error().message(), nullptr});
+        if (params.value("forwardOutput", false)) {
+            std::lock_guard lock(mutex);
+            task_forward_output.insert(*id);
+        }
+        return Json{{"runId", *id}};
+    }
+
+    // tools/detect : outil installe ? chemin et version (dans un fil a part).
+    Json detect_tool(const Json& params) {
+        const std::string cache_key = params.dump();
+        {
+            std::lock_guard lock(mutex);
+            if (auto it = tool_cache.find(cache_key); it != tool_cache.end() && !params.value("refresh", false)) return it->second;
+        }
+        std::vector<std::filesystem::path> candidates;
+        for (const auto& p : params.value("paths", Json::array())) {
+            if (p.is_string() && !p.get<std::string>().empty()) candidates.push_back(path_from_utf8(expand_task(p.get<std::string>(), nullptr)));
+        }
+        for (const auto& n : params.value("names", Json::array({params.value("name", std::string())}))) {
+            if (!n.is_string() || n.get<std::string>().empty()) continue;
+            if (auto found = process::find_executable(n.get<std::string>())) candidates.push_back(*found);
+        }
+        Json result{{"found", false}};
+        for (const auto& c : candidates) {
+            std::error_code ec;
+            if (!std::filesystem::exists(c, ec)) continue;
+            result = Json{{"found", true}, {"path", path_to_utf8(c)}};
+            const Json args = params.value("versionArgs", Json::array({"--version"}));
+            if (!args.empty()) {
+                process::Spec spec;
+                spec.program = c;
+                for (const auto& a : args) {
+                    if (a.is_string()) spec.args.push_back(a.get<std::string>());
+                }
+                spec.kill_tree = true;
+                auto out = run_with_timeout(spec, std::chrono::milliseconds(params.value("timeoutMs", 10000)));
+                result["output"] = out;
+                std::string pattern = params.value("versionRegex", std::string(R"((\d+(?:\.\d+)+))"));
+                try {
+                    std::smatch m;
+                    if (std::regex_search(out, m, std::regex(pattern)) && m.size() > 1) result["version"] = m[1].str();
+                } catch (const std::regex_error&) {
+                }
+                if (auto range = params.value("version", std::string()); !range.empty()) {
+                    result["satisfies"] = result.contains("version") && satisfies(result["version"].get<std::string>(), range);
+                }
+            }
+            break;
+        }
+        std::lock_guard lock(mutex);
+        tool_cache[cache_key] = result;
+        return result;
+    }
+
+    // Sortie (stdout + stderr) d'une commande courte, tuee apres `timeout`.
+    static std::string run_with_timeout(const process::Spec& spec, std::chrono::milliseconds timeout) {
+        auto child = process::Child::spawn(spec);
+        if (!child) return {};
+        std::shared_ptr<process::Child> c = std::move(*child);
+        c->close_stdin();
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        std::thread guard([&] {
+            std::unique_lock lock(m);
+            if (!cv.wait_for(lock, timeout, [&] { return done; })) c->kill();
+        });
+        std::string err;
+        std::thread errs([&] {
+            char buf[4096];
+            for (std::size_t n; (n = c->read_stderr(buf, sizeof buf)) > 0;) err.append(buf, n);
+        });
+        std::string out;
+        char buf[4096];
+        for (std::size_t n; (n = c->read_stdout(buf, sizeof buf)) > 0 && out.size() < (1u << 16);) out.append(buf, n);
+        errs.join();
+        (void)c->wait();
+        {
+            std::lock_guard lock(m);
+            done = true;
+        }
+        cv.notify_all();
+        guard.join();
+        return out + err;
     }
 
     // ── Compatibilite et dependances ──
@@ -942,6 +1220,74 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             std::lock_guard lock(self->mutex);
             return Json{{"settings", self->mods[i].settings}, {"schema", self->mods[i].manifest.settings_schema}};
         });
+        peer.on_request("tasks/define", [weak, i, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            Manifest mf;
+            {
+                std::lock_guard lock(self->mutex);
+                mf = self->mods[i].manifest;
+            }
+            const std::string name = params.value("name", std::string());
+            if (!mf.owns_name(name)) throw rpc::RpcException(rpc::codes::InvalidParams, id + " : « " + name + " » n'est pas dans ses espaces de noms");
+            if (!mf.permission("process.spawn")) throw rpc::RpcException(kPermissionDenied, id + " n'a pas la permission process.spawn");
+            auto def = self->task_from_json(params, &mf, id);
+            if (!def) throw rpc::RpcException(rpc::codes::InvalidParams, def.error().message());
+            if (self->task_manager) self->task_manager->define(std::move(*def));
+            self->schedule([self] { self->emit_task_definitions(); });
+            return Json::object();
+        });
+        peer.on_request("tasks/defineMatcher", [weak, i, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return nullptr;
+            {
+                std::lock_guard lock(self->mutex);
+                if (!self->mods[i].manifest.owns_name(params.value("name", std::string()))) {
+                    throw rpc::RpcException(rpc::codes::InvalidParams, id + " : analyseur hors de ses espaces de noms");
+                }
+            }
+            auto m = ProblemMatcher::from_json(params);
+            if (!m) throw rpc::RpcException(rpc::codes::InvalidParams, m.error().message());
+            if (self->task_manager) self->task_manager->define_matcher(std::move(*m));
+            return Json::object();
+        });
+        peer.on_request_async("tasks/run", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            auto r = self->start_task(params, i);
+            if (!r || !params.value("wait", false)) return respond(std::move(r));
+            const std::string run = (*r)["runId"].get<std::string>();
+            Json ended;
+            {
+                std::lock_guard lock(self->mutex);
+                for (const auto& [rid, ev] : self->task_recent_ends) {
+                    if (rid == run) ended = ev;
+                }
+                if (ended.is_null()) self->task_waiters[run] = respond;
+            }
+            if (!ended.is_null()) respond(std::move(ended));
+        });
+        peer.on_request("tasks/cancel", [weak, id](const Json& params) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self || !self->task_manager) return false;
+            const std::string run = params.value("runId", std::string());
+            bool mine = false;
+            for (const auto& r : self->task_manager->list()) mine = mine || (r["runId"] == run && r["owner"] == id);
+            if (!mine) throw rpc::RpcException(rpc::codes::InvalidParams, "execution inconnue : " + run);
+            return self->task_manager->cancel(run);
+        });
+        peer.on_request("tasks/list", [weak](const Json&) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self || !self->task_manager) return Json::object();
+            Json defs = Json::array();
+            for (const auto& d : self->task_manager->definitions()) defs.push_back(d.to_json());
+            return Json{{"definitions", std::move(defs)}, {"runs", self->task_manager->list()}};
+        });
+        peer.on_request_async("tools/detect", [weak](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            std::thread([self, params, respond] { respond(self->detect_tool(params)); }).detach();
+        });
         peer.on_request_async("settings/update", [weak, i](const Json& params, rpc::Responder respond) {
             auto self = weak.lock();
             if (!self) return respond(rpc_error("hote arrete"));
@@ -1115,6 +1461,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (final_state == State::Disabled) m.state = State::Disabled;
             c = m.conn;
         }
+        // Les taches d'un Mod desactive s'arretent avec lui.
+        if (final_state == State::Disabled && task_manager) task_manager->cancel_owner(mod_id(i));
         if (c) {
             (void)c->peer().call("shutdown", nullptr, std::chrono::milliseconds(1500));
             c->peer().notify("exit", nullptr);
@@ -1699,6 +2047,22 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             execute_command(msg.value("command", std::string()), msg.value("args", Json::array()), std::nullopt, msg.value("requestId", Json()), nullptr);
         } else if (type == "context") {
             set_context(msg.value("values", Json::object()), "ui");
+        } else if (type == "runTask") {
+            const Json request_id = msg.value("requestId", Json());
+            auto r = start_task(msg, std::nullopt);
+            if (!request_id.is_null()) {
+                Json e{{"type", "result"}, {"requestId", request_id}};
+                if (r) {
+                    e["result"] = *r;
+                } else {
+                    e["error"] = r.error().message;
+                }
+                emit(std::move(e));
+            } else if (!r) {
+                message("error", r.error().message);
+            }
+        } else if (type == "cancelTask") {
+            if (task_manager) (void)task_manager->cancel(msg.value("runId", std::string()));
         } else if (type == "reloadSettings") {
             if (msg.contains("settings")) {
                 load_settings_layers(&msg["settings"]);
@@ -1962,6 +2326,46 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         for (auto& [mod, text] : notes) mod_log(mod, text);
         load_settings_layers();
         refresh_settings(false);
+        // Taches et analyseurs declares (contributes.problemMatchers, contributes.tasks).
+        {
+            std::weak_ptr<Impl> weak = weak_from_this();
+            task_manager = std::make_unique<TaskManager>([weak](const Json& e) {
+                if (auto self = weak.lock()) self->on_task_event(e);
+            });
+            std::vector<Manifest> usable_mods;
+            {
+                std::lock_guard lock(mutex);
+                for (const auto& m : mods) {
+                    if (usable(m)) usable_mods.push_back(m.manifest);
+                }
+            }
+            for (const auto& mf : usable_mods) {
+                for (const auto& pm : mf.contributes.value("problemMatchers", Json::array())) {
+                    auto m = ProblemMatcher::from_json(pm);
+                    if (!m) {
+                        mod_log(mf.id, m.error().message());
+                    } else if (!mf.owns_name(m->name)) {
+                        mod_log(mf.id, "analyseur « " + m->name + " » hors des espaces de noms du Mod");
+                    } else {
+                        task_manager->define_matcher(std::move(*m));
+                    }
+                }
+            }
+            for (const auto& mf : usable_mods) {
+                for (const auto& tj : mf.contributes.value("tasks", Json::array())) {
+                    auto t = task_from_json(tj, &mf, mf.id);
+                    if (!t) {
+                        mod_log(mf.id, t.error().message());
+                    } else if (!mf.owns_name(t->name)) {
+                        mod_log(mf.id, "tache « " + t->name + " » hors des espaces de noms du Mod");
+                    } else if (!mf.permission("process.spawn")) {
+                        mod_log(mf.id, "tache « " + t->name + " » ignoree : permission process.spawn non declaree");
+                    } else {
+                        task_manager->define(std::move(*t));
+                    }
+                }
+            }
+        }
         // Serveurs de langage declares dans les manifestes.
         std::vector<std::pair<std::size_t, LspServerSpec>> declared;
         {
@@ -1985,6 +2389,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         for (auto& [i, spec] : declared) register_server(i, std::move(spec));
         emit_list();
         emit_commands();
+        emit_task_definitions();
         scan_workspace();
     }
 
@@ -1995,6 +2400,13 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         task_cv.notify_all();
         if (worker.joinable()) worker.join();
+        // Taches : arretees avant les Mods (et leurs sous-processus avec).
+        std::unique_ptr<TaskManager> stopping_tasks;
+        {
+            std::lock_guard lock(mutex);
+            stopping_tasks = std::move(task_manager);
+        }
+        stopping_tasks.reset();
         debug_stop();
         // Arret en parallele : chaque Mod a droit a son delai de grace.
         std::vector<std::thread> stoppers;

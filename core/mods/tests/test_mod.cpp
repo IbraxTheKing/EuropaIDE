@@ -46,6 +46,9 @@ int main() {
         if (cmd == "register") return ask("commands/register", arg(0), respond);
         if (cmd == "setting") return ask("settings/update", {{"key", arg(0)}, {"value", arg(1)}, {"target", arg(2).is_null() ? eu::Json("user") : arg(2)}}, respond);
         if (cmd == "server") return ask("languageServers/register", {{"id", "srv"}, {"languages", {"txt"}}, {"command", arg(0)}}, respond);
+        if (cmd == "task") return ask("tasks/run", arg(0), respond);
+        if (cmd == "define") return ask("tasks/define", arg(0), respond);
+        if (cmd == "detect") return ask("tools/detect", arg(0), respond);
         if (cmd == "publish") {
             p.notify("events/publish", {{"event", arg(0)}, {"data", arg(1)}});
             return respond(eu::Json::object());
@@ -70,6 +73,9 @@ int main() {
     p.on_notification("events/notify", [&](const eu::Json& params) {
         p.notify("output/append", {{"text", "evenement " + params.value("event", std::string()) + " de " + params.value("source", std::string()) +
                                                 " " + params.value("data", eu::Json()).dump()}});
+    });
+    p.on_notification("tasks/didChange", [&](const eu::Json& params) {
+        p.notify("output/append", {{"text", "tache " + params.value("event", std::string()) + " " + params.value("runId", std::string())}});
     });
     p.on_notification("settings/didChange", [&](const eu::Json& params) {
         p.notify("output/append", {{"text", "parametres " + params.value("settings", eu::Json()).dump()}});
