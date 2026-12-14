@@ -97,7 +97,7 @@ endforeach()
 set(_edition_json "{}")
 string(JSON _edition_json SET "${_edition_json}" id "\"${EUROPA_EDITION_ID}\"")
 string(JSON _edition_json SET "${_edition_json}" name "\"${EUROPA_EDITION_NAME}\"")
-string(JSON _edition_json SET "${_edition_json}" version "\"${PROJECT_VERSION}\"")
+string(JSON _edition_json SET "${_edition_json}" version "\"${EUROPA_VERSION_FULL}\"")
 string(JSON _edition_json SET "${_edition_json}" mods "${_mods_json}")
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/mods/edition.json CONTENT "${_edition_json}\n" @ONLY)
 

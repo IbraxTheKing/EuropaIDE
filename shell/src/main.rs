@@ -31,7 +31,7 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     }
     let core_version = core_ffi::version();
-    println!("EuropaIDE {} (Core {core_version}, ABI {abi})", env!("CARGO_PKG_VERSION"));
+    println!("EuropaIDE {} (Core {core_version}, ABI {abi})", env!("EUROPA_APP_VERSION"));
 
     if selftest {
         let code = core_ffi::selftest();
