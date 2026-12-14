@@ -329,6 +329,10 @@ std::string Mod::setting(std::string_view key, std::string fallback) const {
     return it->dump();
 }
 
+void Mod::set_view(std::string_view view, Json values) {
+    impl_->peer->notify("view/set", Json{{"view", view}, {"values", std::move(values)}});
+}
+
 void Mod::update_view(std::string_view view, Json content) {
     content["view"] = view;
     impl_->peer->notify("view/update", std::move(content));

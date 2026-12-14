@@ -349,7 +349,7 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.3");
+    CHECK(init["host"]["modApi"] == "1.4");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -474,4 +474,54 @@ TEST_CASE("documents et fichiers : types, fs par le Core, surveillance, willSave
     std::ofstream(ws / "src" / "autre.txt") << "x";
     REQUIRE(wait_for(h, output_containing("autre.txt")));
     std::filesystem::remove(outside);
+}
+
+TEST_CASE("interface declarative : menus, vues .nuiv, view/set", "[mods][host][ui]") {
+    const Json menus{{"editor/context", Json::array({{{"command", "test.echo"}, {"when", "editorLangId == txt"}, {"group", "1_test"}},
+                                                     {{"command", "test.plus.tard"}},                       // commande dynamique future : son espace de noms
+                                                     {{"command", "ailleurs.rien"}},                         // inconnue
+                                                     {{"command", "test.echo"}, {"when", "a &&"}}})},  // clause illisible
+                     {"commandPalette", Json::array({{{"command", "test.viewset"}, {"title", "Vue : remplir"}}})},
+                     {"barre/inconnue", Json::array({{{"command", "test.echo"}}})}};
+    const Json views = Json::array({{{"id", "test.panneau"}, {"title", "Panneau"}, {"location", "sidebar"}, {"markup", "ui/panneau.nuiv"}, {"style", "ui/panneau.nuis"}},
+                                    {{"id", "test.evasion"}, {"title", "Evasion"}, {"location", "sidebar"}, {"markup", "../autre/x.nuiv"}},
+                                    {{"id", "test.absente"}, {"title", "Absente"}, {"location", "sidebar"}, {"markup", "ui/absente.nuiv"}}});
+    const auto dir = make_mods("europa-contract-ui", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.echo", "test.viewset"})}, {"menus", menus}, {"views", views}}}}},
+                                                     {"com.europaide.ami", {{"contributes", {{"commands", commands({"ami.viewset"})}}}}}});
+    std::filesystem::create_directories(dir / "com.europaide.test" / "ui");
+    std::ofstream(dir / "com.europaide.test" / "ui" / "panneau.nuiv") << "<VBox><Label id=\"etat\" text=\"…\"/></VBox>\n";
+    std::ofstream(dir / "com.europaide.test" / "ui" / "panneau.nuis") << "#etat { font-weight: bold; }\n";
+    TestHost h(config(dir));
+    h.start();
+    auto m = wait_for(h, [](const Json& e) { return e["type"] == "menus"; });
+    REQUIRE(m);
+    const Json& ctx_menu = (*m)["menus"]["editor/context"];
+    REQUIRE(ctx_menu.size() == 2);
+    // Trie par groupe : sans groupe d'abord.
+    CHECK(ctx_menu[0]["command"] == "test.plus.tard");
+    CHECK(ctx_menu[1]["command"] == "test.echo");
+    CHECK(ctx_menu[1]["title"] == "test.echo");
+    CHECK(ctx_menu[1]["when"] == "editorLangId == txt");
+    CHECK((*m)["menus"]["commandPalette"][0]["title"] == "Vue : remplir");
+    CHECK_FALSE((*m)["menus"].contains("barre/inconnue"));
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("emplacement de menu inconnu") != std::string::npos; }));
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("commande inconnue") != std::string::npos; }));
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("illisible") != std::string::npos; }));
+
+    auto v = wait_for(h, [](const Json& e) { return e["type"] == "views"; });
+    REQUIRE(v);
+    REQUIRE((*v)["views"].size() == 1);  // evasion et fichier absent refuses
+    CHECK((*v)["views"][0]["id"] == "test.panneau");
+    CHECK(std::filesystem::exists(eu::path_from_utf8((*v)["views"][0]["markupPath"].get<std::string>())));
+    CHECK((*v)["views"][0]["stylePath"].get<std::string>().ends_with("panneau.nuis"));
+
+    // view/set : seulement pour une vue du Mod.
+    run(h, 1, "test.viewset", {"test.panneau", {{"etat", {{"text", "pret"}}}}});
+    auto set = wait_for(h, [](const Json& e) { return e["type"] == "viewSet"; });
+    REQUIRE(set);
+    CHECK((*set)["view"] == "test.panneau");
+    CHECK((*set)["values"]["etat"]["text"] == "pret");
+    run(h, 2, "ami.viewset", {"test.panneau", {{"etat", {{"text", "vole"}}}}});
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("n'est pas declaree") != std::string::npos; }));
+    CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "viewSet"; }, std::chrono::seconds(1)));
 }

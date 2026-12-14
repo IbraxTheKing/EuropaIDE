@@ -10,6 +10,7 @@
 #include "europa/base/path.hpp"
 #include "europa/events/event_bus.hpp"
 #include "europa/mods/host.hpp"
+#include "europa/mods/when.hpp"
 #include "europa/text/text_buffer.hpp"
 
 struct europa_text_buffer {
@@ -205,6 +206,17 @@ char* europa_mods_list(europa_mod_host* host) {
         return dup(host->host->list().dump(-1, ' ', false, eu::Json::error_handler_t::replace), nullptr);
     } catch (...) {
         return dup("[]", nullptr);
+    }
+}
+
+int32_t europa_when_evaluate(const char* clause, const char* context_json) {
+    try {
+        const std::string_view c = clause ? clause : "";
+        if (!eu::mods::check_when(c).empty()) return -1;
+        const auto ctx = eu::Json::parse(context_json ? context_json : "{}", nullptr, false);
+        return eu::mods::evaluate_when(c, ctx.is_object() ? ctx : eu::Json::object()) ? 1 : 0;
+    } catch (...) {
+        return -1;
     }
 }
 

@@ -18,6 +18,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use nativeui::markup::AnyWidget;
 use nativeui::prelude::*;
 use serde_json::Value;
 
@@ -164,6 +165,12 @@ pub struct ModView {
     state: RefCell<State>,
     /// Action de l'utilisateur, à transmettre au Mod.
     pub action: Signal<ViewAction>,
+    /// Boutons du titre de la vue (menus « view/title » des Mods).
+    title_bar: HBoxLayout,
+    /// Commande d'un bouton du titre.
+    pub command: Signal<String>,
+    /// Vue déclarée en balisage par son Mod (`.nuiv`).
+    markup: RefCell<Option<nativeui::View>>,
 }
 
 #[derive(Default)]
@@ -206,6 +213,9 @@ impl ModView {
         let selection = HBoxLayout::with_spacing(4);
         selection.set_visible(false);
 
+        let title_bar = HBoxLayout::with_spacing(2);
+        title_bar.set_visible(false);
+        root.add_widget(&title_bar);
         root.add_widget(&message);
         root.add_widget(&input_row);
         root.add_widget(&toolbar);
@@ -226,6 +236,9 @@ impl ModView {
             empty,
             state: RefCell::new(State::default()),
             action: Signal::new(),
+            title_bar,
+            command: Signal::new(),
+            markup: RefCell::new(None),
         });
         let w = Rc::downgrade(&v);
         v.submit.clicked().connect(move |_| {
@@ -240,6 +253,156 @@ impl ModView {
             }
         });
         v
+    }
+
+    /// Remplace le contenu par la vue `.nuiv` du Mod (et sa feuille `.nuis`,
+    /// chargée dans la couche « mod:<id> »). Les boutons envoient leur
+    /// `action` ; champs, cases, interrupteurs, listes et listes déroulantes
+    /// envoient l'action « <id du widget> » avec leur valeur.
+    pub fn load_markup(self: &Rc<Self>, markup: &std::path::Path, style: Option<&std::path::Path>, mod_id: &str) -> Result<(), String> {
+        if let Some(style) = style {
+            let text = std::fs::read_to_string(style).map_err(|e| format!("{} : {e}", style.display()))?;
+            nativeui::markup::set_style(&format!("mod:{mod_id}"), &text).map_err(|e| format!("{} : {e}", style.display()))?;
+        }
+        let text = std::fs::read_to_string(markup).map_err(|e| format!("{} : {e}", markup.display()))?;
+        let view = nativeui::View::parse(&text).map_err(|e| format!("{} : {e}", markup.display()))?;
+        for w in [&self.message as &dyn Widget, &self.input_row, &self.toolbar, &self.empty, &self.body, &self.selection] {
+            w.set_visible(false);
+        }
+        let me = Rc::downgrade(self);
+        view.action_triggered().connect(move |a| {
+            if let Some(me) = me.upgrade() {
+                me.emit("", a, "");
+            }
+        });
+        for id in view.ids() {
+            let me = Rc::downgrade(self);
+            let wid = id.clone();
+            let send = move |value: String| {
+                if let Some(me) = me.upgrade() {
+                    me.emit("", &wid, &value);
+                }
+            };
+            match view.try_get::<AnyWidget>(&id) {
+                Some(AnyWidget::LineEdit(e)) => {
+                    let e2 = e.clone();
+                    e.return_pressed().connect(move |_| send(e2.text()));
+                }
+                Some(AnyWidget::Switch(w)) => {
+                    w.toggled().connect(move |on| send(on.to_string()));
+                }
+                Some(AnyWidget::CheckBox(w)) => {
+                    w.toggled().connect(move |on| send(on.to_string()));
+                }
+                Some(AnyWidget::Combo(w)) => {
+                    let w2 = w.clone();
+                    w.current_index_changed().connect(move |_| send(w2.current_text().unwrap_or_default()));
+                }
+                Some(AnyWidget::Segmented(w)) => {
+                    let w2 = w.clone();
+                    w.current_index_changed().connect(move |_| send(w2.current_text().unwrap_or_default()));
+                }
+                Some(AnyWidget::List(w)) => {
+                    w.current_row_changed().connect(move |r| send(r.map(|r| r.to_string()).unwrap_or_default()));
+                }
+                _ => {}
+            }
+        }
+        self.root.add_widget(&view);
+        *self.markup.borrow_mut() = Some(view);
+        Ok(())
+    }
+
+    /// `view/set` : propriétés des widgets de la vue `.nuiv`
+    /// ({id: {text, visible, enabled, checked, value, items, selected, tooltip}}).
+    pub fn set_values(&self, values: &Value) {
+        let Some(view) = self.markup.borrow().clone() else { return };
+        let Some(map) = values.as_object() else { return };
+        for (id, props) in map {
+            let Some(w) = view.try_get::<AnyWidget>(id) else { continue };
+            let text = props.get("text").and_then(Value::as_str);
+            let b = |k: &str| props.get(k).and_then(Value::as_bool);
+            let n = props.get("value").and_then(Value::as_f64);
+            let strings = |k: &str| -> Option<Vec<String>> { props.get(k).and_then(Value::as_array).map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| s(x, "label"))).collect()) };
+            let selected = props.get("selected").map(|v| v.as_u64().map(|i| i as usize));
+            if let Some(v) = b("visible") {
+                w.set_visible(v);
+            }
+            if let Some(v) = b("enabled") {
+                w.set_enabled(v);
+            }
+            if let Some(t) = props.get("tooltip").and_then(Value::as_str) {
+                w.set_tool_tip(t);
+            }
+            match &w {
+                AnyWidget::Label(l) => text.into_iter().for_each(|t| l.set_text(t)),
+                AnyWidget::Badge(l) => text.into_iter().for_each(|t| l.set_text(t)),
+                AnyWidget::Button(x) => {
+                    text.into_iter().for_each(|t| x.set_text(t));
+                    b("checked").into_iter().for_each(|c| x.set_checked(c));
+                }
+                AnyWidget::LineEdit(x) => text.into_iter().for_each(|t| x.set_text(t)),
+                AnyWidget::TextEdit(x) => text.into_iter().for_each(|t| x.set_plain_text(t)),
+                AnyWidget::Switch(x) => b("checked").into_iter().for_each(|c| x.set_checked(c)),
+                AnyWidget::CheckBox(x) => {
+                    text.into_iter().for_each(|t| x.set_text(t));
+                    b("checked").into_iter().for_each(|c| x.set_checked(c));
+                }
+                AnyWidget::Progress(x) => n.into_iter().for_each(|v| x.set_value(v)),
+                AnyWidget::Combo(x) => {
+                    if let Some(items) = strings("items") {
+                        x.set_items(&items.iter().map(String::as_str).collect::<Vec<_>>());
+                    }
+                    selected.into_iter().for_each(|i| x.set_current_index(i));
+                }
+                AnyWidget::List(x) => {
+                    if let Some(items) = props.get("items").and_then(Value::as_array) {
+                        x.set_items(
+                            items
+                                .iter()
+                                .map(|it| match it.as_str() {
+                                    Some(t) => ListItem { title: t.to_string(), subtitle: None, icon: None, indent: 0, tint: None },
+                                    None => ListItem {
+                                        title: s(it, "label"),
+                                        subtitle: it.get("description").and_then(Value::as_str).map(str::to_string),
+                                        icon: it.get("icon").and_then(Value::as_str).and_then(icon),
+                                        indent: it.get("indent").and_then(Value::as_u64).unwrap_or(0) as u32,
+                                        tint: None,
+                                    },
+                                })
+                                .collect(),
+                        );
+                    }
+                    selected.into_iter().for_each(|i| x.set_current_row(i));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Boutons du titre : (commande, titre, icône).
+    pub fn set_title_actions(self: &Rc<Self>, items: &[(String, String, Option<String>)]) {
+        self.title_bar.clear();
+        for (cmd, title, ic) in items {
+            let b = match ic.as_deref().and_then(icon) {
+                Some(i) => {
+                    let b = PushButton::with_icon(i, "");
+                    b.set_tool_tip(title);
+                    b
+                }
+                None => PushButton::new(title),
+            };
+            b.set_compact(true);
+            let me = Rc::downgrade(self);
+            let cmd = cmd.clone();
+            b.clicked().connect(move |_| {
+                if let Some(me) = me.upgrade() {
+                    me.command.emit(&cmd);
+                }
+            });
+            self.title_bar.add_widget(&b);
+        }
+        self.title_bar.set_visible(!items.is_empty());
     }
 
     fn emit(&self, item: &str, action: &str, value: &str) {

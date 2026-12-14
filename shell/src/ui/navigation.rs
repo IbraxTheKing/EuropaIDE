@@ -49,7 +49,14 @@ impl Workbench {
         let me = Rc::downgrade(self);
         self.editors.context_command.connect(move |id| {
             if let Some(me) = me.upgrade() {
-                me.trigger_action(id);
+                match id.strip_prefix("mod:") {
+                    // Commande d'un Mod : le document visé en argument.
+                    Some(cmd) => {
+                        let path = me.editors.current_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                        me.run_contributed(cmd, serde_json::json!([path]));
+                    }
+                    None => me.trigger_action(id),
+                }
             }
         });
         let me = Rc::downgrade(self);

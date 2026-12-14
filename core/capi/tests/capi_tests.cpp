@@ -37,3 +37,11 @@ TEST_CASE("Le tampon de texte est utilisable par l'API C", "[capi]") {
     CHECK(europa_text_redo(b, &c) == 1);
     europa_text_free(b);
 }
+
+TEST_CASE("Les clauses when sont evaluees par l'API C", "[capi]") {
+    CHECK(europa_when_evaluate("", "{}") == 1);
+    CHECK(europa_when_evaluate("editorLangId == java && !busy", R"({"editorLangId":"java"})") == 1);
+    CHECK(europa_when_evaluate("explorerResourceIsFolder", R"({"explorerResourceIsFolder":false})") == 0);
+    CHECK(europa_when_evaluate("a &&", "{}") == -1);
+    CHECK(europa_when_evaluate("a", "pas du json") == 0);
+}

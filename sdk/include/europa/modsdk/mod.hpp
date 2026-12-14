@@ -85,6 +85,11 @@ public:
 
     // Remplace le contenu d'une vue (docs/mods/protocole.md, « Vues »).
     void update_view(std::string_view view, Json content);
+    // Mod API 1.4 : proprietes des widgets d'une vue declaree en balisage
+    // (views[].markup, fichier .nuiv) : {id: {text, visible, enabled,
+    // checked, value, items, selected, tooltip}}. Les actions de la vue
+    // (boutons action="…", champs, cases, listes) arrivent par on_view_action.
+    void set_view(std::string_view view, Json values);
     // Element de la barre d'etat : {id, text, tooltip, icon, command}.
     void set_status(Json item);
     void output(std::string_view text);

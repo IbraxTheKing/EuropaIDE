@@ -1,6 +1,7 @@
 #include "europa/mods/host.hpp"
 
 #include <algorithm>
+#include <tuple>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -31,11 +32,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.3";
+constexpr std::string_view kModApi = "1.4";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -173,6 +174,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     // Registre des commandes (id -> commande), toutes sources confondues.
     std::map<std::string, CommandEntry> commands;
     std::string commands_published;  // dernier evenement « commands » (evite les doublons)
+    std::string ui_published;        // derniers evenements « menus » et « views »
     // Espace de noms -> Mod (cles de contexte, evenements, commandes dynamiques).
     std::map<std::string, std::size_t> namespace_owner;
     // Contexte des clauses when : cles de l'interface et des Mods.
@@ -298,8 +300,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         emit(Json{{"type", "mods"}, {"mods", std::move(list)}});
         for (auto& c : changes) publish("core.mod.stateChanged", std::move(c), "core");
-        // L'etat d'un Mod change la disponibilite de ses commandes.
-        if (!changes.empty()) emit_commands();
+        // L'etat d'un Mod change la disponibilite de ses commandes et ses menus.
+        if (!changes.empty()) {
+            emit_commands();
+            emit_ui_contributions();
+        }
     }
 
     // ── Registre des commandes ──
@@ -354,6 +359,99 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             commands_published = std::move(dump);
         }
         emit(Json{{"type", "commands"}, {"commands", std::move(list)}});
+    }
+
+    // ── Interface declarative (Mod API 1.4) ──
+
+    // Emplacements de menus connus de l'interface.
+    static bool known_menu(std::string_view where) {
+        for (std::string_view k : {"commandPalette", "editor/context", "editor/title", "explorer/context", "view/title", "view/item/context",
+                                   "toolbar", "tools"}) {
+            if (where == k) return true;
+        }
+        return false;
+    }
+
+    // Fichier d'interface d'un Mod (.nuiv, .nuis) : relatif a son dossier,
+    // sans en sortir. Chemin absolu, ou message d'erreur.
+    static std::pair<std::string, std::string> mod_file(const Manifest& mf, const std::string& rel) {
+        const auto p = path_from_utf8(rel);
+        if (p.is_absolute() || p.has_root_name()) return {{}, rel + " : chemin relatif au dossier du Mod attendu"};
+        const auto full = (mf.dir / p).lexically_normal();
+        const auto inside = full.lexically_relative(mf.dir.lexically_normal());
+        if (inside.empty() || path_to_utf8(*inside.begin()) == "..") return {{}, rel + " : en dehors du dossier du Mod"};
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(full, ec)) return {{}, rel + " : fichier introuvable"};
+        return {path_to_utf8(full), {}};
+    }
+
+    // Menus, barres d'outils, palette et vues des Mods utilisables, verifies
+    // (emplacement, commande, clause when, fichiers .nuiv/.nuis).
+    void emit_ui_contributions() {
+        Json menus = Json::object(), views = Json::array();
+        std::vector<std::pair<std::string, std::string>> notes;
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& m : mods) {
+                if (!usable(m)) continue;
+                const auto& mf = m.manifest;
+                const Json declared = mf.contributes.value("menus", Json::object());
+                for (const auto& [where, items] : declared.items()) {
+                    if (!known_menu(where)) {
+                        notes.emplace_back(mf.id, "emplacement de menu inconnu : " + where);
+                        continue;
+                    }
+                    for (const auto& it : items.is_array() ? items : Json::array()) {
+                        const std::string command = it.value("command", std::string());
+                        auto c = commands.find(command);
+                        if (c == commands.end() && !mf.owns_name(command)) {
+                            notes.emplace_back(mf.id, "menu " + where + " : commande inconnue « " + command + " »");
+                            continue;
+                        }
+                        const std::string when = it.value("when", std::string());
+                        if (auto err = check_when(when); !err.empty()) {
+                            notes.emplace_back(mf.id, "menu " + where + " : clause when illisible (" + err + ")");
+                            continue;
+                        }
+                        Json e{{"command", command}, {"when", when}, {"group", it.value("group", std::string())}, {"order", it.value("order", 0)}, {"mod", mf.id}};
+                        const Json meta = c != commands.end() ? c->second.meta : Json::object();
+                        e["title"] = it.value("title", meta.value("title", command));
+                        if (it.contains("icon") || meta.contains("icon")) e["icon"] = it.value("icon", meta.value("icon", Json()));
+                        menus[where].push_back(std::move(e));
+                    }
+                }
+                for (const auto& v : mf.contributes.value("views", Json::array())) {
+                    if (!v.is_object()) continue;
+                    Json j = v;
+                    j["mod"] = mf.id;
+                    bool ok = true;
+                    for (const auto& [key, out] : {std::pair{"markup", "markupPath"}, std::pair{"style", "stylePath"}}) {
+                        if (!v.contains(key)) continue;
+                        auto [path, err] = mod_file(mf, v.value(key, std::string()));
+                        if (!err.empty()) {
+                            notes.emplace_back(mf.id, "vue " + v.value("id", std::string()) + " : " + err);
+                            ok = false;
+                        } else {
+                            j[out] = path;
+                        }
+                    }
+                    if (ok) views.push_back(std::move(j));
+                }
+            }
+            // Ordre stable : groupe, ordre, titre.
+            for (auto& [where, items] : menus.items()) {
+                std::stable_sort(items.begin(), items.end(), [](const Json& a, const Json& b) {
+                    return std::tuple(a.value("group", std::string()), a.value("order", 0), a.value("title", std::string())) <
+                           std::tuple(b.value("group", std::string()), b.value("order", 0), b.value("title", std::string()));
+                });
+            }
+            auto dump = menus.dump() + views.dump();
+            if (dump == ui_published) return;
+            ui_published = std::move(dump);
+        }
+        for (auto& [mod, text] : notes) mod_log(mod, text);
+        emit(Json{{"type", "menus"}, {"menus", std::move(menus)}});
+        emit(Json{{"type", "views"}, {"views", std::move(views)}});
     }
 
     // Execute une commande pour `caller` (nullopt : l'interface).
@@ -1404,6 +1502,17 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             });
         };
         forward("view/update", "view");
+        // Proprietes des widgets d'une vue .nuiv : {view, values: {id: {prop: valeur}}}.
+        c.peer().on_notification("view/set", [weak, i](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            const std::string view = params.value("view", std::string());
+            if (self->owner(self->view_owner, view) != std::optional<std::size_t>(i)) {
+                self->mod_log(self->mod_id(i), "view/set : la vue « " + view + " » n'est pas declaree par ce Mod");
+                return;
+            }
+            self->emit(Json{{"type", "viewSet"}, {"mod", self->mod_id(i)}, {"view", view}, {"values", params.value("values", Json::object())}});
+        });
         forward("status/set", "status");
         forward("output/append", "output");
         forward("window/showMessage", "message");
@@ -2859,6 +2968,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         load_document_types();
         emit_list();
         emit_commands();
+        emit_ui_contributions();
         emit_task_definitions();
         emit_document_types();
         scan_workspace();
