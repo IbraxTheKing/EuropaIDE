@@ -204,12 +204,15 @@ public:
     // Choix : {title, placeholder, items: [chaine | {label, description,
     // detail, picked}], canPickMany} -> {index} ou {indices}.
     void show_quick_pick(Json params, std::function<void(const Json& result)> then);
-    // Saisie : {title, prompt, value, placeholder} -> {value}.
+    // Saisie : {title, prompt, value, placeholder, buttons: [libelles]} ->
+    // {value, button} (button : indice du bouton choisi, 0 sans `buttons`).
     void show_input_box(Json params, std::function<void(const Json& result)> then);
     // Dossier ou fichier : {title, folders, defaultPath} -> {path}.
     void show_open_dialog(Json params, std::function<void(const Json& result)> then);
     // Ouvre (ou montre) une vue declaree du Mod ; location « editor » : onglet.
     void open_view(std::string_view view, std::string_view title = {});
+    // Ouvre un dossier dans l'IDE (projet cree), puis `file` s'il est donne.
+    void open_folder(const std::filesystem::path& folder, const std::filesystem::path& file = {});
     // Participant au renommage (contributes.renameParticipants) : `handler`
     // recoit [{oldPath, newPath}] et renvoie un WorkspaceEdit (ou null).
     void on_will_rename(std::function<Json(const Json& files)> handler);

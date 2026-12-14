@@ -14,11 +14,10 @@ use nativeui::system::{self, ButtonRole, Dialog, DialogButton, DialogInput, Dial
 
 use super::sidebar::{rel, ExplorerCommand};
 use super::Workbench;
-use crate::{lsp, workspace};
+use crate::workspace;
 use serde_json::{json, Value};
 
 /// Contenu initial d'un nouveau fichier : `(fichier, racine) -> texte`.
-pub type FileTemplate = Rc<dyn Fn(&Path, &Path) -> String>;
 
 impl Workbench {
     pub(super) fn wire_files(self: &Rc<Self>) {
@@ -45,19 +44,11 @@ impl Workbench {
         self.window.set_confirm_close(true);
     }
 
-    /// Enregistre le contenu initial des fichiers d'extension `ext` créés
-    /// depuis l'explorateur (déclaration de package Java/Kotlin…).
-    pub fn register_file_template(&self, ext: &str, f: impl Fn(&Path, &Path) -> String + 'static) {
-        self.file_templates.borrow_mut().insert(ext.trim_start_matches('.').to_lowercase(), Rc::new(f));
-    }
-
     fn run_explorer_command(self: &Rc<Self>, c: ExplorerCommand) {
         match c {
             ExplorerCommand::NewFile(dir) => self.prompt_new_file(&dir),
             ExplorerCommand::NewFolder(dir) => self.prompt_new_folder(&dir),
             ExplorerCommand::Open(p) => self.open(&p),
-            ExplorerCommand::NewClass(dir) => self.prompt_new_class(&dir),
-            ExplorerCommand::NewModule => self.prompt_new_module(),
             ExplorerCommand::Rename(p) => self.prompt_rename(&p),
             ExplorerCommand::Move(p) => self.prompt_move(&p),
             ExplorerCommand::Delete(p) => self.confirm_delete(&p),
@@ -149,13 +140,50 @@ impl Workbench {
         });
     }
 
-    /// Crée `path` avec le contenu de son modèle, puis l'ouvre.
+    /// Crée `path` avec le contenu donné par son modèle (`contributes.fileTemplates`
+    /// d'un Mod, vide sinon), puis l'ouvre.
     pub fn create_file(&self, path: &Path) {
         let root = self.sidebar.root();
-        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let template = self.file_templates.borrow().get(&ext).cloned();
-        let contents = template.map(|t| t(path, &root)).unwrap_or_default();
-        match workspace::create_file(path, &contents) {
+        if path.exists() {
+            return self.show_error("Impossible de créer le fichier", &format!("{} existe déjà.", path.display()));
+        }
+        if let Some(command) = self.mod_template_for(path) {
+            let p = path.to_path_buf();
+            let args = json!([{"path": path.to_string_lossy(), "root": root.to_string_lossy()}]);
+            return self.run_mod_command(&command, args, move |wb, r| {
+                let text = match r {
+                    Ok(v) => v.get("text").and_then(Value::as_str).map(str::to_string).or_else(|| v.as_str().map(str::to_string)).unwrap_or_default(),
+                    Err(e) => {
+                        wb.panel.log(&format!("Modèle de {} : {e}", p.display()));
+                        String::new()
+                    }
+                };
+                wb.write_new_file(&p, &text);
+            });
+        }
+        self.write_new_file(path, "");
+    }
+
+    /// Commande du Mod qui donne le contenu initial de `path`.
+    fn mod_template_for(&self, path: &Path) -> Option<String> {
+        let name = path.file_name()?.to_string_lossy().to_lowercase();
+        let full = path.to_string_lossy().replace('\\', "/").to_lowercase();
+        self.mod_templates.borrow().iter().find_map(|t| {
+            let hit = t.get("filePatterns")?.as_array()?.iter().filter_map(Value::as_str).any(|p| {
+                let p = p.to_lowercase();
+                super::custom_editors::glob(&p, &name) || super::custom_editors::glob(&p, &full)
+            });
+            hit.then(|| t.get("command").and_then(Value::as_str).map(str::to_string)).flatten()
+        })
+    }
+
+    pub(super) fn on_file_templates(&self, e: &Value) {
+        *self.mod_templates.borrow_mut() = e.get("templates").and_then(Value::as_array).cloned().unwrap_or_default();
+    }
+
+    fn write_new_file(&self, path: &Path, contents: &str) {
+        let root = self.sidebar.root();
+        match workspace::create_file(path, contents) {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
                     self.sidebar.expand(parent);
@@ -231,50 +259,21 @@ impl Workbench {
         if to.exists() && !from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy()) {
             return self.show_error("Déplacement impossible", &format!("{} existe déjà.", to.display()));
         }
-        if !refactorable(from) {
+        if !self.rename_has_participants(from) {
             return self.finish_move(from, to, moved, 0);
         }
-        // Le serveur lit le disque pour les fichiers fermés.
+        // Les Mods lisent le disque pour les fichiers fermés.
         if !self.editors.unsaved().is_empty() {
             self.editors.save_all();
         }
         self.status.set_message("Refactorisation…");
         let (f, t) = (from.to_path_buf(), to.to_path_buf());
         let me = Rc::downgrade(self);
-        let target = json!({"language": "java", "document": false});
-        let to_other_dir = from.parent() != to.parent() && from.file_name() == to.file_name();
-        if to_other_dir && from.is_file() {
-            // Classe déplacée dans un autre package : refactorisation
-            // « Move » de JDT LS (package, imports, références).
-            let Some(dest) = to.parent() else { return };
-            let params = json!({"moveKind": "moveResource", "sourceUris": [lsp::path_to_uri(from)], "destination": lsp::path_to_uri(dest), "updateReferences": true});
-            self.lsp_request_with(target, "java/move", params, move |wb, r| {
-                let Some(me) = me.upgrade() else { return };
-                let touched = match r {
-                    Ok(v) => match v.get("edit").filter(|e| e.is_object()) {
-                        Some(edit) => wb.apply_workspace_edit(edit),
-                        None => {
-                            let why = v.get("errorMessage").and_then(Value::as_str).unwrap_or("aucune modification proposée");
-                            wb.panel.log(&format!("Refactorisation du déplacement impossible ({why}) : déplacement simple."));
-                            0
-                        }
-                    },
-                    Err(e) => {
-                        wb.panel.log(&format!("Refactorisation indisponible ({e}) : déplacement simple."));
-                        0
-                    }
-                };
-                me.finish_move(&f, &t, moved, touched);
-            });
-            return;
-        }
-        // Renommage (classe renommée avec son fichier) ou dossier (package).
-        let params = json!({"files": [{"oldUri": lsp::path_to_uri(from), "newUri": lsp::path_to_uri(to)}]});
-        self.lsp_request_with(target, "workspace/willRenameFiles", params, move |wb, r| {
+        let files = json!([{"oldPath": from.to_string_lossy(), "newPath": to.to_string_lossy()}]);
+        self.request_mod(json!({"type": "willRenameFiles", "files": files}), move |wb, r| {
             let Some(me) = me.upgrade() else { return };
             let touched = match r {
-                Ok(edit) if edit.is_object() => wb.apply_workspace_edit(&edit),
-                Ok(_) => 0,
+                Ok(v) => v.get("edits").and_then(Value::as_array).into_iter().flatten().map(|edit| wb.apply_workspace_edit(edit)).sum(),
                 Err(e) => {
                     wb.panel.log(&format!("Refactorisation indisponible ({e}) : déplacement simple."));
                     0
@@ -282,6 +281,30 @@ impl Workbench {
             };
             me.finish_move(&f, &t, moved, touched);
         });
+    }
+
+    /// Un Mod met-il à jour le code quand `path` (ou un fichier du dossier)
+    /// change de nom ou de place (`contributes.renameParticipants`) ?
+    pub(super) fn rename_has_participants(&self, path: &Path) -> bool {
+        let patterns: Vec<String> = self.rename_patterns.borrow().clone();
+        if patterns.is_empty() {
+            return false;
+        }
+        let hit = |p: &Path| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            patterns.iter().any(|g| super::custom_editors::glob(&g.to_lowercase(), &name))
+        };
+        fn walk(dir: &Path, depth: usize, hit: &dyn Fn(&Path) -> bool) -> bool {
+            if depth > 12 {
+                return false;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return false };
+            rd.flatten().any(|e| {
+                let p = e.path();
+                if p.is_dir() { walk(&p, depth + 1, hit) } else { hit(&p) }
+            })
+        }
+        if path.is_dir() { walk(path, 0, &hit) } else { hit(path) }
     }
 
     fn finish_move(self: &Rc<Self>, from: &Path, to: &Path, moved: bool, touched: usize) {
@@ -446,14 +469,10 @@ mod tests {
     use nativeui_platform::{Mutation, UiEvent};
 
     #[test]
-    fn new_file_uses_template_and_opens_it() {
+    fn new_file_is_created_and_opened() {
         let (_app, b) = headless_app();
         let d = TempDir::new();
         let wb = Workbench::new(d.0.clone(), "0.1.0".into());
-        wb.register_file_template("java", |file, root| {
-            let pkg = file.parent().and_then(|p| p.strip_prefix(root).ok()).map(|p| p.iter().map(|c| c.to_string_lossy().into_owned()).collect::<Vec<_>>().join(".")).unwrap_or_default();
-            format!("package {pkg};\n")
-        });
         wb.run_explorer_command(ExplorerCommand::NewFile(d.0.clone()));
         assert_eq!(b.dialog_title().as_deref(), Some("Nouveau fichier"));
         // Nom invalide : message d'erreur, puis la question revient.
@@ -462,14 +481,14 @@ mod tests {
         assert!(b.answer_dialog(Some(0), ""));
         assert!(b.answer_dialog(Some(0), "com/acme/Hello.java"));
         let file = d.0.join("com/acme/Hello.java");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "package com.acme;\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
         assert_eq!(wb.editors.current_path().as_deref(), Some(file.as_path()));
 
         // Un fichier existant n'est pas écrasé.
         wb.prompt_new_file(&d.0.join("com/acme"));
         assert!(b.answer_dialog(Some(0), "Hello.java"));
         assert_eq!(b.dialog_title().as_deref(), Some("Impossible de créer le fichier"));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "package com.acme;\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
     }
 
     #[test]
@@ -531,24 +550,4 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "xa\n");
         assert!(closed(&b));
     }
-}
-
-/// Le serveur Java sait mettre le code à jour : fichier .java, ou dossier
-/// (package) qui en contient.
-fn refactorable(path: &Path) -> bool {
-    if path.is_dir() {
-        return walk_has_java(path, 0);
-    }
-    path.extension().is_some_and(|e| e == "java")
-}
-
-fn walk_has_java(dir: &Path, depth: usize) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    rd.flatten().any(|e| {
-        let p = e.path();
-        if p.is_dir() { walk_has_java(&p, depth + 1) } else { p.extension().is_some_and(|x| x == "java") }
-    })
 }

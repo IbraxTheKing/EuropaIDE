@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.5)
+# Protocole des Mods hors processus (Mod API 1.6)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -488,6 +488,61 @@ elle-même.
 
 Exemple : l'éditeur UML du Mod Java (`mods/java/src/uml_editor.cpp`,
 `docs/mods/uml.md`).
+
+## Mod API 1.6 : interface sans code dans l'IDE
+
+Ce qu'un Mod montrait par du code propre dans l'interface passe par des
+contrats génériques. `host.capabilities` contient `window`.
+
+### Questions à l'utilisateur
+
+| Requête (Mod → hôte) | Paramètres | Réponse (null si annulé) |
+|---|---|---|
+| `window/showQuickPick` | `{title, placeholder, items: [chaîne \| {label, description, detail, picked}], canPickMany, at}` | `{index}` ou `{indices}` |
+| `window/showInputBox` | `{title, prompt, value, placeholder, buttons: [libellés]}` | `{value, button}` |
+| `window/showOpenDialog` | `{title, folders, defaultPath}` | `{path}` |
+
+`at: "cursor"` ouvre la liste sous le curseur de l'éditeur courant (comme
+les actions rapides ; Espace coche en choix multiple), sinon dans un
+dialogue avec filtre. L'interface reçoit `prompt` (`promptId`, `kind`,
+`mod` et les paramètres) et répond `{"type": "promptResult", promptId,
+result}`. Un Mod arrêté a ses questions annulées (`promptClosed`). SDK :
+`show_quick_pick`, `show_input_box`, `show_open_dialog` (sans bloquer :
+réponse sur le fil de travail).
+
+### Pages en onglet, dossier
+
+- `views[].location: "editor"` : vue `.nuiv` ouverte dans un onglet par la
+  notification `view/open {view, title}` (UI : `viewOpen`) ; `view/set` et
+  `view/action` comme dans la barre latérale. Un champ texte envoie aussi
+  chaque frappe : `view/action` avec `item: "change"` (Entrée : `item` vide).
+- `workspace/openFolder {path, file}` (UI : `openFolder`) : ouvre un dossier
+  (projet créé), après avoir proposé d'enregistrer les documents modifiés.
+
+### Éditeur, explorateur
+
+- Commandes lancées depuis l'éditeur (raccourci, menu `editor/context`) :
+  arguments `[chemin, {line, column}]` (depuis 0).
+- `Ctrl+Espace` est gardé par l'éditeur et passé à la commande de Mod qui le
+  déclare (`keybindings`, `ctrl+space`) et dont la clause `when` est vraie.
+- Clé de contexte `resourceRole` : `module`, `sources`, `tests`,
+  `resources`, `testResources` (d'après `projectLayout`), vide sinon.
+
+### Contributions
+
+- `fileTemplates: [{filePatterns, command}]` : contenu d'un nouveau
+  fichier ; la commande reçoit `[{path, root}]` et renvoie `{text}`.
+- `projectLayout: {moduleMarkers, sourceRoots, testRoots, resourceRoots,
+  testResourceRoots, exclude}` : réuni pour tous les Mods (UI :
+  `projectLayout`) ; motifs de dossiers segment par segment (`*`, `?`,
+  `{a,b}`), les tests cherchés avant les sources.
+- `renameParticipants: [{filePatterns}]` + requête `files/willRename
+  {files: [{oldPath, newPath}]}` → `WorkspaceEdit` (ou null). L'interface
+  envoie `willRenameFiles` avant de déplacer ou renommer ; le Core réunit
+  les modifications des Mods concernés (`{edits, participants}`), avec un
+  délai (`timeoutMs`, 10 s par défaut). SDK : `on_will_rename`.
+- `debuggers[].entryPoints: {langage: expression}` : ligne qui déclare un
+  point d'entrée (icône ▶, fichiers lançables).
 
 ## Débogage
 

@@ -576,6 +576,13 @@
               "buildCommand": {
                 "type": "string",
                 "description": "Commande du Mod lancée par « Construire » (Ctrl+Maj+B)."
+              },
+              "entryPoints": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Mod API 1.6 : par langage, expression régulière d'une ligne qui déclare un point d'entrée (icône ▶ de la gouttière, fichiers lançables)."
               }
             }
           }
@@ -1088,6 +1095,99 @@
                 }
               },
               "description": "Réservé : le menu Outils liste déjà les commandes des Mods (sauf menu: false)."
+            }
+          }
+        },
+        "fileTemplates": {
+          "type": "array",
+          "description": "Mod API 1.6 : contenu initial des nouveaux fichiers. La commande reçoit [{path, root}] et renvoie {text}.",
+          "items": {
+            "type": "object",
+            "required": [
+              "filePatterns",
+              "command"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "filePatterns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              },
+              "command": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "renameParticipants": {
+          "type": "array",
+          "description": "Mod API 1.6 : fichiers dont le Mod met le code à jour quand ils changent de nom ou de place (requête files/willRename → WorkspaceEdit).",
+          "items": {
+            "type": "object",
+            "required": [
+              "filePatterns"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "filePatterns": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              }
+            }
+          }
+        },
+        "projectLayout": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Mod API 1.6 : organisation des projets (vue Projet, couleurs des dossiers, clé when resourceRole).",
+          "properties": {
+            "moduleMarkers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Fichiers qui font d'un dossier un module (pom.xml…)."
+            },
+            "sourceRoots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Motifs relatifs au module, segment par segment (* ? {a,b})."
+            },
+            "testRoots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Motifs relatifs au module, segment par segment (* ? {a,b}). Cherchés avant sourceRoots."
+            },
+            "resourceRoots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Motifs relatifs au module, segment par segment (* ? {a,b})."
+            },
+            "testResourceRoots": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Motifs relatifs au module, segment par segment (* ? {a,b})."
+            },
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Noms de dossiers ou fichiers cachés et jamais parcourus (* ? {a,b})."
             }
           }
         }

@@ -285,8 +285,16 @@ impl ModView {
             };
             match view.try_get::<AnyWidget>(&id) {
                 Some(AnyWidget::LineEdit(e)) => {
+                    // Entrée : action (élément vide) ; frappe : élément « change ».
                     let e2 = e.clone();
                     e.return_pressed().connect(move |_| send(e2.text()));
+                    let me = Rc::downgrade(self);
+                    let wid = id.clone();
+                    e.text_changed().connect(move |t| {
+                        if let Some(me) = me.upgrade() {
+                            me.emit("change", &wid, t);
+                        }
+                    });
                 }
                 Some(AnyWidget::Switch(w)) => {
                     w.toggled().connect(move |on| send(on.to_string()));
@@ -350,6 +358,12 @@ impl ModView {
                 }
                 AnyWidget::Progress(x) => n.into_iter().for_each(|v| x.set_value(v)),
                 AnyWidget::Combo(x) => {
+                    if let Some(items) = strings("items") {
+                        x.set_items(&items.iter().map(String::as_str).collect::<Vec<_>>());
+                    }
+                    selected.into_iter().for_each(|i| x.set_current_index(i));
+                }
+                AnyWidget::Segmented(x) => {
                     if let Some(items) = strings("items") {
                         x.set_items(&items.iter().map(String::as_str).collect::<Vec<_>>());
                     }

@@ -83,6 +83,7 @@ impl Workbench {
         self.editors.closed.connect(move |p| {
             if let Some(me) = me.upgrade() {
                 me.on_document_closed(p);
+                me.on_view_tab_closed(p);
                 me.lang.borrow_mut().dirty.remove(p);
                 // Les diagnostics restent : les serveurs de projet (JDT LS)
                 // les publient aussi pour les fichiers fermés, et les autres

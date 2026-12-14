@@ -101,6 +101,9 @@ pub struct Editors {
     /// chemin -> [(commande, titre)] ; choisies, elles émettent
     /// `context_command` « mod:<commande> ».
     pub extra_context: RefCell<Option<Rc<dyn Fn(&Path) -> Vec<(String, String)>>>>,
+    /// Points d'entrée par langage (`contributes.debuggers[].entryPoints`
+    /// des Mods : expression d'une ligne qui déclare un main).
+    entry_points: RefCell<Vec<(String, regex::Regex)>>,
 }
 
 /// Ce que l'IA propose dans l'éditeur.
@@ -123,6 +126,7 @@ impl Editors {
             root: RefCell::new(PathBuf::new()),
             welcome_command: Signal::new(),
             changed: Signal::new(),
+            entry_points: RefCell::new(Vec::new()),
             message: Signal::new(),
             cursor_moved: Signal::new(),
             opened: Signal::new(),
@@ -243,7 +247,7 @@ impl Editors {
             }
         };
         let editor = CodeEditor::new(&text);
-        editor.set_run_marker(run_marker_for(path));
+        editor.set_run_marker(self.run_marker_for(path));
         let w = Rc::downgrade(self);
         let ew = Rc::downgrade(&editor);
         editor.run_requested.connect(move |line| {
@@ -913,50 +917,35 @@ mod tests {
     }
 }
 
-/// Lignes qui déclarent un point d'entrée, selon le langage du fichier.
-fn run_marker_for(path: &Path) -> Option<fn(&str) -> bool> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("java") => Some(is_java_main),
-        Some("kt") => Some(is_kotlin_main),
-        _ => None,
+impl Editors {
+    /// Points d'entrée déclarés par les Mods : [(langage, expression)] ;
+    /// les éditeurs ouverts sont mis à jour.
+    pub fn set_entry_points(&self, list: Vec<(String, regex::Regex)>) {
+        let same = {
+            let cur = self.entry_points.borrow();
+            cur.len() == list.len() && cur.iter().zip(&list).all(|(a, b)| a.0 == b.0 && a.1.as_str() == b.1.as_str())
+        };
+        if same {
+            return;
+        }
+        *self.entry_points.borrow_mut() = list;
+        for (p, e) in self.open_documents() {
+            e.set_run_marker(self.run_marker_for(&p));
+        }
     }
-}
 
-/// `public static void main(String[] args)` ou, depuis Java 21, `void main()`.
-pub fn is_java_main(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("//") || t.starts_with('*') {
-        return false;
+    /// Lignes qui déclarent un point d'entrée, selon le langage du fichier.
+    fn run_marker_for(&self, path: &Path) -> Option<super::code_editor::RunMarker> {
+        let lang = crate::workspace::language_id(path);
+        let res: Vec<regex::Regex> = self.entry_points.borrow().iter().filter(|(l, _)| l == lang).map(|(_, r)| r.clone()).collect();
+        if res.is_empty() {
+            return None;
+        }
+        Some(Rc::new(move |line: &str| res.iter().any(|r| r.is_match(line))))
     }
-    let Some(i) = t.find("void main(").or_else(|| t.find("void main (")) else { return false };
-    let before = &t[..i];
-    before.split_whitespace().all(|w| matches!(w, "public" | "static" | "protected" | "final" | "synchronized" | "strictfp") || w.starts_with('@'))
-}
 
-/// `fun main(` au niveau du fichier ou dans un `companion object`.
-pub fn is_kotlin_main(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("//") || t.starts_with('*') {
-        return false;
-    }
-    let Some(i) = t.find("fun main(") else { return false };
-    t[..i].split_whitespace().all(|w| matches!(w, "public" | "internal" | "suspend") || w.starts_with('@'))
-}
-
-#[cfg(test)]
-mod run_marker_tests {
-    use super::*;
-
-    #[test]
-    fn detects_entry_points() {
-        assert!(is_java_main("    public static void main(String[] args) {"));
-        assert!(is_java_main("void main() {"));
-        assert!(!is_java_main("    // public static void main(String[] args)"));
-        assert!(!is_java_main("    main(args);"));
-        assert!(!is_java_main("    private void mainLoop() {"));
-        assert!(is_kotlin_main("fun main() {"));
-        assert!(is_kotlin_main("fun main(args: Array<String>) {"));
-        assert!(is_kotlin_main("    @JvmStatic fun main(args: Array<String>) {"));
-        assert!(!is_kotlin_main("    val x = fun main() {}") );
+    /// Points d'entrée déclarés : [(langage, expression)].
+    pub fn entry_points(&self) -> Vec<(String, regex::Regex)> {
+        self.entry_points.borrow().clone()
     }
 }

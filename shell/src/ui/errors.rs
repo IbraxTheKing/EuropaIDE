@@ -36,7 +36,7 @@ pub fn explain(raw: &str) -> Explained {
     } else if has(&["file name too long", "os error 36", "os error 206", "nom de fichier trop long"]) {
         e("Le chemin est trop long pour le système.", "Raccourcissez les noms ou placez le projet plus près de la racine du disque (C:\\dev\\…).")
     } else if has(&["command not found", "n'est pas reconnu", "is not recognized as an internal", "not found in path", "absent du path", "lancement impossible"]) {
-        e("Le programme nécessaire n'est pas installé, ou n'est pas dans le PATH.", "Installez-le (Java : page « JDK du projet » ; HTML/CSS : Node.js est téléchargé à la demande), puis rouvrez EuropaIDE.")
+        e("Le programme nécessaire n'est pas installé, ou n'est pas dans le PATH.", "Installez-le (ou laissez le Mod concerné le télécharger, s'il le propose), puis rouvrez EuropaIDE.")
     } else if has(&["java_home", "no java runtime", "unsupportedclassversion", "jdk"]) && has(&["java", "jdk"]) {
         e("Java est absent ou trop ancien pour cet outil.", "Ouvrez Fichier › JDK du projet… pour choisir ou télécharger un JDK récent (21 ou plus).")
     } else if has(&["est desactive", "est désactivé"]) {

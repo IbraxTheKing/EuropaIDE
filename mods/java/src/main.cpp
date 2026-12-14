@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -465,7 +467,7 @@ public:
                              {"text", jdk ? "JDK " + std::to_string(jdk->major) : std::string("JDK")},
                              {"tooltip", jdk ? "JDK du projet : " + jdk->version + " (" + eu::path_to_utf8(jdk->home) + ")" : "Choisir le JDK du projet"},
                              {"icon", "settings"},
-                             {"command", "workbench:project.jdk"}});
+                             {"command", "java.showJdks"}});
     }
 
     void retry() {
@@ -1180,6 +1182,297 @@ std::string arg_string(const Json& args, std::size_t i, const char* key = nullpt
 
 }  // namespace
 
+// Colonne en unites UTF-16 (LSP) d'un decalage en octets de la ligne `line`.
+int utf16_column(const std::string& text, int line, int byte_col) {
+    std::size_t start = 0;
+    for (int l = 0; l < line && start != std::string::npos; ++l) {
+        start = text.find('\n', start);
+        if (start != std::string::npos) ++start;
+    }
+    if (start == std::string::npos) return byte_col;
+    int units = 0;
+    for (std::size_t i = start; i < text.size() && i < start + static_cast<std::size_t>(byte_col) && text[i] != '\n';) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        const int len = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        units += len == 4 ? 2 : 1;
+        i += static_cast<std::size_t>(len);
+    }
+    return units;
+}
+
+// Interface du Mod sans code dans l'IDE (Mod API 1.6) : pages .nuiv en
+// onglet (JDK du projet, nouveau projet), questions (nouvelle classe, nouveau
+// module, menu « Generer »).
+class Pages {
+public:
+    Pages(eu::modsdk::Mod& mod, JavaMod& java) : mod_(mod), java_(java) {}
+
+    // Texte courant d'un document (ouvert ou sur le disque).
+    std::string text_of(const fs::path& file) {
+        try {
+            return mod_.document(file).value("text", std::string());
+        } catch (...) {
+            return read_file(file);
+        }
+    }
+
+    bool opened(const std::string& view) {
+        if (view == "java.jdk") return publish_jdks(), true;
+        if (view == "java.newProject") return publish_project(), true;
+        return false;
+    }
+
+    bool action(const eu::modsdk::ViewAction& a) {
+        try {
+            if (a.view == "java.jdk") return jdk_action(a), true;
+            if (a.view == "java.newProject") return project_action(a), true;
+        } catch (const std::exception& e) {
+            mod_.set_view(a.view, Json{{"etat", {{"text", std::string("Erreur : ") + e.what()}}}});
+            return true;
+        }
+        return false;
+    }
+
+    // ── Nouvelle classe, nouveau module ──
+
+    void ask_new_type(const fs::path& dir) {
+        // Kotlin propose d'abord sous une racine de sources Kotlin.
+        bool kotlin_first = false;
+        for (auto p = dir; !p.empty() && p != p.parent_path(); p = p.parent_path()) {
+            if (p.filename() == "kotlin") kotlin_first = true;
+            if (p.filename() == "java") break;
+        }
+        const Json langs = kotlin_first ? Json::array({"Kotlin", "Java"}) : Json::array({"Java", "Kotlin"});
+        mod_.show_input_box(Json{{"title", "Nouvelle classe"},
+                                 {"prompt", "Nom de la classe, avec un sous-package si besoin (modele.Facture). Commencez par interface, enum, record, object… pour un autre genre."},
+                                 {"placeholder", "Facture"},
+                                 {"buttons", langs}},
+                            [this, dir, langs](const Json& r) {
+                                if (!r.is_object()) return;
+                                const auto text = trim_copy(r.value("value", std::string()));
+                                if (text.empty()) return;
+                                const auto lang = langs.at(r.value("button", 0)).get<std::string>() == "Kotlin" ? "kotlin" : "java";
+                                auto [kind, name] = split_kind(text);
+                                try {
+                                    const auto file = java_.new_type_in(dir, name, kind, lang);
+                                    mod_.open_file(file, 1);
+                                } catch (const std::exception& e) {
+                                    mod_.show_message("error", std::string("Impossible de créer la classe : ") + e.what());
+                                }
+                            });
+    }
+
+    void ask_new_module() {
+        mod_.show_input_box(Json{{"title", "Nouveau module"},
+                                 {"prompt", "Nom du dossier du module ; groupe facultatif devant (com.acme:facturation). Le module est ajouté au pom.xml ou au settings.gradle du projet, avec ses dossiers de sources et de tests."},
+                                 {"placeholder", "facturation"},
+                                 {"buttons", {"Java", "Kotlin"}}},
+                            [this](const Json& r) {
+                                if (!r.is_object()) return;
+                                const auto name = trim_copy(r.value("value", std::string()));
+                                if (name.empty()) return;
+                                try {
+                                    const auto file = java_.new_module(name, r.value("button", 0) == 1);
+                                    mod_.open_file(file, 1);
+                                } catch (const std::exception& e) {
+                                    mod_.show_message("error", std::string("Impossible de créer le module : ") + e.what());
+                                }
+                            });
+    }
+
+    // ── Generer (Ctrl+Espace) ──
+
+    void generate_menu(const fs::path& file, int line) {
+        const std::string text = text_of(file);
+        const auto lang = language_of_path(eu::path_to_utf8(file));
+        const auto info = eu::javamod::gen::class_info(text, lang, line);
+        if (!info) return mod_.set_status(Json{{"id", "java.generate"}, {"text", "Placez le curseur dans une classe pour générer du code."}});
+        Json items = Json::array();
+        for (const auto& k : info->kinds) items.push_back(Json{{"label", k.label}, {"description", info->name}});
+        const auto kinds = info->kinds;
+        mod_.show_quick_pick(Json{{"title", "Générer"}, {"items", items}, {"at", "cursor"}}, [this, file, line, lang, kinds](const Json& r) {
+            if (!r.is_object() || !r.contains("index")) return;
+            const auto i = r.value("index", std::size_t{0});
+            if (i >= kinds.size()) return;
+            const auto& kind = kinds[i];
+            if (kind.id == "test") {
+                auto [target, created] = java_.test_for(file, text_of(file));
+                mod_.open_file(target, created ? 1 : 0);
+                return;
+            }
+            if (kind.fields.empty()) return run_generate(file, line, lang, kind.id, {});
+            Json fields = Json::array();
+            for (const auto& f : kind.fields) fields.push_back(Json{{"label", f.label}, {"picked", f.checked}});
+            mod_.show_quick_pick(Json{{"title", kind.label}, {"items", fields}, {"canPickMany", true}, {"at", "cursor"}},
+                                 [this, file, line, lang, kind](const Json& picked) {
+                                     if (!picked.is_object()) return;
+                                     std::vector<std::string> names;
+                                     for (const auto& x : picked.value("indices", Json::array())) {
+                                         const auto j = x.get<std::size_t>();
+                                         if (j < kind.fields.size()) names.push_back(kind.fields[j].name);
+                                     }
+                                     run_generate(file, line, lang, kind.id, names);
+                                 });
+        });
+    }
+
+private:
+    eu::modsdk::Mod& mod_;
+    JavaMod& java_;
+    // Formulaire « Nouveau projet ».
+    std::string name_, location_;
+    bool kotlin_ = false, gradle_ = false;
+    std::size_t jdk_row_ = 0;
+    Json jdks_ = Json::array();
+
+    static std::string trim_copy(std::string s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+        std::size_t i = 0;
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        return s.substr(i);
+    }
+
+    // « interface Payable » -> (« interface », « Payable »).
+    static std::pair<std::string, std::string> split_kind(const std::string& text) {
+        static const char* const kinds[] = {"class", "interface", "enum", "record", "annotation", "abstract", "data", "object", "sealed"};
+        const auto sp = text.find_first_of(" \t");
+        if (sp != std::string::npos) {
+            std::string first = text.substr(0, sp);
+            std::transform(first.begin(), first.end(), first.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            for (const char* k : kinds) {
+                if (first == k) return {first, trim_copy(text.substr(sp + 1))};
+            }
+        }
+        return {"class", text};
+    }
+
+    void run_generate(const fs::path& file, int line, Language lang, const std::string& kind, const std::vector<std::string>& fields) {
+        const std::string text = text_of(file);
+        const auto r = eu::javamod::gen::generate(text, lang, line, kind, fields);
+        if (!r.error.empty()) return mod_.show_message("info", r.error);
+        Json edits = Json::array();
+        for (const auto& i : r.insertions) {
+            const int c0 = utf16_column(text, i.line, i.column), c1 = utf16_column(text, i.line, i.column + i.remove);
+            edits.push_back(Json{{"range", {{"start", {{"line", i.line}, {"character", c0}}}, {"end", {{"line", i.line}, {"character", c1}}}}}, {"newText", i.text}});
+        }
+        mod_.apply_edit(Json{{"changes", {{file_uri(file), edits}}}}, "Générer");
+        if (r.cursor_line >= 0) mod_.open_file(file, r.cursor_line + 1);
+    }
+
+    // ── JDK du projet ──
+
+    void publish_jdks(std::string state = {}) {
+        const Json all = java_.list_jdks();
+        jdks_ = all.value("jdks", Json::array());
+        const std::string current = all.value("current", std::string());
+        Json items = Json::array();
+        std::size_t selected = 0;
+        for (std::size_t i = 0; i < jdks_.size(); ++i) {
+            const auto& j = jdks_[i];
+            const bool cur = j.value("home", std::string()) == current;
+            if (cur) selected = i;
+            items.push_back(Json{{"label", std::string(cur ? "✓ " : "") + "Java " + j.value("version", std::string()) + " — " + j.value("vendor", std::string())},
+                                 {"description", j.value("home", std::string())}});
+        }
+        jdk_row_ = selected;
+        if (state.empty()) state = jdks_.empty() ? "Aucun JDK trouvé : téléchargez-en un ou ajoutez son dossier." : current.empty() ? "JDK du projet : celui par défaut." : "";
+        mod_.set_view("java.jdk", Json{{"jdks", {{"items", items}, {"selected", selected}}}, {"major", {{"selected", 0}}}, {"etat", {{"text", state}}}});
+    }
+
+    void use_jdk(const std::string& home) {
+        const Json r = java_.set_project_jdk(home);
+        publish_jdks(home.empty() ? "JDK par défaut rétabli." : "JDK du projet : Java " + r.value("version", std::string()) + ".");
+    }
+
+    void jdk_action(const eu::modsdk::ViewAction& a) {
+        if (a.action == "jdks") {
+            if (!a.value.empty()) jdk_row_ = static_cast<std::size_t>(std::stoul(a.value));
+        } else if (a.action == "use") {
+            if (jdk_row_ < jdks_.size()) use_jdk(jdks_[jdk_row_].value("home", std::string()));
+        } else if (a.action == "useDefault") {
+            use_jdk({});
+        } else if (a.action == "reload") {
+            publish_jdks();
+        } else if (a.action == "addFolder") {
+            mod_.show_open_dialog(Json{{"title", "Dossier du JDK"}, {"folders", true}}, [this](const Json& r) {
+                if (!r.is_object()) return;
+                try {
+                    use_jdk(r.value("path", std::string()));
+                } catch (const std::exception& e) {
+                    mod_.set_view("java.jdk", Json{{"etat", {{"text", std::string("Erreur : ") + e.what()}}}});
+                }
+            });
+        } else if (a.action == "major") {
+            major_ = std::atoi(a.value.c_str());
+        } else if (a.action == "download") {
+            const int major = major_ > 0 ? major_ : 25;
+            mod_.set_view("java.jdk", Json{{"etat", {{"text", "Téléchargement du JDK " + std::to_string(major) + "…"}}}});
+            const Json r = java_.download_jdk(major);
+            use_jdk(r.value("home", std::string()));
+        }
+    }
+    int major_ = 0;
+
+    // ── Nouveau projet ──
+
+public:
+    void reset_new_project() {
+        const fs::path root = mod_.workspace();
+        const auto home = eu::path_from_utf8(eu::process::get_env(kWindows ? "USERPROFILE" : "HOME").value_or("."));
+        std::error_code ec;
+        const bool in_project = fs::exists(root / "pom.xml", ec) || fs::exists(root / "build.gradle", ec) || fs::exists(root / "build.gradle.kts", ec) || fs::exists(root / ".git", ec);
+        location_ = eu::path_to_utf8(in_project ? root.parent_path() : home / "EuropaIDEProjects");
+        name_.clear();
+        kotlin_ = gradle_ = false;
+    }
+
+private:
+    fs::path project_target() const { return eu::path_from_utf8(location_) / (name_.empty() ? std::string("demo") : name_); }
+
+    void publish_project(std::string state = {}) {
+        mod_.set_view("java.newProject", Json{{"name", {{"text", name_}}},
+                                              {"location", {{"text", location_}}},
+                                              {"language", {{"selected", kotlin_ ? 1 : 0}}},
+                                              {"tool", {{"selected", gradle_ ? 1 : 0}}},
+                                              {"target", {{"text", "Dossier : " + eu::path_to_utf8(project_target())}}},
+                                              {"etat", {{"text", state}}}});
+    }
+
+    void project_action(const eu::modsdk::ViewAction& a) {
+        auto target_only = [&] { mod_.set_view("java.newProject", Json{{"target", {{"text", "Dossier : " + eu::path_to_utf8(project_target())}}}}); };
+        if (a.action == "name") {
+            name_ = trim_copy(a.value);
+            if (a.item != "change") return create_project();
+            return target_only();
+        }
+        if (a.action == "location") {
+            location_ = trim_copy(a.value);
+            return target_only();
+        }
+        if (a.action == "language") kotlin_ = a.value == "Kotlin";
+        if (a.action == "tool") gradle_ = a.value == "Gradle";
+        if (a.action == "browse") {
+            mod_.show_open_dialog(Json{{"title", "Emplacement du projet"}, {"folders", true}, {"defaultPath", location_}}, [this](const Json& r) {
+                if (!r.is_object()) return;
+                location_ = r.value("path", location_);
+                publish_project();
+            });
+        }
+        if (a.action == "create") create_project();
+    }
+
+    void create_project() {
+        if (name_.empty()) return publish_project("Donnez un nom au projet.");
+        const fs::path target = project_target();
+        std::error_code ec;
+        if (fs::exists(target, ec) && !fs::is_empty(target, ec)) return publish_project(eu::path_to_utf8(target) + " existe déjà et n'est pas vide.");
+        publish_project("Création du projet…");
+        const auto file = java_.new_project_at(target, name_, gradle_ ? BuildTool::Gradle : BuildTool::Maven, kotlin_);
+        publish_project("Projet créé.");
+        mod_.open_folder(target, file);
+    }
+};
+
 int main(int argc, char** argv) {
     if (argc >= 4 && std::string_view(argv[1]) == "--dap-bridge") {
         return run_dap_bridge(argv[2], std::atoi(argv[3]));
@@ -1202,8 +1495,49 @@ int main(int argc, char** argv) {
         const auto name = eu::path_to_utf8(path.filename());
         if (name == "pom.xml" || name.starts_with("build.gradle") || name.starts_with("settings.gradle")) java.refresh_projects();
     });
-    mod.on_view_opened([&](const std::string&) { java.refresh_projects(); });
-    mod.on_view_action([&](const eu::modsdk::ViewAction& a) { java.on_view_action(a); });
+    // Fichiers .java deplaces ou renommes : packages, imports et references
+    // mis a jour par le serveur Java (contributes.renameParticipants).
+    mod.on_will_rename([&](const Json& files) -> Json {
+        Json changes = Json::object();
+        Json document_changes = Json::array();
+        for (const auto& f : files) {
+            const auto from = eu::path_from_utf8(f.value("oldPath", std::string()));
+            const auto to = eu::path_from_utf8(f.value("newPath", std::string()));
+            Json edit;
+            try {
+                if (from.parent_path() != to.parent_path() && from.filename() == to.filename() && fs::is_regular_file(from)) {
+                    // Classe deplacee dans un autre package : « Move » de JDT LS.
+                    const Json r = mod.lsp_request("jdtls", "java/move",
+                                                   Json{{"moveKind", "moveResource"}, {"sourceUris", {file_uri(from)}}, {"destination", file_uri(to.parent_path())},
+                                                        {"updateReferences", true}});
+                    edit = r.value("edit", Json());
+                } else {
+                    edit = mod.lsp_request("jdtls", "workspace/willRenameFiles", Json{{"files", {{{"oldUri", file_uri(from)}, {"newUri", file_uri(to)}}}}});
+                }
+            } catch (const std::exception& e) {
+                mod.log(std::string("renommage : ") + e.what());
+                continue;
+            }
+            if (!edit.is_object()) continue;
+            for (const auto& [uri, edits] : edit.value("changes", Json::object()).items()) {
+                for (const auto& e : edits) changes[uri].push_back(e);
+            }
+            for (const auto& dc : edit.value("documentChanges", Json::array())) document_changes.push_back(dc);
+        }
+        if (changes.empty() && document_changes.empty()) return Json();
+        Json out = Json::object();
+        if (!changes.empty()) out["changes"] = changes;
+        if (!document_changes.empty()) out["documentChanges"] = document_changes;
+        return out;
+    });
+    // Pages en onglet (Mod API 1.6) : JDK du projet, nouveau projet.
+    Pages pages(mod, java);
+    mod.on_view_opened([&](const std::string& view) {
+        if (!pages.opened(view)) java.refresh_projects();
+    });
+    mod.on_view_action([&](const eu::modsdk::ViewAction& a) {
+        if (!pages.action(a)) java.on_view_action(a);
+    });
     mod.on_notification("languageServers/notification", [&](const Json& p) { java.on_server_notification(p); });
     mod.on_request("debug/resolve", [&](const Json& p) { return java.resolve_debug(p); });
     mod.on_shutdown([&] { java.shutdown(); });
@@ -1230,6 +1564,11 @@ int main(int argc, char** argv) {
     });
     // [{name, kind, module, language}] -> {path}
     mod.command("java.newType", [&](const Json& args) {
+        // Depuis l'explorateur : [dossier] -> nom et langage demandes.
+        if (args.is_array() && !args.empty() && args[0].is_string()) {
+            pages.ask_new_type(eu::path_from_utf8(args[0].get<std::string>()));
+            return Json();
+        }
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
         const auto dir = a.value("dir", std::string());
         const auto file = !dir.empty() ? java.new_type_in(eu::path_from_utf8(dir), a.value("name", arg_string(args, 0)), a.value("kind", std::string("class")),
@@ -1245,23 +1584,27 @@ int main(int argc, char** argv) {
     });
     mod.command("java.newModule", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        if (!a.contains("name")) {
+            pages.ask_new_module();
+            return Json();
+        }
         std::optional<bool> kotlin;
         if (a.contains("kotlin")) kotlin = a.value("kotlin", false);
         const auto file = java.new_module(a.value("name", arg_string(args, 0)), kotlin);
         mod.open_file(file, 1);
         return Json{{"path", eu::path_to_utf8(file)}};
     });
-    mod.command("java.listJdks", [&](const Json&) { return java.list_jdks(); });
-    mod.command("java.setProjectJdk", [&](const Json& args) {
-        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
-        return java.set_project_jdk(a.value("home", std::string()));
-    });
-    mod.command("java.downloadJdk", [&](const Json& args) {
-        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
-        return java.download_jdk(a.value("major", 0));
+    mod.command("java.showJdks", [&](const Json&) {
+        mod.open_view("java.jdk");
+        return Json();
     });
     mod.command("java.newProject", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
+        if (!a.contains("dir") && !a.contains("name") && arg_string(args, 0).empty()) {
+            pages.reset_new_project();
+            mod.open_view("java.newProject");
+            return Json();
+        }
         const BuildTool tool = a.value("tool", std::string("maven")) == "gradle" ? BuildTool::Gradle : BuildTool::Maven;
         if (const auto dir = a.value("dir", std::string()); !dir.empty()) {
             const auto file = java.new_project_at(eu::path_from_utf8(dir), a.value("name", std::string()), tool, a.value("kotlin", false));
@@ -1279,26 +1622,20 @@ int main(int argc, char** argv) {
         java.run_task(*n, arg_string(args, 1));
         return Json();
     });
-    // [path] -> {content} : contenu initial d'un nouveau fichier .java/.kt.
+    // [{path, root}] -> {text} : contenu initial d'un nouveau fichier .java/.kt
+    // (contributes.fileTemplates).
     mod.command("java.fileTemplate", [&](const Json& args) {
-        return Json{{"content", new_file_template(eu::path_from_utf8(arg_string(args, 0, "path")))}};
+        const auto text = new_file_template(eu::path_from_utf8(arg_string(args, 0, "path")));
+        return Json{{"text", text}, {"content", text}};
     });
-    // [{path, text, line}] -> {name, qualified, language, kinds: [{id, label, fields: [{name, label, checked}]}]} ou null.
-    mod.command("java.classInfo", [&](const Json& args) {
-        const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
-        const auto lang = language_of_path(a.value("path", std::string()));
-        const auto info = eu::javamod::gen::class_info(a.value("text", std::string()), lang, a.value("line", 0));
-        if (!info) return Json();
-        Json kinds = Json::array();
-        for (const auto& k : info->kinds) {
-            Json fields = Json::array();
-            for (const auto& f : k.fields) fields.push_back({{"name", f.name}, {"label", f.label}, {"checked", f.checked}});
-            kinds.push_back({{"id", k.id}, {"label", k.label}, {"fields", fields}});
-        }
-        return Json{{"name", info->name}, {"qualified", info->qualified}, {"language", lang == Language::Kotlin ? "kotlin" : "java"}, {"kinds", kinds}};
-    });
-    // [{path, text, line, kind, fields}] -> {edits: [{line, column, remove, text}], cursorLine, error}
+    // Depuis l'editeur (Ctrl+Espace, menu) : [chemin, {line, column}] -> menu
+    // « Generer » sous le curseur, puis champs a cocher.
+    // Forme directe : [{path, text, line, kind, fields}] -> {edits, cursorLine, error}.
     mod.command("java.generate", [&](const Json& args) {
+        if (args.is_array() && !args.empty() && args[0].is_string()) {
+            pages.generate_menu(eu::path_from_utf8(args[0].get<std::string>()), args.size() > 1 ? args[1].value("line", 0) : 0);
+            return Json();
+        }
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
         std::vector<std::string> fields;
         if (a.contains("fields") && a["fields"].is_array()) {
@@ -1317,7 +1654,10 @@ int main(int argc, char** argv) {
     mod.command("java.createTest", [&](const Json& args) {
         const Json a = args.is_array() && !args.empty() && args[0].is_object() ? args[0] : Json::object();
         const auto file = eu::path_from_utf8(a.value("path", arg_string(args, 0)));
-        auto [target, created] = java.test_for(file, a.value("text", std::string()));
+        // Texte courant du document (non enregistre compris).
+        std::string text = a.value("text", std::string());
+        if (text.empty()) text = pages.text_of(file);
+        auto [target, created] = java.test_for(file, text);
         mod.open_file(target, created ? 1 : 0);
         return Json{{"path", eu::path_to_utf8(target)}, {"created", created}};
     });

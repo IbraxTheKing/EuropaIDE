@@ -1,0 +1,17 @@
+<VBox id="java-jdk">
+  <Label class="java-titre" text="JDK du projet"/>
+  <Label class="java-aide" text="Le JDK choisi compile et exécute le projet ; il est gardé dans .europaide/settings.json de l'espace de travail."/>
+  <List id="jdks"/>
+  <HBox class="java-boutons">
+    <Button action="use" icon="check">Utiliser ce JDK</Button>
+    <Button action="addFolder" icon="folder">Ajouter depuis un dossier…</Button>
+    <Button action="useDefault">JDK par défaut</Button>
+    <Button action="reload" icon="refresh">Actualiser</Button>
+  </HBox>
+  <HBox class="java-boutons">
+    <Label text="Télécharger Eclipse Temurin"/>
+    <ComboBox id="major" items="25;21;17;11"/>
+    <Button action="download" icon="download">Télécharger</Button>
+  </HBox>
+  <Label id="etat" class="java-aide" text=""/>
+</VBox>

@@ -584,7 +584,7 @@ TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mo
                                                           {{"command", "test.echo"}}})},                            // motifs requis
                            {"projectLayout", {{"moduleMarkers", {"build.lignes"}}, {"sourceRoots", {"lignes"}}, {"exclude", {".cache-lignes"}}}},
                            {"renameParticipants", Json::array({{{"filePatterns", {"*.lignes"}}}})},
-                           {"menus", {{"file/new", Json::array({{{"command", "test.echo"}}})}}}};
+                           {"menus", {{"commandPalette", Json::array({{{"command", "test.echo"}}})}}}};
     const auto dir = make_mods("europa-contract-window", {{"com.europaide.test", {{"contributes", contributes}}}});
     TestHost h(config(dir));
     h.start();
@@ -599,7 +599,7 @@ TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mo
     CHECK((*layout)["layout"]["exclude"] == Json::array({".cache-lignes"}));
     auto menus = wait_for(h, [](const Json& e) { return e["type"] == "menus"; });
     REQUIRE(menus);
-    CHECK((*menus)["menus"]["file/new"].size() == 1);
+    CHECK((*menus)["menus"]["commandPalette"].size() == 1);
 
     // Question : l'interface recoit « prompt », sa reponse revient au Mod.
     h.post(Json{{"type", "command"}, {"command", "test.call"}, {"args", {"window/showInputBox", {{"title", "Nom"}, {"value", "A"}}}}, {"requestId", 1}});

@@ -538,6 +538,12 @@ void Mod::open_view(std::string_view view, std::string_view title) {
     impl_->peer->notify("view/open", std::move(p));
 }
 
+void Mod::open_folder(const std::filesystem::path& folder, const std::filesystem::path& file) {
+    Json p{{"path", path_to_utf8(folder)}};
+    if (!file.empty()) p["file"] = path_to_utf8(file);
+    impl_->peer->notify("workspace/openFolder", std::move(p));
+}
+
 void Mod::on_will_rename(std::function<Json(const Json&)> handler) {
     on_request("files/willRename", [handler = std::move(handler)](const Json& params) { return handler(params.value("files", Json::array())); });
 }

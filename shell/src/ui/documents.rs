@@ -24,6 +24,14 @@ impl Workbench {
     /// `documentTypes` : types connus et participants à l'enregistrement.
     pub(super) fn on_document_types(&self, e: &Value) {
         *self.save_participants.borrow_mut() = e.get("saveParticipants").and_then(Value::as_array).cloned().unwrap_or_default();
+        *self.rename_patterns.borrow_mut() = e
+            .get("renameParticipants")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|p| p.get("filePatterns").and_then(Value::as_array).cloned().unwrap_or_default())
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
     }
 
     /// Un Mod participe-t-il à l'enregistrement de ce document ? Les motifs

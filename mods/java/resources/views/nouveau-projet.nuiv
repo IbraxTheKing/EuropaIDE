@@ -1,0 +1,21 @@
+<VBox id="java-nouveau-projet">
+  <Label class="java-titre" text="Nouveau projet Java ou Kotlin"/>
+  <Grid class="java-formulaire">
+    <Label row="0" column="0" text="Nom"/>
+    <LineEdit row="0" column="1" id="name" placeholder="demo"/>
+    <Label row="1" column="0" text="Emplacement"/>
+    <HBox row="1" column="1" class="java-boutons">
+      <LineEdit id="location"/>
+      <Button action="browse" icon="folder">Parcourir…</Button>
+    </HBox>
+    <Label row="2" column="0" text="Langage"/>
+    <Segmented row="2" column="1" id="language" items="Java;Kotlin"/>
+    <Label row="3" column="0" text="Construction"/>
+    <Segmented row="3" column="1" id="tool" items="Maven;Gradle"/>
+  </Grid>
+  <Label id="target" class="java-aide" text=""/>
+  <HBox class="java-boutons">
+    <Button action="create" icon="add">Créer le projet</Button>
+  </HBox>
+  <Label id="etat" class="java-aide" text=""/>
+</VBox>

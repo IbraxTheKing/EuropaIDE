@@ -20,8 +20,9 @@ use crate::workspace;
 /// Liste de choix ouverte dans un éditeur (actions rapides, menu Générer).
 #[derive(Default)]
 pub struct NavState {
-    choices: Option<(PathBuf, Vec<Value>)>,
-    pub(super) generate: Option<super::generate::GenPick>,
+    pub(super) choices: Option<(PathBuf, Vec<Value>)>,
+    /// Question d'un Mod ouverte sous le curseur.
+    pub(super) prompt: Option<super::prompts::CursorPrompt>,
     /// Menu de l'icône ▶ ouvert pour ce fichier.
     pub(super) run_menu: Option<PathBuf>,
 }
@@ -51,10 +52,7 @@ impl Workbench {
             if let Some(me) = me.upgrade() {
                 match id.strip_prefix("mod:") {
                     // Commande d'un Mod : le document visé en argument.
-                    Some(cmd) => {
-                        let path = me.editors.current_path().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                        me.run_contributed(cmd, serde_json::json!([path]));
-                    }
+                    Some(cmd) => me.run_contributed(cmd, me.editor_args()),
                     None => me.trigger_action(id),
                 }
             }
@@ -68,7 +66,7 @@ impl Workbench {
     }
 
     /// Document et éditeur courants.
-    fn current_doc(&self) -> Option<(PathBuf, Rc<CodeEditor>)> {
+    pub(super) fn current_doc(&self) -> Option<(PathBuf, Rc<CodeEditor>)> {
         Some((self.editors.current_path()?, self.editors.current_editor()?))
     }
 
@@ -265,7 +263,7 @@ impl Workbench {
         {
             let mut nav = self.nav.borrow_mut();
             nav.choices = None;
-            nav.generate = None;
+            nav.prompt = None;
             nav.run_menu = Some(path.to_path_buf());
         }
         e.show_choices(vec![
@@ -283,7 +281,7 @@ impl Workbench {
             }
             return;
         }
-        if self.on_generate_choice(path, i) {
+        if self.on_prompt_choice(path, i) {
             return;
         }
         let Some((p, actions)) = self.nav.borrow_mut().choices.take() else { return };

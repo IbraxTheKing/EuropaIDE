@@ -1,0 +1,7 @@
+/* Pages du Mod Java (onglets) : JDK du projet, nouveau projet. */
+#java-jdk, #java-nouveau-projet { spacing: 10; margin: 18 24; }
+.java-titre { text-style: title; }
+.java-aide { text-style: caption; }
+.java-boutons { spacing: 6; }
+.java-formulaire { spacing: 8; }
+#jdks { v-expand: true; min-height: 160; }

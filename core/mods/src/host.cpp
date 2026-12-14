@@ -374,7 +374,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     // Emplacements de menus connus de l'interface.
     static bool known_menu(std::string_view where) {
         for (std::string_view k : {"commandPalette", "editor/context", "editor/title", "explorer/context", "view/title", "view/item/context",
-                                   "toolbar", "tools", "file/new"}) {
+                                   "toolbar", "tools"}) {
             if (where == k) return true;
         }
         return false;
@@ -412,7 +412,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     // (emplacement, commande, clause when, fichiers .nuiv/.nuis).
     void emit_ui_contributions() {
         Json menus = Json::object(), views = Json::array(), editors = Json::array(), templates = Json::array();
-        Json layout{{"moduleMarkers", Json::array()}, {"sourceRoots", Json::array()}, {"testRoots", Json::array()}, {"exclude", Json::array()}};
+        Json layout{{"moduleMarkers", Json::array()}, {"sourceRoots", Json::array()},       {"testRoots", Json::array()},
+                    {"resourceRoots", Json::array()}, {"testResourceRoots", Json::array()}, {"exclude", Json::array()}};
         std::vector<std::pair<std::string, std::string>> notes;
         {
             std::lock_guard lock(mutex);
@@ -949,15 +950,16 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     }
 
     void emit_document_types() {
-        Json types = Json::array(), participants = Json::array();
+        Json types = Json::array(), participants = Json::array(), renames = Json::array();
         {
             std::lock_guard lock(mutex);
             for (const auto& t : document_types) types.push_back(t);
             for (const auto& p : save_participants) {
                 participants.push_back(Json{{"mod", mods[p.mod].manifest.id}, {"languages", p.languages}, {"patterns", p.patterns}});
             }
+            for (const auto& p : rename_participants) renames.push_back(Json{{"mod", mods[p.mod].manifest.id}, {"filePatterns", p.patterns}});
         }
-        emit(Json{{"type", "documentTypes"}, {"types", std::move(types)}, {"saveParticipants", std::move(participants)}});
+        emit(Json{{"type", "documentTypes"}, {"types", std::move(types)}, {"saveParticipants", std::move(participants)}, {"renameParticipants", std::move(renames)}});
     }
 
     // Le Mod i peut-il lire (write = false) ou ecrire ce chemin ? Son propre
@@ -1782,6 +1784,9 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 self->emit(std::move(e));
             });
         }
+        // Ouvrir un dossier (projet cree par le Mod) : l'interface demande
+        // d'abord d'enregistrer les documents modifies.
+        forward("workspace/openFolder", "openFolder");
         forward("status/set", "status");
         forward("output/append", "output");
         forward("window/showMessage", "message");

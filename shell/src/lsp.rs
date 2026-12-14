@@ -292,6 +292,7 @@ pub fn completion_incomplete(v: &Value) -> bool {
 }
 
 /// Chemin → URI `file://` (même encodage que l'hôte : `C:\\x` → `file:///C:/x`).
+#[cfg(test)]
 pub fn path_to_uri(path: &std::path::Path) -> String {
     let mut p = path.to_string_lossy().replace('\\', "/");
     if !p.starts_with('/') {

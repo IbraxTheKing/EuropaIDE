@@ -12,13 +12,88 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Dossiers jamais affichés ni parcourus.
-/// (`.settings`, `.classpath`, `.project` : fichiers Eclipse écrits par le
-/// serveur Java ; `.gradle`, `.kotlin` : caches de Gradle et Kotlin.)
-const IGNORED: &[&str] = &[
-    ".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out", ".DS_Store", ".gradle", ".kotlin", ".settings", ".classpath",
-    ".project", ".factorypath",
-];
+/// Dossiers jamais affichés ni parcourus, quels que soient les Mods
+/// (sorties de construction courantes, dépôts, réglages d'autres IDE). Les
+/// Mods en ajoutent par `contributes.projectLayout.exclude`.
+const IGNORED: &[&str] = &[".git", "target", "build", "node_modules", ".cache", ".idea", ".vs", "out", ".DS_Store"];
+
+/// Organisation des projets déclarée par les Mods (`contributes.projectLayout`,
+/// réunie par le Core) : fichiers qui marquent un module, racines de sources,
+/// de tests et de ressources (motifs relatifs au module, segment par segment :
+/// `*` et `{a,b}`), dossiers exclus. Vide sans Mod : arborescence simple.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectLayout {
+    pub module_markers: Vec<String>,
+    pub source_roots: Vec<String>,
+    pub test_roots: Vec<String>,
+    pub resource_roots: Vec<String>,
+    pub test_resource_roots: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+static LAYOUT: std::sync::RwLock<ProjectLayout> = std::sync::RwLock::new(ProjectLayout {
+    module_markers: Vec::new(),
+    source_roots: Vec::new(),
+    test_roots: Vec::new(),
+    resource_roots: Vec::new(),
+    test_resource_roots: Vec::new(),
+    exclude: Vec::new(),
+});
+
+impl ProjectLayout {
+    /// Depuis l'évènement `projectLayout` du Core.
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let list = |k: &str| v.get(k).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Self {
+            module_markers: list("moduleMarkers"),
+            source_roots: list("sourceRoots"),
+            test_roots: list("testRoots"),
+            resource_roots: list("resourceRoots"),
+            test_resource_roots: list("testResourceRoots"),
+            exclude: list("exclude"),
+        }
+    }
+}
+
+/// Remplace l'organisation des projets ; true si elle a changé.
+pub fn set_project_layout(layout: ProjectLayout) -> bool {
+    let mut l = LAYOUT.write().unwrap_or_else(|e| e.into_inner());
+    if *l == layout {
+        return false;
+    }
+    *l = layout;
+    true
+}
+
+/// Un segment de nom correspond-il au motif (`*`, `?`, `{a,b}`) ?
+fn segment_matches(pattern: &str, name: &str) -> bool {
+    if let (Some(open), Some(close)) = (pattern.find('{'), pattern.find('}')) {
+        if open < close {
+            let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
+            return pattern[open + 1..close].split(',').any(|alt| segment_matches(&format!("{head}{alt}{tail}"), name));
+        }
+    }
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Les derniers dossiers de `dir` correspondent-ils au motif `a/b/c` ?
+fn tail_matches(pattern: &str, dir: &Path) -> bool {
+    let segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let names: Vec<String> = dir.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if segs.is_empty() || names.len() < segs.len() {
+        return false;
+    }
+    segs.iter().zip(&names[names.len() - segs.len()..]).all(|(p, n)| segment_matches(p, n))
+}
 
 /// Taille maximale d'un fichier ouvert ou fouillé (les gros fichiers
 /// attendront le moteur d'édition du Core).
@@ -31,18 +106,19 @@ pub struct Row {
     pub depth: u32,
     pub is_dir: bool,
     pub expanded: bool,
-    /// Rôle du dossier dans un projet Maven ou Gradle (couleur de l'icône).
+    /// Rôle du dossier dans l'organisation des projets (couleur de l'icône).
     pub role: FolderRole,
 }
 
-/// Rôle d'un dossier dans un projet Maven ou Gradle, comme la vue Projet
+/// Rôle d'un dossier dans un projet (organisation déclarée par les Mods,
+/// Maven ou Gradle pour le Mod Java), comme la vue Projet
 /// d'IntelliJ : modules, racines de sources et de tests, ressources,
 /// packages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FolderRole {
     #[default]
     Plain,
-    /// Dossier avec un pom.xml ou un build.gradle(.kts).
+    /// Dossier qui contient un marqueur de module (pom.xml…).
     Module,
     Sources,
     Tests,
@@ -52,29 +128,29 @@ pub enum FolderRole {
     Package,
 }
 
-const SOURCE_DIRS: &[&str] = &["java", "kotlin", "groovy", "scala"];
-
 pub fn is_module_dir(dir: &Path) -> bool {
-    ["pom.xml", "build.gradle", "build.gradle.kts"].iter().any(|f| dir.join(f).is_file())
+    LAYOUT.read().unwrap_or_else(|e| e.into_inner()).module_markers.iter().any(|f| dir.join(f).is_file())
 }
 
-/// Rôle d'un dossier d'après les conventions Maven et Gradle
-/// (`src/main/java`, `src/test/kotlin`, `src/main/resources`…).
+/// Rôle d'un dossier d'après l'organisation déclarée par les Mods (les
+/// tests sont cherchés avant les sources : `src/*/java` couvre aussi
+/// `src/test/java`).
 pub fn folder_role(dir: &Path) -> FolderRole {
     if is_module_dir(dir) {
         return FolderRole::Module;
     }
-    let name = |p: Option<&Path>| p.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (me, parent) = (name(Some(dir)), dir.parent());
-    if name(parent.and_then(Path::parent)) != "src" {
-        return FolderRole::Plain;
-    }
-    let set = name(parent);
-    let test = set == "test" || set.ends_with("Test") || set == "androidTest";
-    match me.as_str() {
-        n if SOURCE_DIRS.contains(&n) => if test { FolderRole::Tests } else { FolderRole::Sources },
-        "resources" => if test { FolderRole::TestResources } else { FolderRole::Resources },
-        _ => FolderRole::Plain,
+    let l = LAYOUT.read().unwrap_or_else(|e| e.into_inner());
+    let any = |list: &[String]| list.iter().any(|p| tail_matches(p, dir));
+    if any(&l.test_roots) {
+        FolderRole::Tests
+    } else if any(&l.source_roots) {
+        FolderRole::Sources
+    } else if any(&l.test_resource_roots) {
+        FolderRole::TestResources
+    } else if any(&l.resource_roots) {
+        FolderRole::Resources
+    } else {
+        FolderRole::Plain
     }
 }
 
@@ -85,8 +161,8 @@ pub fn folder_role(dir: &Path) -> FolderRole {
 pub struct FileTree {
     roots: Vec<PathBuf>,
     expanded: BTreeSet<PathBuf>,
-    /// Vue Projet (édition Café, façon NetBeans) : dans un module Maven ou
-    /// Gradle, `src/main/java` devient « Paquets sources » et les packages
+    /// Vue Projet (façon NetBeans) : dans un module, les racines de sources
+    /// déclarées par les Mods deviennent « Paquets sources » et les packages
     /// s'affichent à plat (`com.acme.banque`) au lieu des dossiers.
     project_view: bool,
     /// Dossiers racines repliés (plusieurs dossiers seulement).
@@ -211,12 +287,16 @@ impl FileTree {
     }
 
     fn walk(&self, dir: &Path, depth: u32, in_sources: bool, out: &mut Vec<Row>) {
-        // Vue Projet : racines de sources du module en tête, `src` caché
-        // quand il ne contient rien d'autre.
-        let mut hide_src = false;
+        // Vue Projet : racines de sources du module en tête, dossier qui les
+        // contient (`src`) caché quand il ne contient rien d'autre.
+        let mut hidden: Vec<PathBuf> = Vec::new();
         if self.project_view && !in_sources && is_module_dir(dir) {
             let roots = source_roots(dir);
-            hide_src = !roots.is_empty() && src_is_standard(dir);
+            for (child, is_dir) in list_dir(dir) {
+                if is_dir && roots.iter().any(|r| r.path.starts_with(&child)) && only_roots(&child, 1) {
+                    hidden.push(child);
+                }
+            }
             for r in roots {
                 let expanded = self.expanded.contains(&r.path);
                 out.push(Row { name: r.label, path: r.path.clone(), depth, is_dir: true, expanded, role: r.role });
@@ -229,7 +309,7 @@ impl FileTree {
             }
         }
         for (mut path, is_dir) in list_dir(dir) {
-            if hide_src && is_dir && path.file_name().is_some_and(|n| n == "src") {
+            if is_dir && hidden.contains(&path) {
                 continue;
             }
             let mut name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -316,40 +396,55 @@ struct SourceRoot {
     role: FolderRole,
 }
 
-/// Racines `src/<ensemble>/<langage|resources>` d'un module, dans l'ordre
-/// de NetBeans : sources, tests, ressources, ressources de test.
+/// Racines de sources, de tests et de ressources d'un module (jusqu'à
+/// trois niveaux sous lui), dans l'ordre de NetBeans : sources, tests,
+/// ressources, ressources de test. Plusieurs racines du même rôle sont
+/// distinguées par le nom de leur dossier, puis par leur chemin.
 fn source_roots(module: &Path) -> Vec<SourceRoot> {
-    let mut roots = Vec::new();
-    for (set, set_is_dir) in list_dir(&module.join("src")) {
-        if !set_is_dir {
-            continue;
+    fn collect(dir: &Path, level: u32, out: &mut Vec<(PathBuf, FolderRole)>) {
+        if level > 3 {
+            return;
         }
-        let set_name = set.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        for (dir, is_dir) in list_dir(&set) {
-            let role = if is_dir { folder_role(&dir) } else { FolderRole::Plain };
-            let base = match role {
-                FolderRole::Sources => "Paquets sources",
-                FolderRole::Tests => "Paquets de test",
-                FolderRole::Resources => "Ressources",
-                FolderRole::TestResources => "Ressources de test",
-                _ => continue,
-            };
-            let mut label = base.to_string();
-            let lang = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if matches!(role, FolderRole::Sources | FolderRole::Tests) && lang != "java" {
-                let mut c = lang.chars();
-                if let Some(first) = c.next() {
-                    label.push(' ');
-                    label.extend(first.to_uppercase());
-                    label.push_str(c.as_str());
-                }
+        for (d, is_dir) in list_dir(dir) {
+            if !is_dir {
+                continue;
             }
-            if set_name != "main" && set_name != "test" {
-                label.push_str(&format!(" ({set_name})"));
+            match folder_role(&d) {
+                FolderRole::Module => {}
+                FolderRole::Plain => collect(&d, level + 1, out),
+                role => out.push((d, role)),
             }
-            roots.push(SourceRoot { path: dir, label, role });
         }
     }
+    let mut found = Vec::new();
+    collect(module, 1, &mut found);
+    let base = |r: FolderRole| match r {
+        FolderRole::Sources => "Paquets sources",
+        FolderRole::Tests => "Paquets de test",
+        FolderRole::Resources => "Ressources",
+        _ => "Ressources de test",
+    };
+    let capitalized = |p: &Path| {
+        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut c = n.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default()
+    };
+    let mut roots: Vec<SourceRoot> = found
+        .iter()
+        .map(|(path, role)| {
+            let same: Vec<&PathBuf> = found.iter().filter(|(_, r)| r == role).map(|(p, _)| p).collect();
+            let mut label = base(*role).to_string();
+            if same.len() > 1 {
+                let name = capitalized(path);
+                label = format!("{label} {name}");
+                if same.iter().filter(|p| capitalized(p) == name).count() > 1 {
+                    let rel = path.strip_prefix(module).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                    label = format!("{label} ({rel})");
+                }
+            }
+            SourceRoot { path: path.clone(), label, role: *role }
+        })
+        .collect();
     let rank = |r: FolderRole| match r {
         FolderRole::Sources => 0,
         FolderRole::Tests => 1,
@@ -360,11 +455,16 @@ fn source_roots(module: &Path) -> Vec<SourceRoot> {
     roots
 }
 
-/// `src` ne contient que des racines reconnues : il peut disparaître de la
-/// vue Projet sans rien cacher.
-fn src_is_standard(module: &Path) -> bool {
-    list_dir(&module.join("src")).iter().all(|(set, is_dir)| {
-        *is_dir && list_dir(set).iter().all(|(dir, d)| *d && folder_role(dir) != FolderRole::Plain && folder_role(dir) != FolderRole::Module)
+/// Le dossier ne contient que des racines reconnues (comme `src` d'un
+/// module Maven) : il peut disparaître de la vue Projet sans rien cacher.
+fn only_roots(dir: &Path, level: u32) -> bool {
+    list_dir(dir).iter().all(|(d, is_dir)| {
+        *is_dir
+            && match folder_role(d) {
+                FolderRole::Module => false,
+                FolderRole::Plain => level < 3 && only_roots(d, level + 1),
+                _ => true,
+            }
     })
 }
 
@@ -375,7 +475,7 @@ fn folder_name(p: &Path) -> String {
 /// Les fichiers cachés (`.gitignore`, `.github`…) restent visibles : on les
 /// crée et on les modifie dans l'IDE.
 fn is_ignored(name: &str) -> bool {
-    IGNORED.contains(&name)
+    IGNORED.contains(&name) || LAYOUT.read().unwrap_or_else(|e| e.into_inner()).exclude.iter().any(|p| segment_matches(p, name))
 }
 
 /// Entrées d'un dossier (chemin, est un dossier), triées.
@@ -791,6 +891,38 @@ mod tests {
         assert_eq!(t.rows().len(), 2);
     }
 
+    /// Organisation du Mod Java (manifeste) le temps d'un test ; les tests
+    /// qui en dépendent passent l'un après l'autre.
+    pub(crate) fn java_layout() -> impl Drop {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_project_layout(ProjectLayout::default());
+            }
+        }
+        let g = Guard(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        let langs = "{java,kotlin,groovy,scala}";
+        set_project_layout(ProjectLayout {
+            module_markers: vec!["pom.xml".into(), "build.gradle".into(), "build.gradle.kts".into()],
+            source_roots: vec![format!("src/*/{langs}")],
+            test_roots: vec![format!("src/{{test,*Test,androidTest}}/{langs}")],
+            resource_roots: vec!["src/*/resources".into()],
+            test_resource_roots: vec!["src/{test,*Test,androidTest}/resources".into()],
+            exclude: vec![".gradle".into(), ".kotlin".into()],
+        });
+        g
+    }
+
+    #[test]
+    fn layout_patterns_match_folder_tails() {
+        assert!(segment_matches("{java,kotlin}", "kotlin"));
+        assert!(segment_matches("*Test", "integrationTest"));
+        assert!(!segment_matches("{java,kotlin}", "scala"));
+        assert!(tail_matches("src/*/java", Path::new("/p/app/src/main/java")));
+        assert!(!tail_matches("src/*/java", Path::new("/p/app/lib/main/java")));
+    }
+
     #[test]
     fn project_view_shows_packages_not_folders() {
         let d = TempDir::new();
@@ -808,16 +940,17 @@ mod tests {
         fs::write(m.join("src/main/kotlin/com/example/Util.kt"), "").unwrap();
         fs::write(m.join("src/main/resources/app.properties"), "").unwrap();
         fs::write(m.join("src/test/java/com/example/CommonTest.java"), "").unwrap();
+        let _layout = java_layout();
         let mut t = FileTree::new(m);
         t.set_project_view(true);
         let names = |t: &FileTree| t.rows().into_iter().map(|r| format!("{}{}", "  ".repeat(r.depth as usize), r.name)).collect::<Vec<_>>();
-        assert_eq!(names(&t), ["Paquets sources", "Paquets sources Kotlin", "Paquets de test", "Ressources", "pom.xml"]);
+        assert_eq!(names(&t), ["Paquets sources Java", "Paquets sources Kotlin", "Paquets de test", "Ressources", "pom.xml"]);
         t.toggle(&m.join("src/main/java"));
         t.reveal(&m.join("src/main/java/com/example/Common.java"));
         assert_eq!(
             names(&t),
             [
-                "Paquets sources",
+                "Paquets sources Java",
                 "  com.acme",
                 "  com.acme.banque",
                 "  com.example",
@@ -865,6 +998,7 @@ mod tests {
         let a = sample();
         let b = TempDir::new();
         fs::write(b.0.join("pom.xml"), "<project/>").unwrap();
+        let _layout = java_layout();
         let ws_file = a.0.join("equipe.europa-workspace");
         let spec = WorkspaceSpec { file: Some(ws_file.clone()), folders: vec![canonical(&a.0), canonical(&b.0)] };
         spec.save().unwrap();

@@ -29,9 +29,7 @@ mod editors;
 mod errors;
 mod files;
 mod graph_editor;
-mod generate;
-mod jdk;
-mod jvm;
+mod hover;
 mod language;
 pub mod look;
 mod mod_views;
@@ -41,7 +39,7 @@ mod run_targets;
 mod sidebar;
 mod structure;
 mod terminal;
-mod templates;
+mod prompts;
 mod welcome;
 mod workspaces;
 
@@ -60,7 +58,6 @@ use crate::workspace::{FileTree, WorkspaceSpec};
 pub use editors::Editors;
 pub use panel::Panel;
 pub use code_editor::EditCommand;
-pub use files::FileTemplate;
 pub use sidebar::{Sidebar, View};
 
 /// Charge l'apparence d'EuropaIDE : ui/europaide.nuis (embarqué), le thème
@@ -107,7 +104,8 @@ pub struct Workbench {
     /// Terminal intégré, créé au premier affichage de sa page.
     terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
-    mod_commands: RefCell<Vec<(String, String, String, Option<(String, String)>)>>,
+    /// Commandes des Mods installées : id, titre, catégorie, raccourci, dans le menu.
+    mod_commands: RefCell<Vec<(String, String, String, Option<(String, String)>, bool)>>,
     /// Interface déclarative des Mods : menus (évènement `menus`), contexte
     /// du Core, registre des commandes, barre d'outils des Mods.
     ui_menus: RefCell<Value>,
@@ -132,9 +130,14 @@ pub struct Workbench {
     lang: RefCell<language::LanguageState>,
     /// Envoi différé du texte modifié aux serveurs de langage.
     sync_timer: Timer,
-    /// Contenu initial des nouveaux fichiers, par extension (voir
-    /// [`Workbench::register_file_template`]).
-    file_templates: RefCell<HashMap<String, FileTemplate>>,
+    /// Modèles des Mods (`contributes.fileTemplates`) : {mod, command, filePatterns}.
+    mod_templates: RefCell<Vec<Value>>,
+    /// Vues des Mods (évènement `views`) et vues ouvertes en onglet.
+    ui_views: RefCell<Vec<Value>>,
+    view_tabs: RefCell<HashMap<String, Rc<contributions::ViewTab>>>,
+    view_tab_paths: RefCell<HashMap<PathBuf, String>>,
+    /// Motifs des fichiers dont un Mod suit les déplacements (renameParticipants).
+    rename_patterns: RefCell<Vec<String>>,
     nav: RefCell<navigation::NavState>,
     debug: RefCell<debug::DebugState>,
     /// Raccourcis des actions, pour les touches gardées par l'éditeur.
@@ -241,7 +244,11 @@ impl Workbench {
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
             sync_timer: Timer::with_interval(language::SYNC_DELAY_MS),
-            file_templates: RefCell::new(HashMap::new()),
+            mod_templates: RefCell::new(Vec::new()),
+            ui_views: RefCell::new(Vec::new()),
+            view_tabs: RefCell::new(HashMap::new()),
+            view_tab_paths: RefCell::new(HashMap::new()),
+            rename_patterns: RefCell::new(Vec::new()),
             nav: RefCell::new(navigation::NavState::default()),
             debug: RefCell::new(debug::DebugState::default()),
             shortcuts: RefCell::new(Vec::new()),
@@ -271,10 +278,9 @@ impl Workbench {
             }
         });
         wb.wire_files();
-        wb.register_language_templates();
         wb.install_actions();
         wb.wire_navigation();
-        wb.wire_generate();
+        wb.wire_hover();
         wb.wire_assistant();
         let me = Rc::downgrade(&wb);
         wb.sidebar.toggle_requested.connect(move |_| {
@@ -442,6 +448,22 @@ impl Workbench {
             "documentTypes" => self.on_document_types(e),
             "menus" => self.on_menus(e),
             "customEditors" => self.on_custom_editors(e),
+            "fileTemplates" => self.on_file_templates(e),
+            "projectLayout" => self.on_project_layout(e),
+            "prompt" => {
+                if let Some(me) = self.self_weak().upgrade() {
+                    me.on_prompt(e);
+                }
+            }
+            "promptClosed" => self.on_prompt_closed(e),
+            "viewOpen" => self.on_view_open(e),
+            "openFolder" => {
+                let path = PathBuf::from(text("path"));
+                let file = Some(PathBuf::from(text("file"))).filter(|f| !f.as_os_str().is_empty());
+                if let (true, Some(me)) = (path.is_dir(), self.self_weak().upgrade()) {
+                    me.open_folder_and_file(&path, file.as_deref());
+                }
+            }
             "editorUpdate" => self.on_editor_update(e),
             "views" => self.on_views(e),
             "viewSet" => self.on_view_set(e),
@@ -500,20 +522,22 @@ impl Workbench {
 
     /// Menu « Outils » : commandes contribuées par les Mods, par catégorie.
     fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
-        let mut cmds: Vec<(String, String, String, Option<(String, String)>)> = Vec::new();
+        let mut cmds: Vec<(String, String, String, Option<(String, String)>, bool)> = Vec::new();
         for m in mods {
             if matches!(m.get("state").and_then(Value::as_str), Some("disabled" | "incompatible")) {
                 continue;
             }
             for c in m.pointer("/contributes/commands").and_then(Value::as_array).into_iter().flatten() {
                 let id = c.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                if id.is_empty() || c.get("menu").and_then(Value::as_bool) == Some(false) {
+                let in_menu = c.get("menu").and_then(Value::as_bool) != Some(false);
+                // Ctrl+Espace reste à l'éditeur, qui le passe aux Mods (run_editor_key).
+                let shortcut = self.mod_shortcut(&id).filter(|(k, _)| !contributions::EDITOR_KEYS.contains(&k.as_str()));
+                if id.is_empty() || (!in_menu && shortcut.is_none()) {
                     continue;
                 }
                 let title = c.get("title").and_then(Value::as_str).unwrap_or(&id).to_string();
                 let category = c.get("category").and_then(Value::as_str).unwrap_or("Mods").to_string();
-                let shortcut = self.mod_shortcut(&id);
-                cmds.push((id, title, category, shortcut));
+                cmds.push((id, title, category, shortcut, in_menu));
             }
         }
         // Tâches nommées des Mods (gestionnaire de tâches du Core).
@@ -523,7 +547,7 @@ impl Workbench {
                 continue;
             }
             let label = t.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).unwrap_or(name);
-            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string(), None));
+            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string(), None, true));
         }
         if *self.mod_commands.borrow() == cmds {
             return;
@@ -533,7 +557,7 @@ impl Workbench {
         self.shortcuts.borrow_mut().retain(|(_, id)| !id.starts_with("mod."));
         self.palette_titles.borrow_mut().retain(|(id, _, _)| !id.starts_with("mod."));
         let mut categories: Vec<(String, Menu)> = Vec::new();
-        for (id, title, category, shortcut) in &cmds {
+        for (id, title, category, shortcut, in_menu) in &cmds {
             let me = Rc::downgrade(self);
             let cmd = id.clone();
             // Un raccourci déjà pris par l'IDE ou un autre Mod reste à son premier détenteur.
@@ -554,13 +578,16 @@ impl Workbench {
                 if !when.is_empty() && !crate::mods::when(&when, &w.context_for(None, None, None)) {
                     return;
                 }
-                w.run_mod_command(&cmd, json!([]), |w, r| {
+                w.run_mod_command(&cmd, w.editor_args(), |w, r| {
                     if let Err(e) = r {
                         w.status.set_message(&e);
                         w.panel.log(&e);
                     }
                 });
             });
+            // Une commande hors menu mais avec un raccourci y figure quand
+            // même : un raccourci n'est actif que dans un menu.
+            let _ = in_menu;
             match categories.iter_mut().find(|(c, _)| c == category) {
                 Some((_, m)) => *m = m.clone().action(&a),
                 None => categories.push((category.clone(), Menu::new(category).action(&a))),
@@ -816,18 +843,6 @@ impl Workbench {
             }
         });
         let w2 = weak.clone();
-        let new_project = self.action("project.new", "Nouveau projet Java ou Kotlin…", None, move |_| {
-            if let Some(me) = w2() {
-                me.show_new_project();
-            }
-        });
-        let w2 = weak.clone();
-        let project_jdk = self.action("project.jdk", "JDK du projet…", None, move |_| {
-            if let Some(me) = w2() {
-                me.show_jdk_page();
-            }
-        });
-        let w2 = weak.clone();
         let new_folder = self.action("file.new_folder", "Nouveau dossier…", None, move |w| {
             if let Some(me) = w2() {
                 me.prompt_new_folder(&w.new_item_dir());
@@ -963,12 +978,6 @@ impl Workbench {
         });
         let quick_fix = self.action("nav.quick_fix", "Actions rapides et correctifs", Some("Primary+."), |w| w.quick_fix());
         let organize = self.action("nav.organize_imports", "Organiser les imports", Some("Shift+Alt+O"), |w| w.organize_imports());
-        let generate = self.action("code.generate", "Générer… (Ctrl+Espace dans l'éditeur)", None, |w| {
-            if let Some(p) = w.editors.current_path() {
-                w.generate_menu(&p);
-            }
-        });
-        let test = self.action("nav.test", "Aller au test ou le créer", Some("Primary+Shift+T"), |w| w.go_to_test());
 
         // Construire, exécuter, déboguer : débogueurs déclarés par les Mods.
         let build = self.action("run.build", "Construire", Some("Primary+Shift+B"), |w| w.run_build()).with_icon(StandardIcon::Build);
@@ -1010,8 +1019,6 @@ impl Workbench {
             Menu::new("Fichier")
                 .action(&new_file)
                 .action(&new_folder)
-                .action(&new_project)
-                .action(&project_jdk)
                 .separator()
                 .action(&open_file)
                 .action(&open_folder)
@@ -1044,7 +1051,6 @@ impl Workbench {
                 .action(&format)
                 .action(&organize)
                 .action(&quick_fix)
-                .action(&generate)
                 .action(&rename_symbol)
                 .separator()
                 .action(&find),
@@ -1065,7 +1071,7 @@ impl Workbench {
                 .submenu(theme_menu)
                 .separator()
                 .action(&refresh),
-            Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
+            Menu::new("Aller").action(&definition).action(&references).action(&symbols).separator().action(&hover),
             Menu::new("Exécuter")
                 .action(&start)
                 .action(&start_nodebug)

@@ -37,6 +37,9 @@ const CARET_BLINK_MS: u64 = 530;
 const FALLBACK: CanvasMetrics = CanvasMetrics { char_width: 8.4, line_height: 20.0, ascent: 15.0 };
 
 /// Raccourcis avec Ctrl/⌘ que l'éditeur garde pour lui.
+/// Reconnaît une ligne qui déclare un point d'entrée (icône ▶).
+pub type RunMarker = Rc<dyn Fn(&str) -> bool>;
+
 const CAPTURED: &[&str] = &[
     "Primary+A", "Primary+C", "Primary+X", "Primary+V", "Primary+Z", "Primary+Shift+Z", "Primary+Y",
     "Primary+Left", "Primary+Right", "Primary+Shift+Left", "Primary+Shift+Right", "Primary+Up", "Primary+Down",
@@ -329,7 +332,7 @@ struct State {
     breakpoints: Vec<usize>,
     exec_line: Option<usize>,
     /// Reconnaît les lignes lançables (`main`) : icône ▶ dans la gouttière.
-    run_marker: Option<fn(&str) -> bool>,
+    run_marker: Option<RunMarker>,
     hover: Option<Hover>,
     /// Position du pointeur au-dessus du texte (survol en attente).
     hover_probe: Option<Pos>,
@@ -508,7 +511,7 @@ impl State {
     }
 
     fn is_run_line(&self, line: usize) -> bool {
-        line < self.buf.line_count() && self.run_marker.is_some_and(|f| f(self.buf.line(line)))
+        line < self.buf.line_count() && self.run_marker.as_ref().is_some_and(|f| f(self.buf.line(line)))
     }
 
     fn text_x(&self) -> f32 {
@@ -1560,7 +1563,7 @@ impl CodeEditor {
     }
 
     /// Reconnaissance des lignes lançables (icône ▶ dans la gouttière).
-    pub fn set_run_marker(&self, marker: Option<fn(&str) -> bool>) {
+    pub fn set_run_marker(&self, marker: Option<RunMarker>) {
         self.st.borrow_mut().run_marker = marker;
         self.redraw();
     }
