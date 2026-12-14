@@ -198,6 +198,22 @@ public:
     void on_will_save(WillSaveHandler handler);
     void register_save_participant(std::vector<std::string> languages, std::vector<std::string> patterns = {});
 
+    // ── Mod API 1.6 : questions a l'utilisateur, vues en onglet ──
+    // Sans bloquer : `then(reponse)` est appele sur le fil de travail, avec
+    // null si l'utilisateur a annule (ou si l'hote ne sait pas poser la question).
+    // Choix : {title, placeholder, items: [chaine | {label, description,
+    // detail, picked}], canPickMany} -> {index} ou {indices}.
+    void show_quick_pick(Json params, std::function<void(const Json& result)> then);
+    // Saisie : {title, prompt, value, placeholder} -> {value}.
+    void show_input_box(Json params, std::function<void(const Json& result)> then);
+    // Dossier ou fichier : {title, folders, defaultPath} -> {path}.
+    void show_open_dialog(Json params, std::function<void(const Json& result)> then);
+    // Ouvre (ou montre) une vue declaree du Mod ; location « editor » : onglet.
+    void open_view(std::string_view view, std::string_view title = {});
+    // Participant au renommage (contributes.renameParticipants) : `handler`
+    // recoit [{oldPath, newPath}] et renvoie un WorkspaceEdit (ou null).
+    void on_will_rename(std::function<Json(const Json& files)> handler);
+
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);
 

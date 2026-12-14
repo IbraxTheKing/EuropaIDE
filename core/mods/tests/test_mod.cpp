@@ -55,6 +55,10 @@ int main() {
             p.notify("events/publish", {{"event", arg(0)}, {"data", arg(1)}});
             return respond(eu::Json::object());
         }
+        if (cmd == "viewopen") {
+            p.notify("view/open", {{"view", arg(0)}});
+            return respond(eu::Json::object());
+        }
         if (cmd == "viewset") {
             p.notify("view/set", {{"view", arg(0)}, {"values", arg(1)}});
             return respond(eu::Json::object());
@@ -125,6 +129,12 @@ int main() {
     p.on_notification("editor/close", [&](const eu::Json& params) {
         editor_texts.erase(params.value("session", std::string()));
         p.notify("output/append", {{"text", "editeur ferme " + params.value("session", std::string())}});
+    });
+    // Participant au renommage : renomme « ancien » en « nouveau » dans le fichier deplace.
+    p.on_request("files/willRename", [&](const eu::Json& params) -> eu::rpc::Result {
+        const auto& f = params["files"][0];
+        return eu::Json{{"changes", {{"file://" + f.value("oldPath", std::string()),
+                                       eu::Json::array({{{"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 0}}}}}, {"newText", "// renomme\n"}}})}}}};
     });
     p.on_request("shutdown", [](const eu::Json&) -> eu::rpc::Result { return nullptr; });
     p.on_notification("exit", [](const eu::Json&) { std::exit(0); });

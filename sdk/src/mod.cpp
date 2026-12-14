@@ -509,6 +509,39 @@ void Mod::apply_edit(Json workspace_edit, std::string_view label) {
     request("documents/applyEdit", Json{{"edit", std::move(workspace_edit)}, {"label", label}});
 }
 
+namespace {
+// Requete a l'hote sur un fil a soi, reponse postee sur le fil de travail.
+void ask_host(Mod& mod, const std::shared_ptr<rpc::Peer>& peer, std::string method, Json params, std::function<void(const Json&)> then) {
+    std::thread([&mod, peer, method = std::move(method), params = std::move(params), then = std::move(then)]() mutable {
+        auto r = peer->call(method, std::move(params));
+        Json result = r ? *r : Json();
+        mod.post([then = std::move(then), result = std::move(result)] { then(result); });
+    }).detach();
+}
+}  // namespace
+
+void Mod::show_quick_pick(Json params, std::function<void(const Json&)> then) {
+    ask_host(*this, impl_->peer, "window/showQuickPick", std::move(params), std::move(then));
+}
+
+void Mod::show_input_box(Json params, std::function<void(const Json&)> then) {
+    ask_host(*this, impl_->peer, "window/showInputBox", std::move(params), std::move(then));
+}
+
+void Mod::show_open_dialog(Json params, std::function<void(const Json&)> then) {
+    ask_host(*this, impl_->peer, "window/showOpenDialog", std::move(params), std::move(then));
+}
+
+void Mod::open_view(std::string_view view, std::string_view title) {
+    Json p{{"view", view}};
+    if (!title.empty()) p["title"] = title;
+    impl_->peer->notify("view/open", std::move(p));
+}
+
+void Mod::on_will_rename(std::function<Json(const Json&)> handler) {
+    on_request("files/willRename", [handler = std::move(handler)](const Json& params) { return handler(params.value("files", Json::array())); });
+}
+
 void Mod::on_will_save(WillSaveHandler handler) { impl_->will_save = std::move(handler); }
 
 void Mod::register_save_participant(std::vector<std::string> languages, std::vector<std::string> patterns) {
