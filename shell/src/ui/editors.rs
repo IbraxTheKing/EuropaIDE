@@ -442,6 +442,30 @@ impl Editors {
         })
     }
 
+    /// Onglet déjà ouvert pour `path` : le montre.
+    pub fn show_if_open(&self, path: &Path) -> bool {
+        match self.index_of(path) {
+            Some(i) => {
+                self.tabs.set_current_index(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ferme l'éditeur de texte de `path` s'il n'est pas modifié (le fichier
+    /// va s'ouvrir dans un éditeur spécialisé) ; true s'il a été fermé.
+    pub fn close_text_if_unmodified(&self, path: &Path) -> bool {
+        let i = self.docs.borrow().iter().position(|d| !d.modified && matches!(d.page, Page::Editor(..)) && d.path.as_deref() == Some(path));
+        match i {
+            Some(i) => {
+                self.force_close(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Ouvre un document dans une vue personnalisée (diagramme…).
     pub fn open_custom(self: &Rc<Self>, path: &Path, doc: Rc<dyn CustomDoc>, icon: StandardIcon) {
         if let Some(i) = self.index_of(path) {

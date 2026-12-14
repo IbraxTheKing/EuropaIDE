@@ -33,6 +33,7 @@
 #include "europa/process/process.hpp"
 #include "java_setup.hpp"
 #include "uml.hpp"
+#include "uml_editor.hpp"
 
 namespace fs = std::filesystem;
 using eu::Json;
@@ -1328,5 +1329,24 @@ int main(int argc, char** argv) {
     mod.command("uml.extract", [&](const Json& args) { return java.uml_extract(args); });
     mod.command("uml.generate", [&](const Json& args) { return java.uml_generate(args); });
     mod.command("uml.export", [&](const Json& args) { return java.uml_export(args); });
+
+    // Editeur de diagrammes (Mod API 1.5) : l'interface dessine le graphe,
+    // le sens UML reste ici.
+    uml::Editor diagrams;
+    diagrams.extract = [&](const Json& model, const std::string& path) {
+        return java.uml_extract(Json::array({Json{{"model", model}, {"file", path}}}));
+    };
+    diagrams.generate = [&](const Json& model, const std::string& path) {
+        return java.uml_generate(Json::array({Json{{"model", model}, {"file", path}}}));
+    };
+    diagrams.export_plantuml = [&](const Json& model, const std::string& path) {
+        return java.uml_export(Json::array({Json{{"model", model}, {"file", path}}}));
+    };
+    mod.on_request("editor/open", [&](const Json& p) {
+        return diagrams.open(p.value("session", std::string()), p.value("path", std::string()), p.value("text", std::string()));
+    });
+    mod.on_request("editor/edit", [&](const Json& p) { return diagrams.edit(p.value("session", std::string()), p.value("edit", Json::object())); });
+    mod.on_request("editor/save", [&](const Json& p) { return diagrams.save(p.value("session", std::string())); });
+    mod.on_notification("editor/close", [&](const Json& p) { diagrams.close(p.value("session", std::string())); });
     return mod.run();
 }

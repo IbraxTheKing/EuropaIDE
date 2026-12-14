@@ -31,10 +31,10 @@
         --terminal-ansi-8: #6f737a; --terminal-ansi-9: #ff7b85; --terminal-ansi-10: #8fcf94; --terminal-ansi-11: #f2cd76;
         --terminal-ansi-12: #7aa7ff; --terminal-ansi-13: #dca0d3; --terminal-ansi-14: #5bd0dc; --terminal-ansi-15: #ffffff;
     }
-    Canvas.uml {
-        --uml-background: #1e1f22; --uml-grid: rgba(255, 255, 255, 10); --uml-box: #2b2d30;
-        --uml-header: #2e3a4f; --uml-border: #4e5157; --uml-text: #bcbec4;
-        --uml-dim: #868a91; --uml-line: #868a91; --uml-shadow: rgba(0, 0, 0, 90);
+    Canvas.graph {
+        --graph-background: #1e1f22; --graph-grid: rgba(255, 255, 255, 10); --graph-box: #2b2d30;
+        --graph-header: #2e3a4f; --graph-border: #4e5157; --graph-text: #bcbec4;
+        --graph-dim: #868a91; --graph-line: #868a91; --graph-shadow: rgba(0, 0, 0, 90);
     }
 }
 
@@ -65,9 +65,9 @@
         --terminal-ansi-8: #5a5d63; --terminal-ansi-9: #f07783; --terminal-ansi-10: #3da35a; --terminal-ansi-11: #d99a1e;
         --terminal-ansi-12: #588cf5; --terminal-ansi-13: #a33bb0; --terminal-ansi-14: #1b8a9e; --terminal-ansi-15: #aeb3c2;
     }
-    Canvas.uml {
-        --uml-background: #ffffff; --uml-grid: rgba(0, 0, 0, 10); --uml-box: #ffffff;
-        --uml-header: #edf3ff; --uml-border: #b8bcc6; --uml-text: #080808;
-        --uml-dim: #6c707e; --uml-line: #6c707e; --uml-shadow: rgba(0, 0, 0, 25);
+    Canvas.graph {
+        --graph-background: #ffffff; --graph-grid: rgba(0, 0, 0, 10); --graph-box: #ffffff;
+        --graph-header: #edf3ff; --graph-border: #b8bcc6; --graph-text: #080808;
+        --graph-dim: #6c707e; --graph-line: #6c707e; --graph-shadow: rgba(0, 0, 0, 25);
     }
 }

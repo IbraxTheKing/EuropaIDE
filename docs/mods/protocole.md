@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.4)
+# Protocole des Mods hors processus (Mod API 1.5)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -412,6 +412,82 @@ Un raccourci déjà pris par l'IDE ou par un Mod chargé avant est ignoré
 
 L'API C expose `europa_when_evaluate(clause, contexte)` (1, 0, ou -1 si
 illisible) : une seule implémentation des clauses, dans le Core.
+
+## Mod API 1.5 : éditeurs spécialisés
+
+Un Mod peut ouvrir certains fichiers dans un éditeur autre que l'éditeur de
+texte, sans écrire de code d'interface : l'interface dessine, le Mod donne le
+sens. `host.capabilities` contient `editors`.
+
+### Déclaration
+
+`contributes.customEditors[]` : `{id, title, kind, filePatterns, priority,
+markup, style}`. `id` est dans l'espace de noms du Mod ; `filePatterns`
+(obligatoire) : motifs de noms (`*.uml.json`) ou de chemins
+(`*/diagrams/*.json`) ; `priority` : `default` (le fichier s'ouvre dans cet
+éditeur) ou `option` (l'éditeur de texte reste le choix par défaut).
+`kind` :
+
+- `graph` : éditeur de graphes générique de l'interface (nœuds à en-tête et
+  compartiments, liens stylés, outils, glisser, relier, renommer,
+  supprimer). Aucun sens n'y est codé : UML, schémas, automates… sont des
+  Mods.
+- `view` : vue `.nuiv`/`.nuis` du Mod (`markup`, `style`, vérifiés comme les
+  vues de la Mod API 1.4), mise à jour par `editor/update` (`values`, comme
+  `view/set`) et dont les actions arrivent par `editor/edit`.
+
+L'interface reçoit `customEditors` (éditeurs vérifiés, avec `mod`, `kind`,
+`priority`, `markupPath`).
+
+### Sessions
+
+Chaque fichier ouvert est une session (`session`, chaîne opaque).
+
+| Message (hôte → Mod) | Type | Paramètres | Réponse |
+|---|---|---|---|
+| `editor/open` | requête | `{session, editor, path, text}` (le Core lit le fichier) | état |
+| `editor/edit` | requête | `{session, edit}` | état |
+| `editor/save` | requête | `{session, path}` | `{text}` : l'interface l'écrit |
+| `editor/close` | notification | `{session}` | — |
+
+État : `{document, modified, message, select}`. Le Mod peut aussi pousser
+un état par la notification `editor/update` `{session, ...état}` (seulement
+pour ses sessions ; l'interface reçoit `editorUpdate`). Un Mod désactivé
+ferme ses sessions (`editorUpdate` avec `closed: true` et `error`).
+
+### Document de graphe (`kind: graph`)
+
+```json
+{
+  "nodes": [{"id": "a", "x": 40, "y": 40,
+             "header": [{"text": "Compte", "bold": true, "italic": true}],
+             "sections": [[{"id": "attr:0", "text": "- solde : double", "underline": false,
+                            "edit": {"title": "Modifier", "text": "- solde : double"}}]],
+             "file": "src/Compte.java", "edit": {"title": "Renommer", "text": "Compte"}}],
+  "edges": [{"id": "r0", "from": "b", "to": "a", "line": "solid", "start": "diamond",
+             "end": "none", "label": "comptes 0..*", "edit": {"title": "Relation"}}],
+  "tools": [{"id": "addClass", "title": "Classe", "icon": "add", "accent": false,
+             "tooltip": "…", "needsSelection": false, "prompt": {"title": "Nouvelle classe"}}],
+  "edgeKinds": [{"id": "association", "title": "Association"}],
+  "create": {"title": "Nouveau nœud"},
+  "empty": "Texte affiché quand le graphe est vide."
+}
+```
+
+`line` : `solid` ou `dashed` ; `start`/`end` : `none`, `arrow`, `triangle`,
+`triangle-filled`, `diamond`, `diamond-filled`. Un élément sans `edit` ne se
+modifie pas. Couleurs : propriétés `--graph-*` du thème (`.nuis`).
+
+Gestes envoyés dans `edit` : `{kind: "move", node, x, y}`, `{kind: "tool",
+tool, selection, at, value}` (`value` : saisie du `prompt`), `{kind:
+"connect", from, to, edgeKind}`, `{kind: "delete", node | node+item |
+edge}`, `{kind: "edit", node, item?, value}` ou `{kind: "edit", edge,
+value}`, `{kind: "create", at, value}` (double-clic sur le fond). Le Mod
+renvoie le nouveau document : l'interface ne modifie jamais le modèle
+elle-même.
+
+Exemple : l'éditeur UML du Mod Java (`mods/java/src/uml_editor.cpp`,
+`docs/mods/uml.md`).
 
 ## Débogage
 

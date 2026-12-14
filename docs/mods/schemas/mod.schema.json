@@ -580,37 +580,55 @@
             }
           }
         },
-        "diagrams": {
+        "customEditors": {
           "type": "array",
-          "description": "Diagrammes ouverts par l'éditeur de diagrammes de l'interface (fichiers *.uml.json…).",
+          "description": "Éditeurs spécialisés (Mod API 1.5) : l'interface ouvre les fichiers correspondants dans un éditeur dessiné par elle (graph : nœuds, compartiments, liens) ou décrit en .nuiv (view) ; le sens du document reste dans le Mod (editor/open, editor/edit, editor/save, editor/close, editor/update).",
           "items": {
             "type": "object",
             "required": [
               "id",
-              "filePattern"
+              "filePatterns"
             ],
             "additionalProperties": false,
             "properties": {
               "id": {
-                "type": "string"
+                "type": "string",
+                "description": "Identifiant, dans l'espace de noms du Mod."
               },
               "title": {
                 "type": "string"
               },
-              "filePattern": {
-                "type": "string",
-                "description": "Motif du nom de fichier, ex. *.uml.json."
+              "kind": {
+                "enum": [
+                  "graph",
+                  "view"
+                ],
+                "default": "graph",
+                "description": "graph : éditeur de graphes générique de l'interface ; view : vue .nuiv du Mod."
               },
-              "extractCommand": {
-                "type": "string",
-                "description": "Commande qui relit le modèle depuis le code : args [{file, dir}] → {model}."
+              "filePatterns": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "description": "Motifs de noms de fichiers, ex. *.uml.json."
               },
-              "generateCommand": {
-                "type": "string",
-                "description": "Commande qui génère le code depuis le modèle : args [{file, model}] → {created, updated, skipped}."
+              "priority": {
+                "enum": [
+                  "default",
+                  "option"
+                ],
+                "default": "default",
+                "description": "default : ouvre ces fichiers dans cet éditeur ; option : l'éditeur de texte reste le choix par défaut."
               },
-              "exportCommand": {
-                "type": "string"
+              "markup": {
+                "type": "string",
+                "description": "kind view : fichier .nuiv du Mod."
+              },
+              "style": {
+                "type": "string",
+                "description": "kind view : feuille .nuis du Mod."
               }
             }
           }

@@ -2,7 +2,10 @@
 
 Les diagrammes de classes sont des fichiers `*.uml.json`, rangés par défaut
 dans `.europaide/diagrams/` de l'espace de travail. EuropaIDE les ouvre dans
-un éditeur de diagrammes (et non en texte).
+l'éditeur de graphes générique de l'interface (et non en texte) : le Mod
+Java les déclare dans `contributes.customEditors` (Mod API 1.5) et garde
+tout le sens UML (`mods/java/src/uml_editor.cpp`) ; l'interface ne fait que
+dessiner le graphe et renvoyer les gestes.
 
 ## Format
 

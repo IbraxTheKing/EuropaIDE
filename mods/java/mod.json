@@ -8,7 +8,7 @@
   "category": "language",
   "publisher": "europaide",
   "license": "MIT",
-  "engines": { "core": "*", "modApi": "^1.0" },
+  "engines": { "core": "*", "modApi": "^1.5" },
   "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
   "dependencies": {
     "components": {
@@ -87,8 +87,8 @@
     "debuggers": [
       { "type": "java", "label": "Java (java-debug)", "languages": ["java"], "buildCommand": "java.build" }
     ],
-    "diagrams": [
-      { "id": "uml.class", "title": "Diagramme de classes UML", "filePattern": "*.uml.json", "extractCommand": "uml.extract", "generateCommand": "uml.generate", "exportCommand": "uml.export" }
+    "customEditors": [
+      { "id": "uml.class", "title": "Diagramme de classes UML", "kind": "graph", "filePatterns": ["*.uml.json"], "priority": "default" }
     ],
     "settings": "resources/configuration/settings.schema.json"
   }

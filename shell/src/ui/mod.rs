@@ -21,12 +21,14 @@
 mod assistant;
 mod code_editor;
 mod contributions;
+mod custom_editors;
 mod debug;
 mod documents;
 mod drops;
 mod editors;
 mod errors;
 mod files;
+mod graph_editor;
 mod generate;
 mod jdk;
 mod jvm;
@@ -40,7 +42,6 @@ mod sidebar;
 mod structure;
 mod terminal;
 mod templates;
-mod uml;
 mod welcome;
 mod workspaces;
 
@@ -120,6 +121,9 @@ pub struct Workbench {
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
     task_definitions: RefCell<Vec<Value>>,
+    /// Éditeurs spécialisés des Mods et sessions ouvertes.
+    custom_editors: RefCell<Vec<Value>>,
+    sessions: RefCell<Vec<custom_editors::Session>>,
     /// Participants des Mods à l'enregistrement, et documents en attente d'eux.
     save_participants: RefCell<Vec<Value>>,
     saving: RefCell<std::collections::HashSet<PathBuf>>,
@@ -229,6 +233,8 @@ impl Workbench {
             palette_titles: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
             task_definitions: RefCell::new(Vec::new()),
+            custom_editors: RefCell::new(Vec::new()),
+            sessions: RefCell::new(Vec::new()),
             save_participants: RefCell::new(Vec::new()),
             saving: RefCell::new(std::collections::HashSet::new()),
             next_request: Cell::new(1),
@@ -435,6 +441,8 @@ impl Workbench {
             "applyEdit" => self.on_apply_edit(e),
             "documentTypes" => self.on_document_types(e),
             "menus" => self.on_menus(e),
+            "customEditors" => self.on_custom_editors(e),
+            "editorUpdate" => self.on_editor_update(e),
             "views" => self.on_views(e),
             "viewSet" => self.on_view_set(e),
             "context" => self.on_context(e),
@@ -648,10 +656,13 @@ impl Workbench {
     }
 
     pub fn open(&self, path: &Path) {
-        if uml::is_diagram(path) && self.editors.editor_for(path).is_none() && self.open_diagram(path) {
-            self.sidebar.reveal(path);
-            self.refresh_status();
-            return;
+        let custom = self.custom_editor_for(path);
+        if let (Some(ed), Some(me)) = (custom, self.self_weak().upgrade()) {
+            if me.open_custom_editor(path, &ed) {
+                self.sidebar.reveal(path);
+                self.refresh_status();
+                return;
+            }
         }
         self.editors.open(path);
         self.sidebar.reveal(path);
@@ -752,77 +763,8 @@ impl Workbench {
         }
     }
 
-    /// Ouvre un diagramme UML dans son éditeur ; `false` si le fichier n'en
-    /// est pas un (il s'ouvre alors en texte).
-    fn open_diagram(&self, path: &Path) -> bool {
-        let view = match uml::DiagramView::open(path) {
-            Ok(v) => v,
-            Err(e) => {
-                self.panel.log(&format!("{} n'est pas un diagramme lisible ({e}) : ouverture en texte.", path.display()));
-                return false;
-            }
-        };
-        let editors = Rc::downgrade(&self.editors);
-        let p = path.to_path_buf();
-        view.modified_changed.connect(move |_| {
-            if let Some(ed) = editors.upgrade() {
-                ed.custom_changed(&p);
-            }
-        });
-        let root = self.sidebar.root();
-        view.open_source.connect({
-            let editors = Rc::downgrade(&self.editors);
-            move |rel| {
-                let f = root.join(rel);
-                if let (Some(ed), true) = (editors.upgrade(), f.is_file()) {
-                    ed.open(&f);
-                }
-            }
-        });
-        let weak_view = Rc::downgrade(&view);
-        let me = self.self_weak();
-        let file = path.to_path_buf();
-        view.command.connect(move |(cmd, model)| {
-            let Some(me) = me.upgrade() else { return };
-            let wv = weak_view.clone();
-            let label = cmd.clone();
-            me.status.set_message(&format!("{}…", uml_label(cmd)));
-            me.run_mod_command(cmd, json!([{"model": model, "file": file.to_string_lossy()}]), move |wb, r| match r {
-                Err(e) => wb.show_error(&format!("{} impossible", uml_label(&label)), &e),
-                Ok(v) => match label.as_str() {
-                    "uml.extract" => {
-                        if let (Some(view), Some(m)) = (wv.upgrade(), v.get("model")) {
-                            view.set_model(m.clone());
-                        }
-                        wb.status.set_message("Diagramme mis à jour depuis le code (Ctrl+S pour l'enregistrer).");
-                    }
-                    "uml.generate" => {
-                        let n = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-                        wb.sidebar.refresh_tree();
-                        wb.status.set_message(&format!("Code généré : {} fichier(s) créé(s), {} complété(s), {} ignoré(s).", n("created"), n("updated"), n("skipped")));
-                        if n("skipped") > 0 {
-                            wb.panel.show_output();
-                        }
-                    }
-                    _ => {
-                        wb.sidebar.refresh_tree();
-                        wb.status.set_message("Diagramme exporté en PlantUML.");
-                    }
-                },
-            });
-        });
-        self.editors.open_custom(path, view, StandardIcon::Dashboard);
-        true
-    }
 }
 
-fn uml_label(cmd: &str) -> &'static str {
-    match cmd {
-        "uml.extract" => "Relecture du code",
-        "uml.generate" => "Génération du code",
-        _ => "Export PlantUML",
-    }
-}
 
 impl Workbench {
 
