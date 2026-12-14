@@ -89,6 +89,7 @@
 #status-bar Label, #status-bar Icon, #status-bar Box { align: start center; }
 #status-bar Label { text-style: caption; }
 #mod-items { spacing: 4; }
+.mod-actions { spacing: 6; }
 .status-item { button-style: flat; compact: true; }
 
 // ── Commun ───────────────────────────────────────────────────────────────

@@ -32,6 +32,14 @@ int main() {
             }
         }).detach();
     };
+    // Service « <prefixe>.calcul » : add, qui (appelant), echec.
+    p.on_request("services/handle", [&](const eu::Json& params) -> eu::rpc::Result {
+        const auto method = params.value("method", std::string());
+        const eu::Json args = params.value("params", eu::Json::object());
+        if (method == "add") return args.value("a", 0) + args.value("b", 0);
+        if (method == "who") return eu::Json{{"caller", params.value("caller", std::string())}, {"service", params.value("service", std::string())}};
+        return std::unexpected(eu::rpc::ResponseError{-32601, "methode inconnue : " + method, nullptr});
+    });
     p.on_request_async("command/execute", [&](const eu::Json& params, eu::rpc::Responder respond) {
         const auto full = params.value("command", std::string());
         const auto cmd = full.substr(full.find('.') + 1);

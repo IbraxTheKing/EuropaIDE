@@ -106,3 +106,19 @@ TEST_CASE("JSON invalide et lot", "[rpc]") {
     a->receive(R"([{"jsonrpc":"2.0","method":"n"},{"jsonrpc":"2.0","method":"n"}])");
     CHECK(n == 2);
 }
+
+TEST_CASE("trace des messages envoyes et recus", "[rpc]") {
+    Pair p;
+    p.b->on_request("add", [](const Json& params) -> Result { return params[0].get<int>() + params[1].get<int>(); });
+    std::vector<std::pair<bool, std::string>> seen;
+    p.a->set_tap([&](bool out, std::string_view m) { seen.emplace_back(out, std::string(m)); });
+    p.a->request("add", Json::array({2, 3}), [](Result) {});
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0].first);
+    CHECK(Json::parse(seen[0].second)["method"] == "add");
+    CHECK_FALSE(seen[1].first);
+    CHECK(Json::parse(seen[1].second)["result"] == 5);
+    p.a->set_tap({});
+    p.a->notify("x", Json::object());
+    CHECK(seen.size() == 2);
+}

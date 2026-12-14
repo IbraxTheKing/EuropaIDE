@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.6)
+# Protocole des Mods hors processus (Mod API 1.7)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -561,6 +561,56 @@ réponse sur le fil de travail).
 
 `"mods.disabled": [ids]` dans les paramètres, ou `"<id du Mod>": {"enabled":
 false}` pour n'importe quel Mod : il n'est pas chargé.
+
+## Mod API 1.7 : services entre Mods, trace, Modèle
+
+`host.capabilities` contient `services` et `trace`.
+
+### Services
+
+Un Mod déclare les services qu'il offre au premier niveau du manifeste :
+`"services": {"java.project": "1.0.0"}`. Le nom doit être dans l'espace de
+noms du Mod (son identifiant ou le premier segment de ses commandes), sinon
+il est ignoré. Les autres Mods ne parlent jamais directement au fournisseur :
+tout passe par le Core.
+
+| Requête (Mod → hôte) | Paramètres | Réponse |
+|---|---|---|
+| `services/call` | `{service, method, params, version}` (`version` : plage semver, `*` par défaut) | résultat du fournisseur |
+| `services/list` | `{}` | `[{service, version, mod, state}]` |
+
+Le Core démarre le fournisseur si besoin et lui envoie la requête
+`services/handle {service, method, params, caller}`. L'appelant doit avoir
+la permission `mod.services` dont la portée `services` contient le service
+(motifs `java.*` acceptés) ; un Mod qui s'appelle lui-même n'en a pas
+besoin. Erreurs : `-32011` service indisponible (absent, désactivé, version
+non servie), `-32010` permission refusée, sinon l'erreur du fournisseur.
+
+SDK : `provide_service(nom, gestionnaire(method, params, caller))`,
+`call_service` (bloquant), `call_service_async` (réponse sur le fil de
+travail), `list_services`. Deux Mods qui s'appellent l'un l'autre en
+bloquant depuis leurs gestionnaires s'interbloquent : utiliser
+`call_service_async`.
+
+### Trace du protocole
+
+L'interface envoie `{"type": "setTrace", "mod": id ou "*", "on": bool}` ;
+chaque message JSON-RPC entre le Core et le Mod arrive alors en évènement
+`{"type": "trace", mod, direction: "out" (vers le Mod) | "in", message}`
+(16 000 caractères au plus, 2 000 messages en attente au plus). La variable
+d'environnement `EUROPA_MODS_TRACE` (`*` ou identifiants séparés par des
+virgules) l'active dès le démarrage. La page Mods de l'interface a un bouton
+« Tracer le protocole » ; la trace s'affiche dans le panneau Sortie.
+
+La description d'un Mod (évènement `mods`) donne aussi `pid`, `restarts`,
+`services`, `provides`, `dependencies`, `engines`, `trace` et `messages
+{sent, received}`.
+
+### Modèle de Mod
+
+`sdk/modele/` est un Mod complet et testé à copier pour en commencer un :
+commande, vue `.nuiv`/`.nuis`, paramètre, abonnement à un évènement du Core
+et service. Voir `sdk/modele/README.md`.
 
 ## Débogage
 

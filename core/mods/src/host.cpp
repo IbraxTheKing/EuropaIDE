@@ -1,6 +1,7 @@
 #include "europa/mods/host.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <tuple>
 #include <chrono>
 #include <condition_variable>
@@ -32,11 +33,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.6";
+constexpr std::string_view kModApi = "1.7";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui", "editors", "window"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui", "editors", "window", "services", "trace"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -67,8 +68,17 @@ struct Outgoing {
     std::function<void(rpc::Result)> on_result = {};
 };
 
+// Trace du protocole d'un Mod : compteurs toujours tenus, messages
+// transmis a l'interface quand `on` (setTrace).
+struct TraceState {
+    std::atomic<bool> on{false};
+    std::atomic<std::uint64_t> sent{0};
+    std::atomic<std::uint64_t> received{0};
+};
+
 struct ModRuntime {
     Manifest manifest;
+    std::shared_ptr<TraceState> trace = std::make_shared<TraceState>();
     State state = State::Inactive;
     std::string error;
     std::shared_ptr<rpc::ChildConnection> conn;
@@ -231,6 +241,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
 
     std::thread worker;
     std::mutex task_mutex;
+    // Messages traces en attente d'envoi a l'interface (setTrace).
+    std::mutex trace_mutex;
+    std::deque<Json> trace_queue;
+    std::uint64_t trace_dropped = 0;
     std::condition_variable task_cv;
     std::deque<std::function<void()>> tasks;
     bool quitting = false;
@@ -282,6 +296,17 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         j["permissions"] = std::move(perms);
         j["settings"] = Json{{"schema", m.manifest.settings_schema}, {"values", m.settings}};
         j["namespaces"] = m.manifest.namespaces;
+        j["provides"] = m.manifest.provides;
+        j["services"] = m.manifest.services;
+        Json deps = Json::array();
+        for (const auto& d : m.manifest.mod_dependencies) deps.push_back(Json{{"id", d.id}, {"version", d.range}, {"presence", d.presence}});
+        for (const auto& d : m.manifest.capability_dependencies) deps.push_back(Json{{"capability", d.id}, {"version", d.range}, {"presence", d.presence}});
+        j["dependencies"] = std::move(deps);
+        j["engines"] = Json{{"core", m.manifest.engine_core}, {"modApi", m.manifest.engine_mod_api}};
+        j["restarts"] = m.restarts;
+        if (m.conn) j["pid"] = m.conn->pid();
+        j["trace"] = m.trace->on.load();
+        j["messages"] = Json{{"sent", m.trace->sent.load()}, {"received", m.trace->received.load()}};
         return j;
     }
 
@@ -620,6 +645,137 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     std::string mod_id(std::size_t i) const {
         std::lock_guard lock(mutex);
         return mods[i].manifest.id;
+    }
+
+    // ── Trace du protocole (Mod API 1.7) ──
+
+    static constexpr std::size_t kTraceMax = 2000;     // messages en attente au plus
+    static constexpr std::size_t kTraceText = 16000;   // caracteres par message au plus
+
+    // Appele depuis les fils de lecture et d'ecriture : jamais sous `mutex`.
+    void push_trace(const std::string& mod, bool outgoing, std::string_view message) {
+        std::string text(message.substr(0, kTraceText));
+        if (message.size() > kTraceText) text += "…";
+        bool first = false;
+        {
+            std::lock_guard lock(trace_mutex);
+            first = trace_queue.empty();
+            if (trace_queue.size() >= kTraceMax) {
+                trace_queue.pop_front();
+                ++trace_dropped;
+            }
+            // « out » : du Core vers le Mod.
+            trace_queue.push_back(Json{{"type", "trace"}, {"mod", mod}, {"direction", outgoing ? "out" : "in"}, {"message", std::move(text)}});
+        }
+        if (first) {
+            std::weak_ptr<Impl> weak = weak_from_this();
+            schedule([weak] {
+                if (auto self = weak.lock()) self->flush_trace();
+            });
+        }
+    }
+
+    void flush_trace() {
+        std::deque<Json> out;
+        std::uint64_t dropped = 0;
+        {
+            std::lock_guard lock(trace_mutex);
+            out.swap(trace_queue);
+            std::swap(dropped, trace_dropped);
+        }
+        if (dropped) emit(Json{{"type", "trace"}, {"mod", ""}, {"direction", "info"}, {"message", std::to_string(dropped) + " message(s) non traces (trop rapides)"}});
+        for (auto& e : out) emit(std::move(e));
+    }
+
+    // Interface : {"type": "setTrace", "mod": id ou "*", "on": bool}.
+    void set_trace(const Json& msg) {
+        const std::string which = msg.value("mod", std::string("*"));
+        const bool on = msg.value("on", true);
+        {
+            std::lock_guard lock(mutex);
+            for (auto& m : mods) {
+                if (which == "*" || m.manifest.id == which) m.trace->on = on;
+            }
+        }
+        emit_list();
+    }
+
+    void install_tap(rpc::ChildConnection& c, std::size_t i, const std::string& id) {
+        std::shared_ptr<TraceState> ts;
+        {
+            std::lock_guard lock(mutex);
+            ts = mods[i].trace;
+        }
+        // EUROPA_MODS_TRACE=* ou liste d'identifiants separes par des virgules.
+        if (auto env = process::get_env("EUROPA_MODS_TRACE")) {
+            const std::string list = "," + *env + ",";
+            if (*env == "*" || list.find("," + id + ",") != std::string::npos) ts->on = true;
+        }
+        std::weak_ptr<Impl> weak = weak_from_this();
+        c.peer().set_tap([weak, ts, id](bool outgoing, std::string_view message) {
+            (outgoing ? ts->sent : ts->received)++;
+            if (!ts->on) return;
+            if (auto self = weak.lock()) self->push_trace(id, outgoing, message);
+        });
+    }
+
+    // ── Services entre Mods (Mod API 1.7) ──
+
+    // Mod qui offre `service` (dans son espace de noms) dans la plage `range`.
+    std::optional<std::size_t> service_provider_locked(const std::string& service, const std::string& range) const {
+        for (std::size_t i = 0; i < mods.size(); ++i) {
+            const auto& m = mods[i];
+            if (m.state == State::Incompatible || m.state == State::Disabled) continue;
+            auto it = m.manifest.services.find(service);
+            if (it == m.manifest.services.end() || !it->is_string() || !m.manifest.owns_name(service)) continue;
+            if (range.empty() || range == "*" || satisfies(it->get<std::string>(), range)) return i;
+        }
+        return std::nullopt;
+    }
+
+    // services/call {service, method, params, version} du Mod `caller`.
+    void call_service(std::size_t caller, const Json& params, rpc::Responder respond) {
+        const std::string service = params.value("service", std::string());
+        const std::string method = params.value("method", std::string());
+        const std::string range = params.value("version", std::string("*"));
+        std::optional<std::size_t> target;
+        std::string refused, caller_id;
+        int code = kCommandUnavailable;
+        {
+            std::lock_guard lock(mutex);
+            caller_id = mods[caller].manifest.id;
+            target = service_provider_locked(service, range);
+            if (service.empty() || method.empty()) {
+                refused = "service et method requis";
+                code = rpc::codes::InvalidParams;
+            } else if (!target) {
+                refused = "service indisponible : " + service + (range == "*" ? std::string() : " " + range);
+            } else if (*target != caller) {
+                const auto* perm = mods[caller].manifest.permission("mod.services");
+                if (!perm || !scope_allows(*perm, "services", service)) {
+                    refused = caller_id + " n'a pas la permission mod.services pour " + service;
+                    code = kPermissionDenied;
+                }
+            }
+        }
+        if (!refused.empty()) {
+            respond(std::unexpected(rpc::ResponseError{code, refused, nullptr}));
+            return;
+        }
+        Json p{{"service", service}, {"method", method}, {"params", params.value("params", Json())}, {"caller", caller_id}};
+        deliver(*target, Outgoing{"services/handle", std::move(p), true, nullptr, [respond](rpc::Result r) { respond(std::move(r)); }});
+    }
+
+    Json services_locked() const {
+        Json out = Json::array();
+        for (const auto& m : mods) {
+            if (m.state == State::Incompatible || m.state == State::Disabled) continue;
+            for (const auto& [name, version] : m.manifest.services.items()) {
+                if (!m.manifest.owns_name(name)) continue;
+                out.push_back(Json{{"service", name}, {"version", version}, {"mod", m.manifest.id}, {"state", to_string(m.state)}});
+            }
+        }
+        return out;
     }
 
     // ── Questions a l'utilisateur (Mod API 1.6) ──
@@ -1695,6 +1851,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         }
         std::shared_ptr<rpc::ChildConnection> c = std::move(*conn);
         install_handlers(*c, i, id);
+        install_tap(*c, i, id);
         {
             std::lock_guard lock(mutex);
             mods[i].conn = c;
@@ -1869,6 +2026,17 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     void install_api_handlers(rpc::ChildConnection& c, std::size_t i, const std::string& id) {
         std::weak_ptr<Impl> weak = weak_from_this();
         auto& peer = c.peer();
+        peer.on_request_async("services/call", [weak, i](const Json& params, rpc::Responder respond) {
+            auto self = weak.lock();
+            if (!self) return respond(rpc_error("hote arrete"));
+            self->schedule([self, i, params, respond] { self->call_service(i, params, respond); });
+        });
+        peer.on_request("services/list", [weak](const Json&) -> rpc::Result {
+            auto self = weak.lock();
+            if (!self) return Json::array();
+            std::lock_guard lock(self->mutex);
+            return self->services_locked();
+        });
         peer.on_request_async("commands/execute", [weak, i](const Json& params, rpc::Responder respond) {
             auto self = weak.lock();
             if (!self) return respond(rpc_error("hote arrete"));
@@ -2975,6 +3143,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             prompt_result(msg);
         } else if (type == "willRenameFiles") {
             will_rename(msg);
+        } else if (type == "setTrace") {
+            set_trace(msg);
         } else if (type == "viewAction") {
             const auto i = owner(view_owner, msg.value("view", std::string()));
             if (!i) return;

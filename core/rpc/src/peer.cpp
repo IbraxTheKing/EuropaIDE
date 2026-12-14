@@ -56,8 +56,19 @@ void Peer::on_other_notification(std::function<void(std::string_view, const Json
 
 bool Peer::send(const Json& message) {
     const std::string text = message.dump(-1, ' ', false, Json::error_handler_t::replace);
+    if (auto t = tap()) (*t)(true, text);
     std::lock_guard lock(write_mutex_);
     return writer_(text);
+}
+
+void Peer::set_tap(Tap t) {
+    std::lock_guard lock(mutex_);
+    tap_ = t ? std::make_shared<const Tap>(std::move(t)) : nullptr;
+}
+
+std::shared_ptr<const Peer::Tap> Peer::tap() const {
+    std::lock_guard lock(mutex_);
+    return tap_;
 }
 
 std::int64_t Peer::request(std::string_view method, Json params, ResponseCallback callback) {
@@ -134,6 +145,7 @@ void Peer::send_response(const Json& id, const Result& result) {
 }
 
 void Peer::receive(std::string_view message) {
+    if (auto t = tap()) (*t)(false, message);
     Json parsed = Json::parse(message, nullptr, false);
     if (parsed.is_discarded()) {
         send(Json{{"jsonrpc", "2.0"}, {"id", nullptr}, {"error", {{"code", codes::ParseError}, {"message", "JSON invalide"}}}});

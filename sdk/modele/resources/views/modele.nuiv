@@ -1,0 +1,9 @@
+<VBox id="modele">
+  <Label class="modele-titre" text="Modèle de Mod"/>
+  <Label class="modele-aide" text="Cette vue vient d'un fichier .nuiv livré par le Mod ; les boutons envoient view/action."/>
+  <HBox class="modele-boutons">
+    <Button action="bonjour">Dire bonjour</Button>
+    <Button action="compter">Compter</Button>
+  </HBox>
+  <Label id="etat" text=""/>
+</VBox>

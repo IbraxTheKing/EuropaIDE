@@ -68,6 +68,8 @@ struct Manifest {
     std::vector<Dependency> capability_dependencies;
     // Capacites fournies : { "language.java": "0.1.0" }.
     Json provides = Json::object();
+    // Services offerts aux autres Mods via le Core : { "java.project": "1.0.0" }.
+    Json services = Json::object();
     std::vector<Permission> permissions;
     // Schema JSON des parametres (contributes.settings : fichier relatif au
     // Mod, ou schema en ligne). Objet vide : pas de schema.
