@@ -24,6 +24,8 @@ enum Page {
     Editor(Rc<CodeEditor>, EditorPage),
     /// Autre vue d'un fichier (diagramme UML…).
     Custom(Rc<dyn CustomDoc>),
+    /// Page de l'IDE sans fichier (Paramètres…) : identifiant et contenu.
+    Tool(String, VBoxLayout),
 }
 
 /// Document affiché par une vue autre que l'éditeur de texte (diagramme
@@ -467,6 +469,25 @@ impl Editors {
         self.changed.emit(&());
     }
 
+    /// Affiche la page d'outil `id` (Paramètres…), créée au premier appel.
+    pub fn open_tool(&self, id: &str, title: &str, icon: StandardIcon, widget: &VBoxLayout) {
+        let i = self.docs.borrow().iter().position(|d| matches!(&d.page, Page::Tool(t, _) if t == id));
+        if let Some(i) = i {
+            self.tabs.set_current_index(i);
+            return;
+        }
+        let at = self.tabs.current_index().map(|i| i + 1).unwrap_or(self.tabs.count());
+        self.tabs.insert_tab(at, widget, TabItem { title: title.into(), icon: Some(icon), closable: true, ..Default::default() });
+        self.docs.borrow_mut().insert(at, Doc { page: Page::Tool(id.to_string(), widget.clone()), path: None, modified: false });
+        self.tabs.set_current_index(at);
+        self.changed.emit(&());
+    }
+
+    /// La page d'outil `id` est ouverte.
+    pub fn tool_open(&self, id: &str) -> bool {
+        self.docs.borrow().iter().any(|d| matches!(&d.page, Page::Tool(t, _) if t == id))
+    }
+
     /// Une vue personnalisée signale un changement de son état « modifié ».
     pub fn custom_changed(&self, path: &Path) {
         self.on_edited(path);
@@ -513,7 +534,7 @@ impl Editors {
         let i = self.tabs.current_index()?;
         match &self.docs.borrow().get(i)?.page {
             Page::Editor(e, _) => Some(e.clone()),
-            Page::Welcome(_) | Page::Custom(_) => None,
+            Page::Welcome(_) | Page::Custom(_) | Page::Tool(..) => None,
         }
     }
 
@@ -525,7 +546,7 @@ impl Editors {
             let m = match &d.page {
                 Page::Editor(e, _) => e.modified(),
                 Page::Custom(c) => c.is_modified(),
-                Page::Welcome(_) => false,
+                Page::Welcome(_) | Page::Tool(..) => false,
             };
             if m == d.modified {
                 return;
@@ -784,6 +805,7 @@ fn doc_widget(d: &Doc) -> &dyn Widget {
         Page::Welcome(w) => &w.root,
         Page::Editor(_, p) => &p.root,
         Page::Custom(c) => c.widget(),
+        Page::Tool(_, w) => w,
     }
 }
 

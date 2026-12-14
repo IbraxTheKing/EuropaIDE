@@ -48,6 +48,25 @@ annuler/rétablir par mots, guides d'indentation, thème sombre/clair et accent
 du système. La coloration syntaxique viendra des Mods de langage, comme
 construire, exécuter et déboguer.
 
+Raccourcis de l'éditeur (⌘ au lieu de Ctrl sous macOS) :
+
+| Raccourci | Action |
+| --- | --- |
+| Ctrl+F / Ctrl+H | Rechercher / remplacer dans le fichier (Alt+C casse, Alt+W mot entier, Alt+R expression régulière, Entrée suivant, Maj+Entrée précédent, Ctrl+Entrée tout remplacer) |
+| F3 / Maj+F3 | Occurrence suivante / précédente |
+| Ctrl+D / Ctrl+Maj+L | Ajouter l'occurrence suivante / toutes les occurrences comme curseurs |
+| Alt+clic, Ctrl+Alt+↑/↓ | Ajouter un curseur ; Échap revient à un seul curseur |
+| Alt+↑/↓, Maj+Alt+↑/↓ | Déplacer / dupliquer les lignes |
+| Ctrl+Maj+K | Supprimer les lignes |
+| Ctrl+G | Aller à la ligne (`ligne:colonne`) |
+| Ctrl+- / Ctrl+= | Plier / déplier le bloc (aussi par clic dans la gouttière) |
+| Ctrl+Alt+- / Ctrl+Alt+= | Tout plier / tout déplier |
+| Ctrl+, | Paramètres (thème, Mods et leurs réglages, `settings.json`) |
+| Ctrl+Maj+P | Palette de commandes |
+
+Les fichiers ouverts, l'onglet actif et la position du curseur sont rouverts
+avec le dossier (paramètre `editor.restoreSession`).
+
 ### Mods
 
 Les Mods officiels sont des exécutables lancés par le Core, un processus par

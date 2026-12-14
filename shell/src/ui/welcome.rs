@@ -35,13 +35,19 @@ const START: [(StandardIcon, &str, &str); 4] = [
     (StandardIcon::FolderOpen, "Ouvrir un dossier…", "file.open_folder"),
 ];
 
-const SHORTCUTS: [(&str, &str); 8] = [
+const SHORTCUTS: [(&str, &str); 14] = [
     ("Ctrl+N", "Nouveau fichier"),
     ("Ctrl+O", "Ouvrir un fichier"),
     ("Ctrl+S", "Enregistrer"),
     ("Ctrl+W", "Fermer l'éditeur"),
-    ("Ctrl+Maj+E", "Explorateur"),
+    ("Ctrl+F", "Rechercher (Ctrl+H : remplacer)"),
     ("Ctrl+Maj+F", "Rechercher dans les fichiers"),
+    ("Ctrl+D", "Curseur sur l'occurrence suivante"),
+    ("Ctrl+G", "Aller à la ligne"),
+    ("Ctrl+-", "Replier le bloc (Ctrl+= : déplier)"),
+    ("Alt+↑", "Déplacer la ligne"),
+    ("Ctrl+Maj+P", "Palette de commandes"),
+    ("Ctrl+,", "Paramètres"),
     ("Ctrl+B", "Barre latérale"),
     ("Ctrl+J", "Panneau du bas"),
 ];

@@ -37,6 +37,7 @@ mod mod_views;
 mod navigation;
 mod panel;
 mod run_targets;
+mod settings_page;
 mod sidebar;
 mod structure;
 mod terminal;
@@ -119,6 +120,8 @@ pub struct Workbench {
     palette_titles: RefCell<Vec<(String, String, Option<String>)>>,
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
+    /// Page Paramètres (créée à la première ouverture).
+    settings_page: RefCell<Option<Rc<settings_page::SettingsPage>>>,
     task_definitions: RefCell<Vec<Value>>,
     /// Éditeurs spécialisés des Mods et sessions ouvertes.
     custom_editors: RefCell<Vec<Value>>,
@@ -236,6 +239,7 @@ impl Workbench {
             toolbar_entries: RefCell::new(Vec::new()),
             palette_titles: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
+            settings_page: RefCell::new(None),
             task_definitions: RefCell::new(Vec::new()),
             custom_editors: RefCell::new(Vec::new()),
             sessions: RefCell::new(Vec::new()),
@@ -393,6 +397,7 @@ impl Workbench {
                 self.sidebar.set_mods(&list);
                 self.report_activations(&list);
                 *self.last_mods.borrow_mut() = list.clone();
+                self.refresh_settings_page();
                 self.install_mod_commands(&list);
                 self.on_languages_changed(&list);
                 self.on_debuggers_changed(&list);
@@ -864,6 +869,109 @@ impl Workbench {
         }
     }
 
+    /// Rouvrir les fichiers au démarrage (`editor.restoreSession`, oui par défaut).
+    fn restore_enabled(&self) -> bool {
+        mods::load_settings(&self.sidebar.root()).get(settings_page::RESTORE_SESSION).and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Enregistre les fichiers ouverts, l'onglet actif et les curseurs du dossier.
+    pub fn save_session(&self) {
+        if !self.restore_enabled() {
+            return;
+        }
+        let files = self.editors.open_documents().into_iter().map(|(p, e)| {
+            let (l, c) = e.cursor();
+            (p, l, c)
+        });
+        let s = crate::session::Session { files: files.collect(), active: self.editors.current_path() };
+        if let Err(e) = crate::session::save(&self.current_location(), &s) {
+            self.panel.log(&format!("Session non enregistrée : {e}"));
+        }
+    }
+
+    /// Rouvre les fichiers de la dernière session sur ce dossier.
+    pub fn restore_session(&self) {
+        if !self.restore_enabled() {
+            return;
+        }
+        let Some(s) = crate::session::load(&self.current_location()) else { return };
+        for (p, line, col) in &s.files {
+            self.open(p);
+            if let Some(e) = self.editors.editor_for(p) {
+                e.go_to_line(*line, Some(*col));
+            }
+        }
+        if let Some(a) = &s.active {
+            self.open(a);
+        }
+    }
+
+    /// Ctrl+, : page Paramètres (apparence, éditeur, Mods).
+    fn open_settings(self: &Rc<Self>) {
+        let existing = self.settings_page.borrow().clone();
+        let page = match existing {
+            Some(p) => p,
+            None => {
+                let p = settings_page::SettingsPage::new();
+                let w = Rc::downgrade(self);
+                p.setting_changed.connect(move |(m, key, value, workspace)| {
+                    if let Some(me) = w.upgrade() {
+                        let target = if *workspace { "workspace" } else { "user" };
+                        me.post_to_mods(json!({"type": "updateSetting", "mod": m, "key": key, "value": value, "target": target}));
+                        me.status.set_message(&format!("Paramètre « {key} » enregistré ({}).", if *workspace { "projet" } else { "utilisateur" }));
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.mod_toggled.connect(move |(id, on)| {
+                    if let Some(me) = w.upgrade() {
+                        me.post_to_mods(json!({"type": if *on { "enable" } else { "disable" }, "id": id}));
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.shell_setting.connect(move |(key, value)| {
+                    let Some(me) = w.upgrade() else { return };
+                    let (user, _) = mods::settings_files(&me.sidebar.root());
+                    match mods::write_top_setting(&user, key, value.clone()) {
+                        Ok(()) => me.status.set_message(&format!("Paramètre « {key} » enregistré.")),
+                        Err(e) => me.show_error("Paramètre non enregistré", &e),
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.open_file.connect(move |workspace| {
+                    let Some(me) = w.upgrade() else { return };
+                    let (user, ws) = mods::settings_files(&me.sidebar.root());
+                    let file = if *workspace { ws } else { user };
+                    if !file.exists() {
+                        if let Err(e) = mods::write_top_setting(&file, "$schema", Value::Null) {
+                            return me.show_error("Fichier de paramètres impossible à créer", &e);
+                        }
+                    }
+                    me.open(&file);
+                });
+                let w = Rc::downgrade(self);
+                p.action.connect(move |id| {
+                    if let Some(me) = w.upgrade() {
+                        me.trigger_action(id);
+                    }
+                });
+                *self.settings_page.borrow_mut() = Some(p.clone());
+                p
+            }
+        };
+        let shell = mods::load_settings(&self.sidebar.root());
+        page.set_data(&self.last_mods.borrow(), &shell);
+        self.editors.open_tool("settings", "Paramètres", StandardIcon::Settings, &page.root);
+        page.focus_search();
+    }
+
+    /// Les Mods ont changé : la page Paramètres ouverte suit.
+    fn refresh_settings_page(&self) {
+        let page = self.settings_page.borrow().clone();
+        if let Some(p) = page.filter(|_| self.editors.tool_open("settings")) {
+            p.set_data(&self.last_mods.borrow(), &mods::load_settings(&self.sidebar.root()));
+        }
+    }
+
     /// Ctrl+G : demande une ligne (et une colonne : « 12:5 »).
     fn prompt_go_to_line(&self) {
         let Some(e) = self.editors.current_editor() else { return };
@@ -979,6 +1087,12 @@ impl Workbench {
         let close = self.action("file.close", "Fermer l'éditeur", Some("Primary+W"), move |_| {
             if let Some(me) = w2() {
                 me.editors.close_current();
+            }
+        });
+        let w2 = weak.clone();
+        let settings = self.action("app.settings", "Paramètres…", Some("Primary+,"), move |_| {
+            if let Some(me) = w2() {
+                me.open_settings();
             }
         });
         let w2 = weak.clone();
@@ -1107,6 +1221,8 @@ impl Workbench {
                 .action(&reveal)
                 .separator()
                 .action(&close)
+                .separator()
+                .action(&settings)
                 .separator()
                 .action(&quit),
             Menu::new("Édition")
@@ -1380,6 +1496,20 @@ mod tests {
     use super::*;
     use crate::testutil::{headless_app, TempDir};
     use nativeui_platform::{Mutation, Prop, UiEvent};
+
+    #[test]
+    fn settings_page_opens_once_from_its_shortcut() {
+        let (_app, _b) = headless_app();
+        let d = TempDir::new();
+        let wb = Workbench::new(d.0.clone(), "0.1.0".into());
+        let tabs = wb.editors.tabs.count();
+        wb.trigger_action("app.settings");
+        assert!(wb.editors.tool_open("settings"));
+        assert_eq!(wb.editors.tabs.count(), tabs + 1);
+        wb.trigger_action("app.settings");
+        assert_eq!(wb.editors.tabs.count(), tabs + 1, "une seule page Paramètres");
+        assert!(wb.shortcuts.borrow().iter().any(|(s, id)| id == "app.settings" && s.primary && s.key == Key::Char(',')));
+    }
 
     #[test]
     fn style_sheets_are_valid() {
