@@ -22,6 +22,8 @@ FetchContent_Declare(Corrosion
 FetchContent_MakeAvailable(Corrosion)
 
 corrosion_import_crate(MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml CRATES europa-shell)
+# Version affichée par le shell (build.rs la lit ; défaut : celle de Cargo.toml).
+corrosion_set_env_vars(europa-shell "EUROPA_VERSION=${EUROPA_VERSION_FULL}")
 # Corrosion ne suit pas les dependances transitives des bibliotheques
 # statiques : on les liste dans l'ordre de liaison (du haut vers le bas).
 corrosion_link_libraries(europa-shell

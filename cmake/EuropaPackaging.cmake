@@ -32,6 +32,10 @@ set(_edition_label "${_first}${_rest}")  # Core, Cafe, Dev
 
 if(APPLE)
   set(EUROPA_BUNDLE_ID "org.europaide.EuropaIDE.${EUROPA_EDITION_SLUG}")
+  # macOS : version courte en 3 nombres (27.1.0), version complète à part.
+  set(EUROPA_VERSION_SHORT "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}")
+  string(REGEX REPLACE "\\.$" ".0" EUROPA_VERSION_SHORT "${EUROPA_VERSION_SHORT}")
+  string(REGEX REPLACE "\\.\\." ".0." EUROPA_VERSION_SHORT "${EUROPA_VERSION_SHORT}")
   configure_file(${PROJECT_SOURCE_DIR}/packaging/macos/Info.plist.in
     ${CMAKE_BINARY_DIR}/packaging/Info.plist @ONLY)
   install(FILES ${CMAKE_BINARY_DIR}/packaging/Info.plist DESTINATION "${EUROPA_BUNDLE_NAME}/Contents")
@@ -74,7 +78,7 @@ set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/IbraxTheKing/EuropaIDE")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
-set(CPACK_PACKAGE_FILE_NAME "EuropaIDE-${_edition_label}-${PROJECT_VERSION}-${_os}-${_arch}")
+set(CPACK_PACKAGE_FILE_NAME "EuropaIDE-${_edition_label}-${EUROPA_VERSION_FULL}-${_os}-${_arch}")
 set(CPACK_PACKAGE_INSTALL_DIRECTORY "${EUROPA_EDITION_NAME}")
 set(CPACK_PACKAGE_CHECKSUM SHA256)
 # strip invaliderait la signature ad hoc des binaires arm64 de macOS.

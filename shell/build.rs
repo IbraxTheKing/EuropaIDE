@@ -12,6 +12,11 @@ use std::env;
 use std::path::Path;
 
 fn main() {
+    // Version du logiciel (définie par CMake, ex. 27.1.0.2) : env!("EUROPA_APP_VERSION").
+    println!("cargo:rerun-if-env-changed=EUROPA_VERSION");
+    let version = env::var("EUROPA_VERSION").ok().filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_default());
+    println!("cargo:rustc-env=EUROPA_APP_VERSION={version}");
     println!("cargo:rerun-if-env-changed=EUROPA_CORE_LINK");
     println!("cargo:rerun-if-env-changed=EUROPA_CORE_LINK_ARGS");
     for arg in env::var("EUROPA_CORE_LINK_ARGS").unwrap_or_default().split('|').filter(|a| !a.is_empty()) {

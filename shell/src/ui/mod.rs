@@ -257,7 +257,7 @@ impl Workbench {
         wb.wire_drops();
         wb.sidebar.refresh_tree();
         wb.refresh_status();
-        wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("CARGO_PKG_VERSION"), wb.core_version));
+        wb.panel.log(&format!("EuropaIDE {} — Core {}", env!("EUROPA_APP_VERSION"), wb.core_version));
         for f in wb.sidebar.roots() {
             wb.panel.log(&format!("Dossier ouvert : {}", f.display()));
         }
@@ -936,7 +936,7 @@ impl Workbench {
         }
 
         let about = self.action("help.about", "À propos d'EuropaIDE", None, |w| {
-            let m = format!("EuropaIDE {} — Core {} — licence MIT", env!("CARGO_PKG_VERSION"), w.core_version);
+            let m = format!("EuropaIDE {} — Core {} — licence MIT", env!("EUROPA_APP_VERSION"), w.core_version);
             w.status.set_message(&m);
             w.panel.log(&m);
             w.panel.show_output();

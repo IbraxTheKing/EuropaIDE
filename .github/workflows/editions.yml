@@ -19,6 +19,9 @@
 # puis la release est créée avec tous les paquets. Elle n'est publiée que si
 # tous les paquets ont réussi.
 #
+# La version du logiciel (fenêtre « À propos », --version, noms des paquets)
+# est celle du tag : 0.2.0, v27.1.0.2 ou 0.3.0-beta (le « v » est ignoré).
+#
 # Les runners macOS et Windows coûtent cher en minutes sur un dépôt privé :
 # sur une pull request, le workflow ne tourne que si la construction ou
 # l'empaquetage changent. Sur main, à chaque push ; et à la main
@@ -130,7 +133,10 @@ jobs:
 
       - name: Configurer
         if: env.BUILD == '1'
-        run: cmake --preset ${{ env.PRESET }} -DEUROPA_EDITION=${{ env.EDITION }}
+        # Version du logiciel et des paquets = tag de la release (sinon 0.1.0).
+        env:
+          VERSION: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+        run: cmake --preset ${{ env.PRESET }} -DEUROPA_EDITION=${{ env.EDITION }} "-DEUROPA_VERSION=${{ env.VERSION }}"
 
       - name: Construire
         if: env.BUILD == '1'
