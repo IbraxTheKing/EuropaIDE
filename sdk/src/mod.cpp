@@ -32,6 +32,13 @@ struct Mod::Impl {
     std::function<void(const std::filesystem::path&, const std::string&)> did_open;
     std::function<void()> focus;
     std::function<void()> shutdown;
+    std::function<void(const Json&)> settings_changed;
+
+    // Mod API 1.1 : commandes dynamiques et abonnements (modifiables apres run()).
+    std::mutex dyn_mutex;
+    std::map<std::string, std::function<Json(const Json&)>> dynamic_commands;
+    std::vector<std::pair<std::string, Mod::EventHandler>> subscriptions;
+    bool initialized_done = false;
 
     std::mutex task_mutex;
     std::condition_variable task_cv;
@@ -142,10 +149,44 @@ int Mod::run() {
     p.on_request("initialize", [&d](const Json& params) -> rpc::Result {
         std::lock_guard lock(d.init_mutex);
         d.init = params;
-        return Json{{"modApi", "1.0"}};
+        return Json{{"modApi", "1.1"}};
     });
     p.on_notification("initialized", [&d](const Json&) {
+        // Abonnements declares avant run() : envoyes avant on_initialized.
+        d.post([&d] {
+            std::vector<std::string> patterns;
+            {
+                std::lock_guard lock(d.dyn_mutex);
+                d.initialized_done = true;
+                for (const auto& [pattern, h] : d.subscriptions) patterns.push_back(pattern);
+            }
+            if (!patterns.empty()) (void)d.peer->call("events/subscribe", Json{{"events", patterns}});
+        });
         if (d.initialized) d.post(d.initialized);
+    });
+    p.on_notification("events/notify", [&d](const Json& params) {
+        d.post([&d, params] {
+            const auto event = params.value("event", std::string());
+            const auto source = params.value("source", std::string());
+            const Json data = params.value("data", Json());
+            std::vector<Mod::EventHandler> handlers;
+            {
+                std::lock_guard lock(d.dyn_mutex);
+                for (const auto& [pattern, h] : d.subscriptions) {
+                    const bool match = pattern == "*" || pattern == event ||
+                                       (pattern.ends_with(".*") && event.starts_with(std::string_view(pattern).substr(0, pattern.size() - 1)));
+                    if (match) handlers.push_back(h);
+                }
+            }
+            for (auto& h : handlers) h(event, source, data);
+        });
+    });
+    p.on_notification("settings/didChange", [&d](const Json& params) {
+        {
+            std::lock_guard lock(d.init_mutex);
+            d.init["settings"] = params.value("settings", Json::object());
+        }
+        if (d.settings_changed) d.post([&d, s = params.value("settings", Json::object())] { d.settings_changed(s); });
     });
     p.on_request_async("command/execute", [&d](const Json& params, rpc::Responder respond) {
         const auto id = params.value("command", std::string());
@@ -160,12 +201,18 @@ int Mod::run() {
             }
             return;
         }
-        auto it = d.commands.find(id);
-        if (it == d.commands.end()) {
+        std::function<Json(const Json&)> handler;
+        if (auto it = d.commands.find(id); it != d.commands.end()) {
+            handler = it->second;
+        } else {
+            std::lock_guard lock(d.dyn_mutex);
+            if (auto dyn = d.dynamic_commands.find(id); dyn != d.dynamic_commands.end()) handler = dyn->second;
+        }
+        if (!handler) {
             respond(std::unexpected(rpc::ResponseError{rpc::codes::MethodNotFound, "commande inconnue : " + id, nullptr}));
             return;
         }
-        d.post([handler = it->second, args = params.value("args", Json::array()), respond] {
+        d.post([handler, args = params.value("args", Json::array()), respond] {
             try {
                 respond(handler(args));
             } catch (const rpc::RpcException& e) {
@@ -299,6 +346,69 @@ Json Mod::lsp_request(std::string_view server, std::string_view method, Json par
     if (!r) throw std::runtime_error(std::string(method) + " : " + r.error().message);
     return *r;
 }
+
+bool Mod::host_supports(std::string_view capability) const {
+    std::lock_guard lock(impl_->init_mutex);
+    const Json caps = impl_->init.value("host", Json::object()).value("capabilities", Json::array());
+    for (const auto& c : caps) {
+        if (c.is_string() && c.get<std::string>() == capability) return true;
+    }
+    return false;
+}
+
+Json Mod::execute_command(std::string_view id, Json args) {
+    return request("commands/execute", Json{{"command", id}, {"args", std::move(args)}});
+}
+
+void Mod::register_command(Json meta, std::function<Json(const Json&)> handler) {
+    const std::string id = meta.value("id", std::string());
+    {
+        std::lock_guard lock(impl_->dyn_mutex);
+        impl_->dynamic_commands[id] = std::move(handler);
+    }
+    try {
+        request("commands/register", std::move(meta));
+    } catch (...) {
+        std::lock_guard lock(impl_->dyn_mutex);
+        impl_->dynamic_commands.erase(id);
+        throw;
+    }
+}
+
+void Mod::unregister_command(std::string_view id) {
+    request("commands/unregister", Json{{"id", id}});
+    std::lock_guard lock(impl_->dyn_mutex);
+    impl_->dynamic_commands.erase(std::string(id));
+}
+
+void Mod::set_context(std::string_view key, Json value) {
+    impl_->peer->notify("context/set", Json{{"key", key}, {"value", std::move(value)}});
+}
+
+void Mod::subscribe(std::string pattern, EventHandler handler) {
+    bool send = false;
+    {
+        std::lock_guard lock(impl_->dyn_mutex);
+        impl_->subscriptions.emplace_back(pattern, std::move(handler));
+        send = impl_->initialized_done;
+    }
+    if (send) request("events/subscribe", Json{{"events", {pattern}}});
+}
+
+void Mod::publish(std::string_view event, Json data) {
+    impl_->peer->notify("events/publish", Json{{"event", event}, {"data", std::move(data)}});
+}
+
+Json Mod::update_setting(std::string_view key, Json value, std::string_view target) {
+    Json r = request("settings/update", Json{{"key", key}, {"value", std::move(value)}, {"target", target}});
+    if (r.contains("settings")) {
+        std::lock_guard lock(impl_->init_mutex);
+        impl_->init["settings"] = r["settings"];
+    }
+    return r.value("settings", Json::object());
+}
+
+void Mod::on_settings_changed(std::function<void(const Json&)> handler) { impl_->settings_changed = std::move(handler); }
 
 void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});

@@ -31,6 +31,21 @@ struct ExternalServer {
     Json raw;
 };
 
+// Dependance envers un autre Mod (dependencies.mods) ou une capacite
+// (dependencies.capabilities, fournie par le « provides » d'un Mod).
+struct Dependency {
+    std::string id;
+    std::string range = "*";
+    std::string presence = "required";  // required | recommended | optional
+};
+
+// Permission declaree (permissions[]) : {id, scope, reason}.
+struct Permission {
+    std::string id;
+    Json scope = Json::object();
+    std::string reason;
+};
+
 struct Manifest {
     std::string id;
     std::string name;
@@ -44,7 +59,27 @@ struct Manifest {
     std::string isolation = "process";
     std::string restart_policy = "on-failure";
     Json contributes = Json::object();
+    // Plages de versions acceptees (engines) ; vides : tout.
+    std::string engine_core;
+    std::string engine_mod_api;
+    // Plateformes (os-arch ou « any ») ; vide : toutes.
+    std::vector<std::string> platforms;
+    std::vector<Dependency> mod_dependencies;
+    std::vector<Dependency> capability_dependencies;
+    // Capacites fournies : { "language.java": "0.1.0" }.
+    Json provides = Json::object();
+    std::vector<Permission> permissions;
+    // Schema JSON des parametres (contributes.settings : fichier relatif au
+    // Mod, ou schema en ligne). Objet vide : pas de schema.
+    Json settings_schema = Json::object();
+    // Espaces de noms du Mod : son identifiant et le premier segment de ses
+    // commandes (« git » pour git.pull). Ses cles de contexte et ses
+    // evenements commencent par l'un d'eux.
+    std::vector<std::string> namespaces;
     Json raw;
+
+    [[nodiscard]] bool owns_name(std::string_view wanted_name) const;
+    [[nodiscard]] const Permission* permission(std::string_view id) const;
 };
 
 [[nodiscard]] Expected<Manifest> parse_manifest(const Json& json, const std::filesystem::path& dir);

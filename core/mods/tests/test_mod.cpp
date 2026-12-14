@@ -1,6 +1,9 @@
 // Mod de test de l'hote : protocole minimal ecrit directement avec europa::rpc.
+// Les commandes sont reconnues par leur suffixe (« test.echo », « other.echo »)
+// pour que plusieurs Mods de test partagent cet executable.
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 #include "europa/rpc/stdio.hpp"
 
@@ -17,12 +20,41 @@ int main() {
         std::fprintf(stderr, "pret %s\n", init["workspace"]["root"].get<std::string>().c_str());
         std::fflush(stderr);
     });
-    p.on_request("command/execute", [&](const eu::Json& params) -> eu::rpc::Result {
-        const auto cmd = params.value("command", std::string());
-        if (cmd == "test.echo") return params["args"];
-        if (cmd == "test.settings") return init["settings"];
-        if (cmd == "test.crash") std::exit(3);
-        throw eu::rpc::RpcException(1, "commande non geree : " + cmd);
+    // Requete a l'hote depuis un autre fil (le fil de lecture doit rester libre).
+    auto ask = [&](std::string method, eu::Json params, eu::rpc::Responder respond) {
+        std::thread([&p, method = std::move(method), params = std::move(params), respond] {
+            auto r = p.call(method, params);
+            if (r) {
+                respond(*r);
+            } else {
+                respond(eu::Json{{"error", r.error().message}, {"code", r.error().code}});
+            }
+        }).detach();
+    };
+    p.on_request_async("command/execute", [&](const eu::Json& params, eu::rpc::Responder respond) {
+        const auto full = params.value("command", std::string());
+        const auto cmd = full.substr(full.find('.') + 1);
+        const eu::Json args = params.value("args", eu::Json::array());
+        auto arg = [&](std::size_t i) { return args.size() > i ? args[i] : eu::Json(); };
+        if (cmd == "echo" || cmd == "gated") return respond(args);
+        if (cmd == "settings") return respond(init["settings"]);
+        if (cmd == "init") return respond(init);
+        if (cmd == "crash") std::exit(3);
+        if (cmd == "dyn") return respond(eu::Json("dynamique"));
+        if (cmd == "run") return ask("commands/execute", {{"command", arg(0)}, {"args", arg(1).is_null() ? eu::Json::array() : arg(1)}}, respond);
+        if (cmd == "subscribe") return ask("events/subscribe", {{"events", args}}, respond);
+        if (cmd == "register") return ask("commands/register", arg(0), respond);
+        if (cmd == "setting") return ask("settings/update", {{"key", arg(0)}, {"value", arg(1)}, {"target", arg(2).is_null() ? eu::Json("user") : arg(2)}}, respond);
+        if (cmd == "server") return ask("languageServers/register", {{"id", "srv"}, {"languages", {"txt"}}, {"command", arg(0)}}, respond);
+        if (cmd == "publish") {
+            p.notify("events/publish", {{"event", arg(0)}, {"data", arg(1)}});
+            return respond(eu::Json::object());
+        }
+        if (cmd == "context") {
+            p.notify("context/set", {{"key", arg(0)}, {"value", arg(1)}});
+            return respond(eu::Json::object());
+        }
+        respond(std::unexpected(eu::rpc::ResponseError{1, "commande non geree : " + full, nullptr}));
     });
     // Debogueur de test : l'adaptateur est donne par les parametres du Mod.
     p.on_request("debug/resolve", [&](const eu::Json& params) -> eu::rpc::Result {
@@ -34,6 +66,13 @@ int main() {
     p.on_notification("view/action", [&](const eu::Json& params) { p.notify("output/append", {{"text", params.dump()}}); });
     p.on_notification("workspace/didSave", [&](const eu::Json& params) {
         p.notify("status/set", {{"id", "saved"}, {"text", params.value("path", std::string())}});
+    });
+    p.on_notification("events/notify", [&](const eu::Json& params) {
+        p.notify("output/append", {{"text", "evenement " + params.value("event", std::string()) + " de " + params.value("source", std::string()) +
+                                                " " + params.value("data", eu::Json()).dump()}});
+    });
+    p.on_notification("settings/didChange", [&](const eu::Json& params) {
+        p.notify("output/append", {{"text", "parametres " + params.value("settings", eu::Json()).dump()}});
     });
     p.on_request("shutdown", [](const eu::Json&) -> eu::rpc::Result { return nullptr; });
     p.on_notification("exit", [](const eu::Json&) { std::exit(0); });

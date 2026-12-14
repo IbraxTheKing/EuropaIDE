@@ -122,7 +122,80 @@ Expected<Manifest> parse_manifest(const Json& j, const std::filesystem::path& di
             }
         }
     }
+    if (auto e = j.find("engines"); e != j.end() && e->is_object()) {
+        m.engine_core = str(*e, "core");
+        m.engine_mod_api = str(*e, "modApi");
+    }
+    m.platforms = strings(j, "platforms");
+    if (auto d = j.find("dependencies"); d != j.end() && d->is_object()) {
+        auto read = [&](std::string_view key, std::vector<Dependency>& out) {
+            auto it = d->find(key);
+            if (it == d->end() || !it->is_object()) return;
+            for (const auto& [id, spec] : it->items()) {
+                Dependency dep;
+                dep.id = id;
+                if (spec.is_string()) {
+                    dep.range = spec.get<std::string>();
+                } else if (spec.is_object()) {
+                    dep.range = str(spec, "version", "*");
+                    dep.presence = str(spec, "presence", "required");
+                }
+                out.push_back(std::move(dep));
+            }
+        };
+        read("mods", m.mod_dependencies);
+        read("capabilities", m.capability_dependencies);
+    }
+    if (auto p = j.find("provides"); p != j.end() && p->is_object()) m.provides = *p;
+    if (auto ps = j.find("permissions"); ps != j.end() && ps->is_array()) {
+        for (const auto& p : *ps) {
+            if (!p.is_object() || str(p, "id").empty()) continue;
+            Permission perm;
+            perm.id = str(p, "id");
+            if (auto sc = p.find("scope"); sc != p.end() && sc->is_object()) perm.scope = *sc;
+            perm.reason = str(p, "reason");
+            m.permissions.push_back(std::move(perm));
+        }
+    }
+    m.namespaces.push_back(m.id);
+    if (auto cmds = m.contributes.find("commands"); cmds != m.contributes.end() && cmds->is_array()) {
+        for (const auto& c : *cmds) {
+            const auto id = str(c, "id");
+            const auto dot = id.find('.');
+            if (dot == std::string::npos || dot == 0) continue;
+            auto ns = id.substr(0, dot);
+            if (std::find(m.namespaces.begin(), m.namespaces.end(), ns) == m.namespaces.end()) m.namespaces.push_back(std::move(ns));
+        }
+    }
+    if (auto s = m.contributes.find("settings"); s != m.contributes.end()) {
+        if (s->is_object()) {
+            m.settings_schema = *s;
+        } else if (s->is_string()) {
+            const auto file = dir / path_from_utf8(s->get<std::string>());
+            std::ifstream in(file, std::ios::binary);
+            if (in) {
+                std::stringstream ss;
+                ss << in.rdbuf();
+                Json schema = Json::parse(ss.str(), nullptr, false, /*ignore_comments=*/true);
+                if (schema.is_object()) m.settings_schema = std::move(schema);
+            }
+        }
+    }
     return m;
+}
+
+bool Manifest::owns_name(std::string_view wanted_name) const {
+    for (const auto& ns : namespaces) {
+        if (wanted_name.size() > ns.size() && wanted_name.starts_with(ns) && wanted_name[ns.size()] == '.') return true;
+    }
+    return false;
+}
+
+const Permission* Manifest::permission(std::string_view wanted) const {
+    for (const auto& p : permissions) {
+        if (p.id == wanted) return &p;
+    }
+    return nullptr;
 }
 
 Expected<Manifest> load_manifest(const std::filesystem::path& mod_json) {

@@ -1,7 +1,7 @@
 europa_add_library(mods
-  SOURCES src/manifest.cpp src/host.cpp src/lsp_session.cpp src/dap_session.cpp
+  SOURCES src/manifest.cpp src/semver.cpp src/when.cpp src/settings.cpp src/host.cpp src/lsp_session.cpp src/dap_session.cpp
   DEPS    europa::base europa::process europa::rpc
-  TESTS   tests/manifest_tests.cpp tests/host_tests.cpp tests/lsp_tests.cpp)
+  TESTS   tests/manifest_tests.cpp tests/host_tests.cpp tests/lsp_tests.cpp tests/contract_tests.cpp)
 
 if(EUROPA_BUILD_TESTS)
   # Mod de test : repond aux commandes, publie une vue, peut planter.

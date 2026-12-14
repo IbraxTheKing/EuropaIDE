@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.0)
+# Protocole des Mods hors processus (Mod API 1.1)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -105,6 +105,121 @@ la requête envoyée à un serveur de langage déclaré par ce Mod (par exemple
 Les notifications propres à un serveur (`language/status` de JDT LS…, hors
 `$/…`, `textDocument/…`, `window/…`) sont transmises au Mod qui l'a déclaré :
 notification `languageServers/notification` `{server, method, params}`.
+
+## Mod API 1.1 : contrat du Core
+
+La version 1.1 ajoute, sans rien casser de la 1.0, les services génériques
+que le Core rend à tous les Mods. `initialize` reçoit en plus
+`host: {modApi, capabilities}` (`commands`, `context`, `events`, `settings`,
+`permissions`, `languageServers`, `debug`) et `permissions` (identifiants
+déclarés) ; `settings` contient désormais les valeurs **effectives**.
+
+### Compatibilité et dépendances
+
+Au démarrage, l'hôte vérifie chaque manifeste ; un Mod qu'il ne peut pas
+servir passe à l'état `incompatible` (raison dans `error`), n'est jamais
+lancé, et ses commandes ne sont pas enregistrées :
+
+- `engines.modApi` doit accepter la version de l'hôte (`^1.0` accepte 1.1) ;
+- `engines.core` doit accepter la version du Core (les Mods officiels,
+  livrés avec lui, déclarent `*`) ;
+- `platforms`, s'il est présent, doit contenir la plateforme courante ou `any` ;
+- chaque dépendance `required` de `dependencies.mods` doit être installée,
+  dans la plage demandée et compatible ; chaque capacité requise de
+  `dependencies.capabilities` doit être fournie (`provides`) par un Mod
+  compatible. L'incompatibilité se propage aux Mods qui en dépendent.
+
+Activer un Mod active d'abord ses dépendances requises (`activatedBy` :
+`dependance de …`). Si l'une est désactivée, le Mod ne démarre pas.
+
+Plages : `*`, `1.x`, `1.2`, `^1.4`, `~1.4.2`, `>=1.2.0 <2.0.0`, `=1.2.3`,
+alternatives `||`. Versions de 1 à 4 nombres (`27.1.0.2`).
+
+### Espaces de noms
+
+Les noms d'un Mod (clés de contexte, évènements, commandes créées à
+l'exécution) commencent par l'un de ses espaces de noms : son identifiant
+(`com.europaide.git.`) ou le premier segment de ses commandes déclarées
+(`git.` pour `git.pull`). Le premier Mod qui revendique un segment le garde.
+
+### Commandes
+
+Le Core tient le registre de toutes les commandes : `contributes.commands`
+(`id`, `title`, `description`, `category`, `icon`, `menu`, `enablement`) et
+les raccourcis de `contributes.keybindings` (`command`, `key`, `mac`,
+`when`), rattachés à leur commande. `enablement` est une clause `when` : la
+commande n'est exécutable que si elle est vraie (et si son Mod n'est ni
+désactivé ni incompatible).
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `commands/execute` `{command, args}` | exécute une commande ; celle d'un autre Mod demande la permission `commands.execute` (portée `commands` : motifs d'ids). Le Mod qui la reçoit voit `caller`. |
+| Mod → hôte | requête `commands/register` `{id, title, description, category, enablement}` | commande créée à l'exécution (espace de noms du Mod) |
+| Mod → hôte | requête `commands/unregister` `{id}` | retire une commande créée à l'exécution |
+| Mod → hôte | requête `commands/list` | registre complet |
+
+Erreurs : `-32010` permission refusée, `-32011` commande inconnue ou
+indisponible.
+
+### Contexte et clauses `when`
+
+Le contexte est un ensemble de clés : l'interface pose les siennes
+(`{"type": "context", "values": {...}}`), un Mod les siennes par la
+notification `context/set` `{key, value}` ou `{values: {...}}` (espace de
+noms du Mod ; `null` retire la clé). Syntaxe des clauses : `!`, `&&`, `||`,
+parenthèses, `==`, `!=`, `<`, `<=`, `>`, `>=`, `in` (`'kt' in ext.list`),
+`=~ /regex/i` ; littéraux `'texte'`, nombres, `true`, `false` ; une clé
+absente vaut faux.
+
+### Évènements
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `events/subscribe` `{events: [...]}` | noms exacts, `préfixe.*` ou `*` ; renvoie la liste suivie |
+| Mod → hôte | requête `events/unsubscribe` `{events: [...]}` | liste vide : tout |
+| Mod → hôte | notification `events/publish` `{event, data}` | nom dans un espace de noms du Mod |
+| hôte → Mod | notification `events/notify` `{event, source, data}` | `source` : `core` ou l'id du Mod émetteur |
+
+Évènements du Core : `core.document.opened|changed|saved|closed`
+(`{path, language}`, plus `version` pour `changed`, jamais le texte),
+`core.workspace.foldersChanged`, `core.workspace.scanned`,
+`core.mod.stateChanged` (`{id, state, error}`), `core.context.changed`,
+`core.settings.changed` (`{mod}`).
+
+### Paramètres
+
+`contributes.settings` donne le schéma JSON des paramètres du Mod (fichier
+relatif au Mod, ou objet en ligne). Valeur effective : `default` du schéma,
+puis `settings.json` de l'utilisateur, puis `.europaide/settings.json` du
+projet, sous la clé du Mod. Une valeur invalide est ignorée (ligne dans la
+sortie) et la couche du dessous s'applique. Propriété `scope` : `user`
+(jamais par projet : chemins d'outils…), `workspace` ou `any` (défaut).
+Validation : `type`, `enum`, `const`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`,
+`items`, `properties`, `required`, `minItems`, `maxItems`.
+
+| Sens | Message | Rôle |
+| --- | --- | --- |
+| Mod → hôte | requête `settings/get` | `{settings, schema}` |
+| Mod → hôte | requête `settings/update` `{key, value, target: user\|workspace}` | validé, écrit dans le fichier (`null` retire) ; renvoie `{settings}` |
+| hôte → Mod | notification `settings/didChange` `{settings}` | valeurs effectives modifiées |
+
+L'interface donne les fichiers (`settingsFiles: {user, workspace}` dans la
+configuration de l'hôte), demande une relecture par `{"type":
+"reloadSettings"}` et écrit pour l'utilisateur par `{"type":
+"updateSetting", "mod", "key", "value", "target", "requestId"}`. La liste
+`mods` expose `settings: {schema, values}` de chaque Mod, pour la page
+Préférences. Les commentaires d'un fichier réécrit sont perdus.
+
+### Permissions
+
+Les permissions déclarées (`permissions[]`) sont listées dans `mods` et
+données au Mod à l'initialisation. Le Core vérifie celles des opérations
+qu'il fait au nom d'un Mod : `commands.execute` (commandes d'autres Mods),
+`process.spawn` (serveurs de langage lancés par `languageServers/register`).
+Les portées (`executables`, `paths`, `hosts`…) sont pour l'instant
+seulement journalisées quand elles ne correspondent pas ; elles seront
+appliquées strictement avec l'accès aux fichiers et les tâches du Core.
 
 ## Débogage
 

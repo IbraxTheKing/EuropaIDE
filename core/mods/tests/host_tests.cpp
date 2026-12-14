@@ -100,7 +100,7 @@ TEST_CASE("un Mod onStartup demarre, publie sa vue et repond aux commandes", "[m
 
 TEST_CASE("un Mod sans activation demarre a sa premiere commande", "[mods]") {
     const auto dir = make_mods("europa-host-2", {});
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}, {}, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("inactive")));
     h.post(Json{{"type", "command"}, {"command", "test.echo"}, {"args", {"ok"}}, {"requestId", 1}});
@@ -111,7 +111,7 @@ TEST_CASE("un Mod sans activation demarre a sa premiere commande", "[mods]") {
 
 TEST_CASE("un Mod qui plante est relance, puis abandonne", "[mods]") {
     const auto dir = make_mods("europa-host-3", {"onStartup"});
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 1, {}});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 1, {}, {}, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("running")));
     h.post(Json{{"type", "command"}, {"command", "test.crash"}, {"requestId", 1}});
@@ -132,14 +132,14 @@ TEST_CASE("un Mod qui plante est relance, puis abandonne", "[mods]") {
 TEST_CASE("desactiver arrete le Mod, un Mod desactive ne demarre pas", "[mods]") {
     const auto dir = make_mods("europa-host-4", {"onStartup"});
     {
-        Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}});
+        Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, Json::object(), "0.1.0", 3, {}, {}, {}});
         h.start();
         REQUIRE(wait_for(h, mod_state("running")));
         h.post(Json{{"type", "disable"}, {"id", "com.europaide.test"}});
         REQUIRE(wait_for(h, mod_state("disabled")));
         CHECK(h.list()[0]["state"] == "disabled");
     }
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {"com.europaide.test"}, Json::object(), "0.1.0", 3, {}});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {"com.europaide.test"}, Json::object(), "0.1.0", 3, {}, {}, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("disabled")));
     h.post(Json{{"type", "command"}, {"command", "test.echo"}, {"requestId", 1}});
@@ -158,7 +158,7 @@ TEST_CASE("session de debogage : resolution par le Mod, points d'arret, arret et
         std::ofstream(dir / "test" / "mod.json") << m.dump(2);
     }
     Json settings{{"com.europaide.test", {{"dap", eu::path_to_utf8(EUROPA_TEST_DAP)}}}};
-    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, settings, "0.1.0", 3, {}});
+    Host h(HostConfig{{dir}, std::filesystem::temp_directory_path(), {}, settings, "0.1.0", 3, {}, {}, {}});
     h.start();
     REQUIRE(wait_for(h, mod_state("running")));
     h.post(Json{{"type", "debug"}, {"action", "setBreakpoints"}, {"path", "/tmp/a.txt"}, {"breakpoints", {{{"line", 4}}}}});

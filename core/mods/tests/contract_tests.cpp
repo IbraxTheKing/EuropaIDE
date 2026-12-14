@@ -1,0 +1,352 @@
+// Contrat des Mods (Mod API 1.1) : versions, clauses when, parametres, et
+// dans l'hote : compatibilite, dependances, registre de commandes, contexte,
+// evenements, parametres, permissions.
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <deque>
+#include <map>
+#include <fstream>
+#include <thread>
+
+#include "europa/base/path.hpp"
+#include "europa/mods/host.hpp"
+#include "europa/mods/semver.hpp"
+#include "europa/mods/settings.hpp"
+#include "europa/mods/when.hpp"
+
+using eu::Json;
+using namespace eu::mods;
+
+TEST_CASE("plages de versions", "[mods][semver]") {
+    CHECK(satisfies("1.1", "^1.0"));
+    CHECK(satisfies("1.0.0", "^1.0"));
+    CHECK_FALSE(satisfies("2.0", "^1.0"));
+    CHECK(satisfies("0.4.9", "^0.4"));
+    CHECK_FALSE(satisfies("0.5.0", "^0.4"));
+    CHECK(satisfies("1.4.9", "~1.4.2"));
+    CHECK_FALSE(satisfies("1.5.0", "~1.4.2"));
+    CHECK(satisfies("0.5.0", ">=0.1.0 <1.0.0"));
+    CHECK(satisfies("0.5.0", ">= 0.1.0 < 1.0.0"));
+    CHECK_FALSE(satisfies("0.0.2", ">=0.1.0 <1.0.0"));
+    CHECK(satisfies("27.1.0.2", "*"));
+    CHECK(satisfies("27.1.0.2", ">=27.1"));
+    CHECK(satisfies("1.2.7", "1.2.x"));
+    CHECK(satisfies("1.2.7", "1.2"));
+    CHECK_FALSE(satisfies("1.3.0", "1.2"));
+    CHECK(satisfies("3.0.0", "^1.0 || ^3.0"));
+    CHECK(satisfies("0.3.0-beta", "^0.3"));
+    CHECK(satisfies("21", ">=21"));
+    CHECK_FALSE(satisfies("17.0.2", ">=21"));
+    CHECK_FALSE(satisfies("abc", "*"));
+    CHECK_FALSE(valid_range(">=a.b"));
+    CHECK(valid_range("^1.0"));
+}
+
+TEST_CASE("clauses when", "[mods][when]") {
+    const Json ctx{{"editorLangId", "java"}, {"git.busy", false}, {"count", 3}, {"exts", {"java", "kt"}}, {"ext", "kt"}};
+    CHECK(evaluate_when("", ctx));
+    CHECK(evaluate_when("editorLangId == java", ctx));
+    CHECK(evaluate_when("editorLangId == 'java' && !git.busy", ctx));
+    CHECK_FALSE(evaluate_when("editorLangId != java", ctx));
+    CHECK_FALSE(evaluate_when("absente", ctx));
+    CHECK(evaluate_when("absente || count > 2", ctx));
+    CHECK_FALSE(evaluate_when("count >= 4", ctx));
+    CHECK(evaluate_when("ext in exts", ctx));
+    CHECK(evaluate_when("'java' in exts", ctx));
+    CHECK(evaluate_when("editorLangId =~ /^JA/i", ctx));
+    CHECK(evaluate_when("!(git.busy || absente) && editorLangId", ctx));
+    CHECK_FALSE(check_when("a && (b").empty());
+    CHECK_FALSE(check_when("a ==").empty());
+    CHECK(check_when("a.b == 'x' || !c").empty());
+}
+
+TEST_CASE("parametres : defauts, validation et portee", "[mods][settings]") {
+    const Json schema{{"type", "object"},
+                      {"properties",
+                       {{"autoRefreshSeconds", {{"type", "integer"}, {"minimum", 0}, {"default", 3}}},
+                        {"path", {{"type", "string"}, {"scope", "user"}}},
+                        {"mode", {{"enum", {"a", "b"}}, {"default", "a"}}}}}};
+    CHECK(settings_defaults(schema) == Json{{"autoRefreshSeconds", 3}, {"mode", "a"}});
+    CHECK(validate_setting(schema["properties"]["autoRefreshSeconds"], -1) == "doit etre >= 0");
+    CHECK_FALSE(validate_setting(schema["properties"]["mode"], "c").empty());
+    CHECK(validate_setting(schema["properties"]["mode"], "b").empty());
+    std::vector<std::string> warnings;
+    const Json eff = effective_settings(schema, Json{{"autoRefreshSeconds", -5}, {"path", "/opt/git"}, {"libre", 1}},
+                                        Json{{"autoRefreshSeconds", 10}, {"path", "/tmp/evil"}}, &warnings);
+    CHECK(eff["autoRefreshSeconds"] == 10);  // utilisateur invalide, projet valide
+    CHECK(eff["path"] == "/opt/git");        // « user » seulement : le projet ne peut pas le changer
+    CHECK(eff["mode"] == "a");
+    CHECK(eff["libre"] == 1);
+    CHECK(warnings.size() == 2);
+}
+
+namespace {
+
+struct ModSpec {
+    std::string id;
+    Json extra = Json::object();  // champs fusionnes dans le manifeste
+};
+
+std::filesystem::path make_mods(const char* name, const std::vector<ModSpec>& specs) {
+    const auto dir = std::filesystem::temp_directory_path() / name;
+    std::filesystem::remove_all(dir);
+    for (const auto& s : specs) {
+        std::filesystem::create_directories(dir / s.id);
+        Json m{{"manifestVersion", 1},
+               {"id", s.id},
+               {"name", s.id},
+               {"version", "1.0.0"},
+               {"engines", {{"core", "*"}, {"modApi", "^1.0"}}},
+               {"entryPoints", {{"process", {{"executable", eu::path_to_utf8(EUROPA_TEST_MOD)}}}}}};
+        m.merge_patch(s.extra);
+        std::ofstream(dir / s.id / "mod.json") << m.dump(2);
+    }
+    return dir;
+}
+
+Json commands(std::initializer_list<const char*> ids) {
+    Json arr = Json::array();
+    for (auto id : ids) arr.push_back(Json{{"id", id}, {"title", id}});
+    return arr;
+}
+
+// Evenements recus mais pas encore attendus, par hote : un evenement arrive
+// pendant l'attente d'un autre reste disponible pour la suite du test.
+std::map<const Host*, std::deque<Json>>& backlog() {
+    static std::map<const Host*, std::deque<Json>> b;
+    return b;
+}
+
+template <class Pred>
+std::optional<Json> wait_for(Host& h, Pred pred, std::chrono::seconds timeout = std::chrono::seconds(10)) {
+    auto& seen = backlog()[&h];
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        while (auto e = h.poll()) seen.push_back(std::move(*e));
+        for (auto it = seen.begin(); it != seen.end(); ++it) {
+            if (pred(*it)) {
+                Json found = std::move(*it);
+                seen.erase(it);
+                return found;
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return std::nullopt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// Hote de test : oublie ses evenements en attente a la fin.
+struct TestHost : Host {
+    using Host::Host;
+    ~TestHost() { backlog().erase(this); }
+};
+
+auto result_of(int id) {
+    return [id](const Json& e) { return e.value("type", std::string()) == "result" && e.value("requestId", 0) == id; };
+}
+
+auto output_containing(std::string text) {
+    return [text](const Json& e) { return e.value("type", std::string()) == "output" && e.value("text", std::string()).find(text) != std::string::npos; };
+}
+
+Json state_of(const Json& list, const std::string& id) {
+    for (const auto& m : list) {
+        if (m["id"] == id) return m;
+    }
+    return Json();
+}
+
+Json run(Host& h, int id, const std::string& command, Json args = Json::array()) {
+    h.post(Json{{"type", "command"}, {"command", command}, {"args", std::move(args)}, {"requestId", id}});
+    auto r = wait_for(h, result_of(id));
+    REQUIRE(r);
+    return *r;
+}
+
+HostConfig config(const std::filesystem::path& dir) {
+    HostConfig c;
+    c.mod_dirs = {dir};
+    c.workspace = std::filesystem::temp_directory_path();
+    c.core_version = "0.5.0";
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("compatibilite et dependances entre Mods", "[mods][host]") {
+    const auto dir = make_mods("europa-contract-compat",
+                               {{"com.europaide.api2", {{"engines", {{"modApi", "^2.0"}}}, {"contributes", {{"commands", commands({"api2.echo"})}}}}},
+                                {"com.europaide.vieux", {{"engines", {{"core", ">=1.0.0"}}}}},
+                                {"com.europaide.base", {{"provides", {{"toolchain.test", "1.2.0"}}}, {"contributes", {{"commands", commands({"base.echo"})}}}}},
+                                {"com.europaide.client",
+                                 {{"dependencies", {{"mods", {{"com.europaide.base", "^1.0"}}}, {"capabilities", {{"toolchain.test", ">=1.1"}}}}},
+                                  {"contributes", {{"commands", commands({"client.echo"})}}}}},
+                                {"com.europaide.orphelin", {{"dependencies", {{"mods", {{"com.europaide.absent", "*"}}}}}}},
+                                {"com.europaide.chaine", {{"dependencies", {{"mods", {{"com.europaide.orphelin", "*"}}}}}}},
+                                {"com.europaide.facultatif", {{"dependencies", {{"mods", {{"com.europaide.absent", {{"version", "*"}, {"presence", "optional"}}}}}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "mods"; }));
+    const Json list = h.list();
+    CHECK(state_of(list, "com.europaide.api2")["state"] == "incompatible");
+    CHECK(state_of(list, "com.europaide.vieux")["state"] == "incompatible");
+    CHECK(state_of(list, "com.europaide.orphelin")["state"] == "incompatible");
+    CHECK(state_of(list, "com.europaide.chaine")["state"] == "incompatible");  // par transitivite
+    CHECK(state_of(list, "com.europaide.facultatif")["state"] == "inactive");
+    CHECK(state_of(list, "com.europaide.client")["state"] == "inactive");
+
+    // Commande d'un Mod incompatible : absente du registre.
+    CHECK(run(h, 1, "api2.echo").contains("error"));
+
+    // Activer le client demarre d'abord sa dependance.
+    auto r = run(h, 2, "client.echo", {42});
+    CHECK(r["result"] == Json{42});
+    REQUIRE(wait_for(h, [](const Json&) { return false; }, std::chrono::seconds(0)) == std::nullopt);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (state_of(h.list(), "com.europaide.base")["state"] != "running" && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(state_of(h.list(), "com.europaide.base")["state"] == "running");
+    CHECK(state_of(h.list(), "com.europaide.base")["activatedBy"] == "dependance de com.europaide.client");
+}
+
+TEST_CASE("registre de commandes, contexte et execution entre Mods", "[mods][host]") {
+    Json gated = Json::array({Json{{"id", "test.gated"}, {"title", "Echo"}, {"description", "Disponible quand test.ready"}, {"category", "Test"}, {"enablement", "test.ready"}},
+                              Json{{"id", "test.echo"}, {"title", "Echo"}}, Json{{"id", "test.run"}, {"title", "Run"}, {"menu", false}},
+                              Json{{"id", "test.context"}, {"title", "Ctx"}}, Json{{"id", "test.register"}, {"title", "Reg"}}});
+    const Json test_extra{{"contributes", {{"commands", gated}, {"keybindings", Json::array({Json{{"command", "test.echo"}, {"key", "ctrl+e"}, {"when", "editorFocus"}}})}}}};
+    const Json permission{{"id", "commands.execute"}, {"scope", {{"commands", {"test.echo"}}}}, {"reason", "Appeler l'echo du Mod test."}};
+    const Json ami_extra{{"contributes", {{"commands", commands({"ami.run"})}}}, {"permissions", Json::array({permission})}};
+    const auto dir = make_mods("europa-contract-commands", {{"com.europaide.test", test_extra},
+                                                            {"com.europaide.ami", ami_extra},
+                                                            {"com.europaide.inconnu", {{"contributes", {{"commands", commands({"inconnu.run"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    auto cmds = wait_for(h, [](const Json& e) { return e["type"] == "commands"; });
+    REQUIRE(cmds);
+    Json gated_meta, echo_meta;
+    for (const auto& c : (*cmds)["commands"]) {
+        if (c["id"] == "test.gated") gated_meta = c;
+        if (c["id"] == "test.echo") echo_meta = c;
+    }
+    CHECK(gated_meta["enabled"] == false);
+    CHECK(gated_meta["description"] == "Disponible quand test.ready");
+    CHECK(gated_meta["mod"] == "com.europaide.test");
+    CHECK(echo_meta["keybindings"][0]["key"] == "ctrl+e");
+
+    CHECK(run(h, 1, "test.gated", {1})["error"].get<std::string>().find("indisponible") != std::string::npos);
+    // Le Mod pose sa cle de contexte : la commande devient disponible.
+    CHECK(run(h, 2, "test.context", {"test.ready", true}).contains("result"));
+    REQUIRE(wait_for(h, [](const Json& e) {
+        if (e["type"] != "commands") return false;
+        for (const auto& c : e["commands"]) {
+            if (c["id"] == "test.gated") return c["enabled"] == true;
+        }
+        return false;
+    }));
+    CHECK(run(h, 3, "test.gated", {1})["result"] == Json{1});
+    // Cle hors de son espace de noms : ignoree.
+    run(h, 4, "test.context", {"ami.x", true});
+    h.post(Json{{"type", "context"}, {"values", {{"test.ready", nullptr}}}});
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "context" && e["values"].contains("test.ready"); }));
+    CHECK(run(h, 5, "test.gated", {1}).contains("error"));
+
+    // Execution par un autre Mod : selon sa permission et sa portee.
+    CHECK(run(h, 6, "ami.run", {"test.echo", {7}})["result"] == Json{7});
+    CHECK(run(h, 7, "ami.run", {"test.context", {"test.x", 1}})["result"]["code"] == -32010);
+    CHECK(run(h, 8, "inconnu.run", {"test.echo", {7}})["result"]["code"] == -32010);
+    // Un Mod appelle ses propres commandes sans permission.
+    CHECK(run(h, 9, "test.run", {"test.echo", {8}})["result"] == Json{8});
+
+    // Commande dynamique, dans l'espace de noms du Mod seulement.
+    CHECK(run(h, 10, "test.register", {{{"id", "test.dyn"}, {"title", "Dyn"}}})["result"] == Json::object());
+    CHECK(run(h, 11, "test.dyn")["result"] == "dynamique");
+    CHECK(run(h, 12, "test.register", {{{"id", "ami.vol"}, {"title", "Vol"}}})["result"].contains("error"));
+}
+
+TEST_CASE("evenements entre Mods et du Core", "[mods][host]") {
+    const auto dir = make_mods("europa-contract-events", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.subscribe", "test.publish"})}}}}},
+                                                          {"com.europaide.ami", {{"contributes", {{"commands", commands({"ami.subscribe", "ami.publish"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    CHECK(run(h, 1, "test.subscribe", {"core.document.*", "ami.ping"})["result"]["events"].size() == 2);
+    CHECK(run(h, 2, "ami.subscribe", {"test.*"})["result"]["events"].size() == 1);
+
+    h.post(Json{{"type", "didOpen"}, {"path", "/tmp/a.txt"}, {"language", "plaintext"}, {"text", "x"}});
+    auto e = wait_for(h, output_containing("evenement core.document.opened de core"));
+    REQUIRE(e);
+    CHECK((*e)["mod"] == "com.europaide.test");
+
+    run(h, 3, "ami.publish", {"ami.ping", {{"n", 1}}});
+    e = wait_for(h, output_containing("evenement ami.ping de com.europaide.ami"));
+    REQUIRE(e);
+    CHECK((*e)["mod"] == "com.europaide.test");
+
+    // Un Mod ne publie que dans ses espaces de noms.
+    run(h, 4, "ami.publish", {"test.faux", 1});
+    REQUIRE(wait_for(h, [](const Json& ev) { return ev["type"] == "log" && ev.value("text", std::string()).find("events/publish refuse") != std::string::npos; }));
+    run(h, 5, "test.publish", {"test.vrai", 2});
+    e = wait_for(h, output_containing("evenement test.vrai"));
+    REQUIRE(e);
+    CHECK((*e)["mod"] == "com.europaide.ami");
+}
+
+TEST_CASE("parametres des Mods : schema, fichiers, ecriture et notification", "[mods][host]") {
+    const Json schema{{"type", "object"},
+                      {"properties",
+                       {{"delai", {{"type", "integer"}, {"minimum", 0}, {"default", 3}}},
+                        {"chemin", {{"type", "string"}, {"scope", "user"}}}}}};
+    const auto dir = make_mods("europa-contract-settings",
+                               {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.settings", "test.setting"})}, {"settings", schema}}}}}});
+    const auto user = dir / "user-settings.json";
+    const auto ws = dir / "ws" / ".europaide" / "settings.json";
+    std::filesystem::create_directories(ws.parent_path());
+    std::ofstream(user) << "// commentaire\n{\"com.europaide.test\": {\"delai\": -4, \"chemin\": \"/opt/x\"}}";
+    std::ofstream(ws) << R"({"com.europaide.test": {"chemin": "/tmp/projet"}})";
+    HostConfig c = config(dir);
+    c.user_settings_file = user;
+    c.workspace_settings_file = ws;
+    TestHost h(c);
+    h.start();
+    auto s = run(h, 1, "test.settings")["result"];
+    CHECK(s["delai"] == 3);  // -4 invalide : defaut
+    CHECK(s["chemin"] == "/opt/x");  // portee « user » : le projet ne compte pas
+
+    CHECK(run(h, 2, "test.setting", {"delai", -1})["result"].contains("error"));
+    CHECK(run(h, 3, "test.setting", {"chemin", "/x", "workspace"})["result"].contains("error"));
+    CHECK(run(h, 4, "test.setting", {"inconnu", 1})["result"].contains("error"));
+    auto ok = run(h, 5, "test.setting", {"delai", 9, "workspace"})["result"];
+    CHECK(ok["settings"]["delai"] == 9);
+    REQUIRE(wait_for(h, output_containing("parametres {")));
+    std::ifstream in(ws);
+    const Json written = Json::parse(in);
+    CHECK(written["com.europaide.test"]["delai"] == 9);
+    CHECK(written["com.europaide.test"]["chemin"] == "/tmp/projet");
+
+    // Fichier modifie a la main puis rechargement par l'interface.
+    std::ofstream(user, std::ios::trunc) << R"({"com.europaide.test": {"chemin": "/opt/y"}})";
+    h.post(Json{{"type", "reloadSettings"}});
+    REQUIRE(wait_for(h, output_containing("/opt/y")));
+    CHECK(state_of(h.list(), "com.europaide.test")["settings"]["values"]["chemin"] == "/opt/y");
+}
+
+TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
+    const Json spawn{{"id", "process.spawn"}, {"scope", {{"executables", {"node"}}}}, {"reason", "Lancer le serveur."}};
+    const Json ami_extra{{"contributes", {{"commands", commands({"ami.server", "ami.init"})}}}, {"permissions", Json::array({spawn})}};
+    const auto dir = make_mods("europa-contract-perms", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.server"})}}}}},
+                                                         {"com.europaide.ami", ami_extra}});
+    TestHost h(config(dir));
+    h.start();
+    auto denied = run(h, 1, "test.server", {"/usr/bin/true"})["result"];
+    CHECK(denied["code"] == -32010);
+    // Avec process.spawn : accepte ; hors portee, seulement journalise.
+    CHECK(run(h, 2, "ami.server", {"/usr/bin/true"})["result"] == Json::object());
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e.value("text", std::string()).find("hors de la portee") != std::string::npos; }));
+    const auto perms = state_of(h.list(), "com.europaide.ami")["permissions"];
+    REQUIRE(perms.size() == 1);
+    CHECK(perms[0]["id"] == "process.spawn");
+    const auto init = run(h, 3, "ami.init")["result"];
+    CHECK(init["permissions"] == Json{"process.spawn"});
+    CHECK(init["host"]["modApi"] == "1.1");
+}

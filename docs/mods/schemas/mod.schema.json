@@ -375,6 +375,14 @@
                 "type": "boolean",
                 "default": true,
                 "description": "false : la commande n'apparaît pas dans le menu Outils (elle attend des arguments)."
+              },
+              "description": {
+                "type": "string",
+                "description": "Texte d'aide (palette de commandes, infobulles)."
+              },
+              "enablement": {
+                "type": "string",
+                "description": "Clause when : la commande n'est exécutable que si elle est vraie (docs/mods/protocole.md, « Contexte et clauses when »)."
               }
             }
           }
@@ -405,8 +413,15 @@
           }
         },
         "settings": {
-          "$ref": "#/$defs/relPath",
-          "description": "Fichier JSON Schema des paramètres du Mod."
+          "oneOf": [
+            {
+              "$ref": "#/$defs/relPath"
+            },
+            {
+              "type": "object"
+            }
+          ],
+          "description": "Schéma JSON des paramètres du Mod : fichier relatif au Mod, ou schéma en ligne. Propriété « scope » : user, workspace ou any."
         },
         "themes": {
           "type": "array",
@@ -825,12 +840,13 @@
             "environment.manage",
             "secrets",
             "clipboard",
-            "mod.services"
+            "mod.services",
+            "commands.execute"
           ]
         },
         "scope": {
           "type": "object",
-          "description": "Restreint la permission. Clés selon la permission : paths, executables, hosts, services, keys.",
+          "description": "Restreint la permission. Clés selon la permission : paths, executables, hosts, services, keys, commands.",
           "additionalProperties": false,
           "properties": {
             "paths": {
@@ -862,6 +878,13 @@
               "items": {
                 "type": "string"
               }
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "commands.execute : motifs d'identifiants de commandes (« git.* »)."
             }
           }
         },

@@ -26,7 +26,8 @@ struct HostConfig {
     std::filesystem::path workspace;
     // Mods desactives (identifiants) : decouverts mais jamais lances.
     std::vector<std::string> disabled;
-    // Parametres par Mod : { "com.europaide.git": { ... } }.
+    // Parametres par Mod : { "com.europaide.git": { ... } } (deja fusionnes),
+    // utilises quand aucun fichier n'est donne ci-dessous.
     Json settings = Json::object();
     std::string core_version;
     // Relances apres un arret anormal (runtime.restartPolicy = on-failure).
@@ -34,6 +35,11 @@ struct HostConfig {
     // Autres dossiers de l'espace de travail (multi-racine), apres
     // `workspace` qui reste le dossier principal (cwd des Mods…).
     std::vector<std::filesystem::path> folders;
+    // Fichiers de parametres (JSON avec commentaires) : utilisateur et projet
+    // (.europaide/settings.json). Donnes, l'hote les lit lui-meme et y ecrit
+    // ce que demandent les Mods (settings/update).
+    std::filesystem::path user_settings_file;
+    std::filesystem::path workspace_settings_file;
 };
 
 class Host {

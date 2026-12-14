@@ -162,6 +162,10 @@ europa_mod_host* europa_mods_new(const char* config_json) {
         for (const auto& f : j.value("folders", eu::Json::array())) c.folders.push_back(eu::path_from_utf8(f.get<std::string>()));
         for (const auto& d : j.value("disabled", eu::Json::array())) c.disabled.push_back(d.get<std::string>());
         c.settings = j.value("settings", eu::Json::object());
+        if (auto f = j.find("settingsFiles"); f != j.end() && f->is_object()) {
+            c.user_settings_file = eu::path_from_utf8(f->value("user", std::string()));
+            c.workspace_settings_file = eu::path_from_utf8(f->value("workspace", std::string()));
+        }
         c.core_version = j.value("coreVersion", std::string(EUROPA_VERSION_STRING));
         return new europa_mod_host{std::make_unique<eu::mods::Host>(std::move(c))};
     } catch (...) {

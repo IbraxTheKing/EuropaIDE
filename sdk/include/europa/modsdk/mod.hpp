@@ -103,6 +103,39 @@ public:
     // request()) : workspace/executeCommand, par exemple.
     Json lsp_request(std::string_view server, std::string_view method, Json params);
 
+    // ── Mod API 1.1 : commandes, contexte, evenements, parametres ──
+    // Comme request(), ces appels bloquent : jamais depuis le fil de lecture
+    // (gestionnaires de command_async), toujours depuis le fil de travail ou
+    // un fil a soi.
+
+    // L'hote propose-t-il cette fonction (« events », « settings »…) ?
+    [[nodiscard]] bool host_supports(std::string_view capability) const;
+    // Execute une commande du registre. Celle d'un autre Mod demande la
+    // permission commands.execute (portee « commands » : motifs d'ids).
+    Json execute_command(std::string_view id, Json args = Json::array());
+    // Commande creee a l'execution : {id, title, description, category,
+    // enablement} ; l'id doit etre dans un espace de noms du Mod (son
+    // identifiant, ou le premier segment de ses commandes declarees).
+    void register_command(Json meta, std::function<Json(const Json& args)> handler);
+    void unregister_command(std::string_view id);
+    // Cle de contexte des clauses when/enablement (espace de noms du Mod).
+    void set_context(std::string_view key, Json value);
+    // Abonnement a des evenements : nom exact, « prefixe.* » ou « * ».
+    // Evenements du Core : core.document.{opened,changed,saved,closed},
+    // core.workspace.{foldersChanged,scanned}, core.mod.stateChanged,
+    // core.context.changed, core.settings.changed. Le gestionnaire
+    // s'execute sur le fil de travail. Avant ou apres run().
+    using EventHandler = std::function<void(const std::string& event, const std::string& source, const Json& data)>;
+    void subscribe(std::string pattern, EventHandler handler);
+    // Publie un evenement (nom dans un espace de noms du Mod) pour les Mods abonnes.
+    void publish(std::string_view event, Json data = Json::object());
+    // Ecrit un parametre du Mod (valide par son schema) dans la couche
+    // "user" ou "workspace" ; null le retire. Renvoie les parametres effectifs.
+    Json update_setting(std::string_view key, Json value, std::string_view target = "user");
+    // Appele (fil de travail) quand les parametres effectifs du Mod changent ;
+    // settings() renvoie deja les nouvelles valeurs.
+    void on_settings_changed(std::function<void(const Json& settings)> handler);
+
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);
 
