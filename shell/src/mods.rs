@@ -235,18 +235,18 @@ fn strip_comments(text: &str) -> String {
 }
 
 /// Mods désactivés : `"mods.disabled": [...]` dans les paramètres, et
-/// l'Intelligence si `"com.europaide.intelligence": {"enabled": false}` y
-/// figure. Sans modèle, l'Intelligence ne fait aucune requête : sa vue
-/// propose de télécharger un petit modèle local (à la demande seulement).
+/// tout Mod dont la section de paramètres dit `"enabled": false`
+/// (`"<id du Mod>": {"enabled": false}`).
 pub fn disabled_mods(settings: &Value) -> Vec<String> {
     let mut out: Vec<String> = settings
         .get("mods.disabled")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
-    let ai = settings.get("com.europaide.intelligence").and_then(|s| s.get("enabled")).and_then(Value::as_bool).unwrap_or(true);
-    if !ai && !out.iter().any(|m| m == "com.europaide.intelligence") {
-        out.push("com.europaide.intelligence".into());
+    for (id, section) in settings.as_object().into_iter().flatten() {
+        if section.get("enabled").and_then(Value::as_bool) == Some(false) && !out.contains(id) {
+            out.push(id.clone());
+        }
     }
     out
 }
@@ -282,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_settings_override_and_ai_can_be_turned_off() {
+    fn workspace_settings_override_and_any_mod_can_be_turned_off() {
         let d = TempDir::new();
         std::fs::create_dir_all(d.0.join(".europaide")).unwrap();
         std::fs::write(d.0.join(".europaide/settings.json"), r#"{"com.europaide.git": {"path": "/opt/git"}, "mods.disabled": ["com.europaide.docker"]}"#).unwrap();
@@ -291,8 +291,8 @@ mod tests {
         let disabled = disabled_mods(&s);
         assert!(disabled.contains(&"com.europaide.docker".to_string()));
         assert!(!disabled.contains(&"com.europaide.intelligence".to_string()));
-        let off = json!({"com.europaide.intelligence": {"enabled": false}});
-        assert_eq!(disabled_mods(&off), ["com.europaide.intelligence"]);
+        let off = json!({"com.example.outil": {"enabled": false}, "com.example.autre": {"enabled": true}, "editor.tabSize": 4});
+        assert_eq!(disabled_mods(&off), ["com.example.outil"]);
     }
 
     #[test]

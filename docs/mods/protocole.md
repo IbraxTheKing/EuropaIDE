@@ -38,7 +38,8 @@ déclare l'exécutable et ce que le Mod apporte :
 - `${exe}` vaut `.exe` sous Windows, rien ailleurs ; `${platform}` vaut
   `linux-x64`, `windows-arm64`… ; `${modDir}` est le dossier du Mod.
 - Activation : `onStartup`, `workspaceContains:<motif>` (`**/Dockerfile`,
-  `.git`…), `onLanguage:<id>`, `onCommand:<id>`, `onView:<id>`. Sans
+  `.git`…), `onLanguage:<id>` (`onLanguage:*` : premier document ouvert,
+  quel que soit son langage), `onCommand:<id>`, `onView:<id>`. Sans
   évènement correspondant, le Mod démarre à sa première commande ou quand sa
   vue s'affiche. À l'ouverture d'un espace de travail, l'hôte parcourt **une
   seule fois** tous ses dossiers (12 niveaux, 100 000 entrées au plus ;
@@ -522,7 +523,11 @@ réponse sur le fil de travail).
 ### Éditeur, explorateur
 
 - Commandes lancées depuis l'éditeur (raccourci, menu `editor/context`) :
-  arguments `[chemin, {line, column}]` (depuis 0).
+  arguments `[chemin, {line, column, selectedText}]` (depuis 0 ;
+  `selectedText` seulement s'il y a une sélection). Le Mod lit le texte avec
+  `documents/get` et modifie le document par `documents/applyEdit`
+  (permission `fs.write`).
+- Clé de contexte `editorHasSelection` (menus « … la sélection »).
 - `Ctrl+Espace` est gardé par l'éditeur et passé à la commande de Mod qui le
   déclare (`keybindings`, `ctrl+space`) et dont la clause `when` est vraie.
 - Clé de contexte `resourceRole` : `module`, `sources`, `tests`,
@@ -543,6 +548,19 @@ réponse sur le fil de travail).
   délai (`timeoutMs`, 10 s par défaut). SDK : `on_will_rename`.
 - `debuggers[].entryPoints: {langage: expression}` : ligne qui déclare un
   point d'entrée (icône ▶, fichiers lançables).
+- `inlineCompletionProviders: [{command, languages, when}]` : propositions
+  en gris pendant la frappe (UI : `inlineCompletionProviders`). Après une
+  pause, l'interface appelle la commande du premier fournisseur dont le
+  langage (liste vide : tous) et la clause `when` conviennent, avec
+  `[{path, language, line, column, prefix, suffix, lineRest, maxTokens}]` ;
+  la commande renvoie `{text}` (vide : rien à proposer). Une demande à la
+  fois ; une réponse arrivée après une frappe est ignorée. Le Mod règle sa
+  clause par ses clés de contexte (`context/set`).
+
+### Désactiver un Mod
+
+`"mods.disabled": [ids]` dans les paramètres, ou `"<id du Mod>": {"enabled":
+false}` pour n'importe quel Mod : il n'est pas chargé.
 
 ## Débogage
 

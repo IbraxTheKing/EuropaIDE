@@ -1190,6 +1190,33 @@
               "description": "Noms de dossiers ou fichiers cachés et jamais parcourus (* ? {a,b})."
             }
           }
+        },
+        "inlineCompletionProviders": {
+          "type": "array",
+          "description": "Mod API 1.6 : propositions en gris pendant la frappe. L'interface appelle la commande avec [{path, language, line, column, prefix, suffix, lineRest, maxTokens}] ; elle renvoie {text}.",
+          "items": {
+            "type": "object",
+            "required": [
+              "command"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "languages": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Langages servis (vide ou absent : tous)."
+              },
+              "when": {
+                "type": "string",
+                "description": "Clause when (clés de contexte du Mod, editorLangId…)."
+              }
+            }
+          }
         }
       }
     },

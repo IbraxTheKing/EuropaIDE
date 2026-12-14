@@ -88,11 +88,10 @@ pub struct Editors {
     pub generate_requested: Signal<PathBuf>,
     /// Éléments cochés dans une liste de `CodeEditor::show_checklist`.
     pub choices_checked: Signal<(PathBuf, Vec<usize>)>,
-    /// Pause de frappe dans un document : proposition de l'IA possible.
+    /// Pause de frappe dans un document : proposition en ligne possible.
     pub inline_requested: Signal<PathBuf>,
-    /// Modèle d'IA disponible : complétion en ligne et entrées « Assistant »
-    /// du menu contextuel.
-    ai: Cell<AiMenu>,
+    /// Un Mod fournit des propositions en ligne.
+    inline: Cell<bool>,
     /// Avant l'enregistrement demandé d'un document texte : si le crochet
     /// renvoie true, il appellera lui-même `save_path_now` (participants
     /// des Mods : modifications appliquées d'abord).
@@ -104,15 +103,6 @@ pub struct Editors {
     /// Points d'entrée par langage (`contributes.debuggers[].entryPoints`
     /// des Mods : expression d'une ligne qui déclare un main).
     entry_points: RefCell<Vec<(String, regex::Regex)>>,
-}
-
-/// Ce que l'IA propose dans l'éditeur.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct AiMenu {
-    /// Entrées « Commenter / Expliquer / Discuter » du menu contextuel.
-    pub menu: bool,
-    /// Propositions en gris pendant la frappe.
-    pub inline: bool,
 }
 
 impl Editors {
@@ -146,7 +136,7 @@ impl Editors {
             extra_context: RefCell::new(None),
             choices_checked: Signal::new(),
             inline_requested: Signal::new(),
-            ai: Cell::new(AiMenu::default()),
+            inline: Cell::new(false),
         });
 
         let w = Rc::downgrade(&me);
@@ -319,7 +309,7 @@ impl Editors {
                 me.generate_requested.emit(&p);
             }
         });
-        editor.set_inline_enabled(self.ai.get().inline);
+        editor.set_inline_enabled(self.inline.get());
         let w = Rc::downgrade(self);
         let ew = Rc::downgrade(&editor);
         editor.inline_requested.connect(move |_| {
@@ -372,19 +362,6 @@ impl Editors {
                 a
             };
             let mut menu = Menu::new("");
-            if me.ai.get().menu {
-                // Assistant d'IA : sur la sélection, sinon la fonction au curseur.
-                let what = if e.selected_text().is_empty() { "la fonction" } else { "la sélection" };
-                // Entrées à plat (les sous-menus des menus contextuels ne sont
-                // pas rendus pareil sur toutes les plateformes).
-                menu = menu
-                    .action(&command("ai.document_function", "IA : commenter la fonction"))
-                    .action(&command("ai.document_file", "IA : commenter tout le fichier"))
-                    .action(&command("ai.explain", &format!("IA : expliquer {what}")))
-                    .action(&command("ai.discuss", &format!("IA : discuter de {what}…")))
-                    .action(&command("ai.discuss_file", "IA : discuter du fichier…"))
-                    .separator();
-            }
             let extra = me.extra_context.borrow().clone();
             if let Some(extra) = extra {
                 let items = extra(&menu_path);
@@ -496,13 +473,13 @@ impl Editors {
     }
 
     /// Éditeur qui affiche `path`.
-    /// Modèle d'IA prêt (ou plus) : met à jour tous les éditeurs.
-    pub fn set_ai(&self, ai: AiMenu) {
-        if self.ai.replace(ai) == ai {
+    /// Propositions en ligne fournies par un Mod (ou plus) : tous les éditeurs.
+    pub fn set_inline_enabled(&self, on: bool) {
+        if self.inline.replace(on) == on {
             return;
         }
         for (_, e) in self.open_documents() {
-            e.set_inline_enabled(ai.inline);
+            e.set_inline_enabled(on);
         }
     }
 

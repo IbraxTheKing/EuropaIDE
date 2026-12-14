@@ -558,4 +558,26 @@ void Mod::every(std::function<int()> interval_seconds, std::function<void()> tas
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});
 }
 
+std::string file_uri(const std::filesystem::path& path) {
+    std::string p = path_to_utf8(path);
+    for (auto& c : p) {
+        if (c == '\\') c = '/';
+    }
+    if (!p.starts_with("/")) p = "/" + p;  // C:/… sous Windows
+    std::string out = "file://";
+    static const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : p) {
+        const bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                           std::string_view("/-._~:").find(static_cast<char>(c)) != std::string_view::npos;
+        if (plain) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out += '%';
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 15]);
+        }
+    }
+    return out;
+}
+
 }  // namespace eu::modsdk

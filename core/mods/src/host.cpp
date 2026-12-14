@@ -412,6 +412,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     // (emplacement, commande, clause when, fichiers .nuiv/.nuis).
     void emit_ui_contributions() {
         Json menus = Json::object(), views = Json::array(), editors = Json::array(), templates = Json::array();
+        Json inline_providers = Json::array();
         Json layout{{"moduleMarkers", Json::array()}, {"sourceRoots", Json::array()},       {"testRoots", Json::array()},
                     {"resourceRoots", Json::array()}, {"testResourceRoots", Json::array()}, {"exclude", Json::array()}};
         std::vector<std::pair<std::string, std::string>> notes;
@@ -495,6 +496,21 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                     }
                     templates.push_back(Json{{"mod", mf.id}, {"command", command}, {"filePatterns", patterns}});
                 }
+                // Propositions en ligne pendant la frappe (texte gris au curseur).
+                for (const auto& p : mf.contributes.value("inlineCompletionProviders", Json::array())) {
+                    const std::string command = p.value("command", std::string());
+                    if (commands.find(command) == commands.end() && !mf.owns_name(command)) {
+                        notes.emplace_back(mf.id, "inlineCompletionProviders : commande inconnue « " + command + " »");
+                        continue;
+                    }
+                    const std::string when = p.value("when", std::string());
+                    if (auto err = check_when(when); !err.empty()) {
+                        notes.emplace_back(mf.id, "inlineCompletionProviders : clause when illisible (" + err + ")");
+                        continue;
+                    }
+                    inline_providers.push_back(Json{{"mod", mf.id}, {"command", command}, {"when", when},
+                                                    {"languages", p.value("languages", Json::array())}});
+                }
                 const Json pl = mf.contributes.value("projectLayout", Json::object());
                 for (auto& [key, list] : layout.items()) {
                     for (const auto& v : pl.is_object() ? pl.value(key, Json::array()) : Json::array()) {
@@ -509,7 +525,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                            std::tuple(b.value("group", std::string()), b.value("order", 0), b.value("title", std::string()));
                 });
             }
-            auto dump = menus.dump() + views.dump() + editors.dump() + templates.dump() + layout.dump();
+            auto dump = menus.dump() + views.dump() + editors.dump() + templates.dump() + layout.dump() + inline_providers.dump();
             if (dump == ui_published) return;
             ui_published = std::move(dump);
         }
@@ -519,6 +535,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         emit(Json{{"type", "customEditors"}, {"editors", std::move(editors)}});
         emit(Json{{"type", "fileTemplates"}, {"templates", std::move(templates)}});
         emit(Json{{"type", "projectLayout"}, {"layout", std::move(layout)}});
+        emit(Json{{"type", "inlineCompletionProviders"}, {"providers", std::move(inline_providers)}});
     }
 
     // Sessions des editeurs specialises : l'interface ouvre un fichier dans
@@ -2875,7 +2892,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             std::lock_guard lock(mutex);
             for (std::size_t i = 0; i < mods.size(); ++i) {
                 for (const auto& a : mods[i].manifest.activation) {
-                    if (a == event) matching.push_back(i);
+                    // « onLanguage:* » : le premier document ouvert, quel qu'il soit.
+                    if (a == event || (a == "onLanguage:*" && event.starts_with("onLanguage:"))) {
+                        matching.push_back(i);
+                        break;
+                    }
                 }
             }
         }

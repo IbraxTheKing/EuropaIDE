@@ -32,7 +32,12 @@ impl Workbench {
         match self.current_doc() {
             Some((p, e)) => {
                 let pos = e.cursor_pos();
-                json!([p.to_string_lossy(), {"line": pos.line, "column": pos.column}])
+                let mut at = json!({"line": pos.line, "column": pos.column});
+                let selected = e.selected_text();
+                if !selected.is_empty() {
+                    at["selectedText"] = json!(selected);
+                }
+                json!([p.to_string_lossy(), at])
             }
             None => json!([]),
         }
@@ -97,6 +102,8 @@ impl Workbench {
         if let Some(p) = &path {
             if is_dir != Some(true) {
                 ctx.insert("editorLangId".into(), json!(self.language_of(p)));
+                let selection = self.editors.editor_for(p).is_some_and(|e| !e.selected_text().is_empty());
+                ctx.insert("editorHasSelection".into(), json!(selection));
             }
             ctx.insert("resourcePath".into(), json!(p.to_string_lossy()));
             ctx.insert("resourceFilename".into(), json!(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));

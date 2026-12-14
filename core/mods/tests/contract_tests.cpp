@@ -584,6 +584,8 @@ TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mo
                                                           {{"command", "test.echo"}}})},                            // motifs requis
                            {"projectLayout", {{"moduleMarkers", {"build.lignes"}}, {"sourceRoots", {"lignes"}}, {"exclude", {".cache-lignes"}}}},
                            {"renameParticipants", Json::array({{{"filePatterns", {"*.lignes"}}}})},
+                           {"inlineCompletionProviders", Json::array({{{"command", "test.echo"}, {"when", "test.pret"}, {"languages", {"lignes"}}},
+                                                                      {{"command", "autre.vole"}}})},
                            {"menus", {{"commandPalette", Json::array({{{"command", "test.echo"}}})}}}};
     const auto dir = make_mods("europa-contract-window", {{"com.europaide.test", {{"contributes", contributes}}}});
     TestHost h(config(dir));
@@ -600,6 +602,11 @@ TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mo
     auto menus = wait_for(h, [](const Json& e) { return e["type"] == "menus"; });
     REQUIRE(menus);
     CHECK((*menus)["menus"]["commandPalette"].size() == 1);
+    auto inline_providers = wait_for(h, [](const Json& e) { return e["type"] == "inlineCompletionProviders"; });
+    REQUIRE(inline_providers);
+    REQUIRE((*inline_providers)["providers"].size() == 1);
+    CHECK((*inline_providers)["providers"][0]["when"] == "test.pret");
+    CHECK((*inline_providers)["providers"][0]["languages"] == Json::array({"lignes"}));
 
     // Question : l'interface recoit « prompt », sa reponse revient au Mod.
     h.post(Json{{"type", "command"}, {"command", "test.call"}, {"args", {"window/showInputBox", {{"title", "Nom"}, {"value", "A"}}}}, {"requestId", 1}});

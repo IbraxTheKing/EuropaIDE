@@ -231,4 +231,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// URI file:// d'un chemin (positions et modifications au format LSP).
+[[nodiscard]] std::string file_uri(const std::filesystem::path& path);
+
 }  // namespace eu::modsdk

@@ -8,6 +8,7 @@
 #include <regex>
 
 #include "europa/base/path.hpp"
+#include "europa/modsdk/mod.hpp"
 #include "europa/process/process.hpp"
 
 namespace fs = std::filesystem;
@@ -265,25 +266,7 @@ fs::path default_components_dir() {
     return fs::temp_directory_path() / "europaide-components";
 }
 
-std::string file_uri(const fs::path& path) {
-    std::string p = path_to_utf8(path);
-    for (auto& c : p) {
-        if (c == '\\') c = '/';
-    }
-    if (!p.starts_with("/")) p = "/" + p;  // C:/… sous Windows
-    std::string out = "file://";
-    static const char* hex = "0123456789ABCDEF";
-    for (unsigned char c : p) {
-        if (std::isalnum(c) || std::string_view("/-._~:").find(static_cast<char>(c)) != std::string_view::npos) {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out += '%';
-            out.push_back(hex[c >> 4]);
-            out.push_back(hex[c & 15]);
-        }
-    }
-    return out;
-}
+std::string file_uri(const fs::path& path) { return eu::modsdk::file_uri(path); }
 
 Json jdtls_initialization_options(const fs::path& workspace, const std::vector<fs::path>& bundles, const Json& settings) {
     Json b = Json::array();

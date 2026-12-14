@@ -8,7 +8,7 @@
   "category": "intelligence",
   "publisher": "europaide",
   "license": "MIT",
-  "engines": { "core": "*", "modApi": "^1.0" },
+  "engines": { "core": "*", "modApi": "^1.6" },
   "platforms": ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64", "macos-x64", "macos-arm64"],
   "dependencies": {
     "components": {
@@ -30,12 +30,13 @@
   },
   "permissions": [
     { "id": "fs.read", "scope": { "paths": ["${workspace}"] }, "reason": "Joindre le fichier ouvert à une question." },
+    { "id": "fs.write", "scope": { "paths": ["${workspace}"] }, "reason": "Insérer les commentaires rédigés au-dessus des fonctions (jamais de modification du code)." },
     { "id": "process.spawn", "scope": { "executables": ["curl", "llama-server"] }, "reason": "Requêtes HTTP et serveur de modèle local." },
     { "id": "network", "reason": "Joindre le modèle (local par défaut) ; télécharger le modèle et llama.cpp à la demande de l'utilisateur." },
     { "id": "secrets", "scope": { "keys": ["${setting:apiKeyEnv}"] }, "optional": true, "reason": "Lire la clé d'API d'un service distant." }
   ],
   "runtime": { "isolation": "process", "restartPolicy": "on-failure" },
-  "activation": ["onView:intelligence.chat", "onCommand:intelligence.status"],
+  "activation": ["onLanguage:*", "onView:intelligence.chat", "onCommand:intelligence.status"],
   "entryPoints": {
     "process": { "executable": "bin/europa-mod-intelligence${exe}" }
   },
@@ -54,7 +55,27 @@
       { "id": "intelligence.ask", "title": "Poser une question", "category": "Assistant", "menu": false },
       { "id": "intelligence.discuss", "title": "Discuter d'un extrait de code", "category": "Assistant", "menu": false },
       { "id": "intelligence.complete", "title": "Compléter le code au curseur", "category": "Assistant", "menu": false },
-      { "id": "intelligence.document", "title": "Rédiger un commentaire de documentation", "category": "Assistant", "menu": false }
+      { "id": "intelligence.document", "title": "Rédiger un commentaire de documentation", "category": "Assistant", "menu": false },
+      { "id": "intelligence.openChat", "title": "Assistant IA", "category": "Assistant" },
+      { "id": "intelligence.documentFunction", "title": "IA : commenter la fonction", "category": "Assistant", "menu": false },
+      { "id": "intelligence.documentFile", "title": "IA : commenter tout le fichier", "category": "Assistant", "menu": false },
+      { "id": "intelligence.explain", "title": "IA : expliquer le code", "category": "Assistant", "menu": false },
+      { "id": "intelligence.discussCode", "title": "IA : discuter du code…", "category": "Assistant", "menu": false },
+      { "id": "intelligence.discussFile", "title": "IA : discuter du fichier…", "category": "Assistant", "menu": false }
+    ],
+    "menus": {
+      "editor/context": [
+        { "command": "intelligence.documentFunction", "when": "intelligence.ready", "group": "0_ia", "order": 1 },
+        { "command": "intelligence.documentFile", "when": "intelligence.ready", "group": "0_ia", "order": 2 },
+        { "command": "intelligence.explain", "title": "IA : expliquer la fonction", "when": "intelligence.ready && !editorHasSelection", "group": "0_ia", "order": 3 },
+        { "command": "intelligence.explain", "title": "IA : expliquer la sélection", "when": "intelligence.ready && editorHasSelection", "group": "0_ia", "order": 3 },
+        { "command": "intelligence.discussCode", "title": "IA : discuter de la fonction…", "when": "intelligence.ready && !editorHasSelection", "group": "0_ia", "order": 4 },
+        { "command": "intelligence.discussCode", "title": "IA : discuter de la sélection…", "when": "intelligence.ready && editorHasSelection", "group": "0_ia", "order": 4 },
+        { "command": "intelligence.discussFile", "when": "intelligence.ready", "group": "0_ia", "order": 5 }
+      ]
+    },
+    "inlineCompletionProviders": [
+      { "command": "intelligence.complete", "when": "intelligence.inline" }
     ],
     "settings": "resources/configuration/settings.schema.json"
   }

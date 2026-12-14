@@ -214,3 +214,16 @@ TEST_CASE("l'espace de travail est parcouru une fois et active les Mods qu'il de
     REQUIRE(running);
     CHECK((*running)["mods"][0]["activatedBy"] == "service/pom.xml");
 }
+
+TEST_CASE("activation onLanguage:* au premier document ouvert", "[mods][host]") {
+    const auto dir = make_mods("europa-host-any-language", {"onLanguage:*"});
+    HostConfig c;
+    c.mod_dirs = {dir};
+    Host h(c);
+    h.start();
+    REQUIRE(wait_for(h, mod_state("inactive")));
+    h.post(Json{{"type", "didOpen"}, {"path", "/w/a.lignes"}, {"language", "lignes"}, {"text", "x"}});
+    auto running = wait_for(h, mod_state("running"));
+    REQUIRE(running);
+    CHECK((*running)["mods"][0]["activatedBy"] == "lignes");
+}

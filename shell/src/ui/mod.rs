@@ -18,7 +18,6 @@
 //! `GtkPaned`/`NSSplitView`/grille WinUI, onglets `AdwTabBar`/`TabView`,
 //! menus selon la convention de la plateforme.
 
-mod assistant;
 mod code_editor;
 mod contributions;
 mod custom_editors;
@@ -30,6 +29,7 @@ mod errors;
 mod files;
 mod graph_editor;
 mod hover;
+mod inline;
 mod language;
 pub mod look;
 mod mod_views;
@@ -147,7 +147,7 @@ pub struct Workbench {
     last_trigger: RefCell<Option<(String, std::time::Instant)>>,
     key_forwarding: Cell<KeySource>,
     /// Assistant d'IA : complétion en ligne et commentaires en cours.
-    ai: RefCell<assistant::AiState>,
+    inline: RefCell<inline::InlineState>,
     /// Espace de travail ouvert (dossier seul ou fichier .europa-workspace).
     workspace: RefCell<WorkspaceSpec>,
     /// Fichier lancé par F5 (voir ui/run_targets.rs).
@@ -255,7 +255,7 @@ impl Workbench {
             weak_self: RefCell::new(Weak::new()),
             last_trigger: RefCell::new(None),
             key_forwarding: Cell::new(KeySource::None),
-            ai: RefCell::new(assistant::AiState::default()),
+            inline: RefCell::new(inline::InlineState::default()),
             workspace: RefCell::new(spec),
             activated: RefCell::new(Vec::new()),
             debug_target: RefCell::new(None),
@@ -281,7 +281,7 @@ impl Workbench {
         wb.install_actions();
         wb.wire_navigation();
         wb.wire_hover();
-        wb.wire_assistant();
+        wb.wire_inline();
         let me = Rc::downgrade(&wb);
         wb.sidebar.toggle_requested.connect(move |_| {
             if let Some(me) = me.upgrade() {
@@ -401,9 +401,6 @@ impl Workbench {
             }
             "status" => {
                 self.status.set_mod_item(self, e);
-                if text("id") == "intelligence.model" {
-                    self.on_ai_status(e);
-                }
             }
             "output" | "log" => {
                 for line in text("text").lines() {
@@ -449,6 +446,7 @@ impl Workbench {
             "menus" => self.on_menus(e),
             "customEditors" => self.on_custom_editors(e),
             "fileTemplates" => self.on_file_templates(e),
+            "inlineCompletionProviders" => self.on_inline_providers(e),
             "projectLayout" => self.on_project_layout(e),
             "prompt" => {
                 if let Some(me) = self.self_weak().upgrade() {
