@@ -2,6 +2,7 @@
 // Les commandes sont reconnues par leur suffixe (« test.echo », « other.echo »)
 // pour que plusieurs Mods de test partagent cet executable.
 #include <cstdio>
+#include <map>
 #include <cstdlib>
 #include <thread>
 
@@ -92,6 +93,38 @@ int main() {
     p.on_request("documents/willSave", [&](const eu::Json& params) -> eu::rpc::Result {
         if (params.value("text", std::string()).starts_with("// en-tete")) return eu::Json::array();
         return eu::Json::array({{{"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 0}}}}}, {"newText", "// en-tete\n"}}});
+    });
+    // Editeur specialise de test : le document est la liste des lignes.
+    std::map<std::string, std::string> editor_texts;
+    auto lines_of = [](const std::string& t) {
+        eu::Json out = eu::Json::array();
+        std::size_t start = 0;
+        while (start < t.size()) {
+            auto end = t.find('\n', start);
+            if (end == std::string::npos) end = t.size();
+            out.push_back(t.substr(start, end - start));
+            start = end + 1;
+        }
+        return out;
+    };
+    p.on_request("editor/open", [&](const eu::Json& params) -> eu::rpc::Result {
+        const auto session = params.value("session", std::string());
+        editor_texts[session] = params.value("text", std::string());
+        return eu::Json{{"document", {{"lines", lines_of(editor_texts[session])}}}};
+    });
+    p.on_request("editor/edit", [&](const eu::Json& params) -> eu::rpc::Result {
+        const auto session = params.value("session", std::string());
+        editor_texts[session] += params["edit"].value("append", std::string()) + "\n";
+        // Aussi pousse par notification, comme un changement venu du Mod.
+        p.notify("editor/update", {{"session", session}, {"document", {{"lines", lines_of(editor_texts[session])}}}});
+        return eu::Json{{"modified", true}};
+    });
+    p.on_request("editor/save", [&](const eu::Json& params) -> eu::rpc::Result {
+        return eu::Json{{"text", editor_texts[params.value("session", std::string())]}};
+    });
+    p.on_notification("editor/close", [&](const eu::Json& params) {
+        editor_texts.erase(params.value("session", std::string()));
+        p.notify("output/append", {{"text", "editeur ferme " + params.value("session", std::string())}});
     });
     p.on_request("shutdown", [](const eu::Json&) -> eu::rpc::Result { return nullptr; });
     p.on_notification("exit", [](const eu::Json&) { std::exit(0); });

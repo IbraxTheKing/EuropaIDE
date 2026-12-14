@@ -349,7 +349,7 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.4");
+    CHECK(init["host"]["modApi"] == "1.5");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -524,4 +524,54 @@ TEST_CASE("interface declarative : menus, vues .nuiv, view/set", "[mods][host][u
     run(h, 2, "ami.viewset", {"test.panneau", {{"etat", {{"text", "vole"}}}}});
     REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("n'est pas declaree") != std::string::npos; }));
     CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "viewSet"; }, std::chrono::seconds(1)));
+}
+
+TEST_CASE("editeurs specialises : declaration, sessions, enregistrement", "[mods][host][editors]") {
+    const Json editors = Json::array({{{"id", "test.lignes"}, {"title", "Lignes"}, {"kind", "graph"}, {"filePatterns", {"*.lignes"}}},
+                                      {{"id", "autre.vole"}, {"title", "Vole"}, {"filePatterns", {"*.x"}}},             // hors espace de noms
+                                      {{"id", "test.sans"}, {"title", "Sans motif"}},                                   // filePatterns requis
+                                      {{"id", "test.bizarre"}, {"kind", "canvas3d"}, {"filePatterns", {"*.y"}}}});  // genre inconnu
+    const auto dir = make_mods("europa-contract-editors", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.echo"})}, {"customEditors", editors}}}}}});
+    const auto file = std::filesystem::temp_directory_path() / "europa-contract-editors.lignes";
+    std::ofstream(file) << "a\nb\n";
+    TestHost h(config(dir));
+    h.start();
+    auto list = wait_for(h, [](const Json& e) { return e["type"] == "customEditors"; });
+    REQUIRE(list);
+    REQUIRE((*list)["editors"].size() == 1);
+    CHECK((*list)["editors"][0]["id"] == "test.lignes");
+    CHECK((*list)["editors"][0]["mod"] == "com.europaide.test");
+    CHECK((*list)["editors"][0]["priority"] == "default");
+
+    // Ouverture : le Core lit le fichier pour le Mod.
+    h.post(Json{{"type", "editorOpen"}, {"editor", "test.lignes"}, {"session", "s1"}, {"path", eu::path_to_utf8(file)}, {"requestId", 1}});
+    auto opened = wait_for(h, result_of(1));
+    REQUIRE(opened);
+    CHECK((*opened)["result"]["document"]["lines"] == Json::array({"a", "b"}));
+
+    // Modification : reponse et document pousse par le Mod.
+    h.post(Json{{"type", "editorEdit"}, {"session", "s1"}, {"edit", {{"append", "c"}}}, {"requestId", 2}});
+    REQUIRE(wait_for(h, result_of(2)));
+    auto upd = wait_for(h, [](const Json& e) { return e["type"] == "editorUpdate" && e["session"] == "s1"; });
+    REQUIRE(upd);
+    CHECK((*upd)["document"]["lines"].size() == 3);
+
+    // Enregistrement : le Mod donne le texte, l'interface l'ecrit.
+    h.post(Json{{"type", "editorSave"}, {"session", "s1"}, {"requestId", 3}});
+    auto saved = wait_for(h, result_of(3));
+    REQUIRE(saved);
+    CHECK((*saved)["result"]["text"] == "a\nb\nc\n");
+
+    // Editeur inconnu, session inconnue, fermeture.
+    h.post(Json{{"type", "editorOpen"}, {"editor", "test.absent"}, {"session", "s2"}, {"path", eu::path_to_utf8(file)}, {"requestId", 4}});
+    auto unknown = wait_for(h, result_of(4));
+    REQUIRE(unknown);
+    CHECK((*unknown)["error"].get<std::string>().find("inconnu") != std::string::npos);
+    h.post(Json{{"type", "editorClose"}, {"session", "s1"}});
+    REQUIRE(wait_for(h, output_containing("editeur ferme s1")));
+    h.post(Json{{"type", "editorSave"}, {"session", "s1"}, {"requestId", 5}});
+    auto gone = wait_for(h, result_of(5));
+    REQUIRE(gone);
+    CHECK(gone->contains("error"));
+    std::filesystem::remove(file);
 }
