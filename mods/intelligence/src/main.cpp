@@ -1,10 +1,12 @@
 // Mod Intelligence d'EuropaIDE (com.europaide.intelligence).
 //
 // - Conversation dans la barre laterale (reponses en flux).
-// - Completion en ligne : l'editeur demande une suite au curseur
-//   (commande intelligence.complete, /infill de llama.cpp), affichee en gris.
-// - Documentation : commande intelligence.document (fonction ou fichier),
-//   discussion sur un extrait : intelligence.discuss.
+// - Completion en ligne : fournisseur contributes.inlineCompletionProviders
+//   (commande intelligence.complete, /infill de llama.cpp), affichee en gris ;
+//   active par la cle de contexte intelligence.inline.
+// - Menu de l'editeur (cle intelligence.ready) : commenter la fonction ou le
+//   fichier (reperage dans codedoc.cpp, insertion par documents/applyEdit),
+//   expliquer, discuter d'un extrait.
 // - Petit modele local telechargeable depuis la vue (Qwen2.5-Coder 0.5B ou
 //   1.5B, GGUF) avec le serveur llama.cpp officiel : rien ne quitte la
 //   machine. Le serveur n'est lance qu'au premier besoin.
@@ -13,6 +15,7 @@
 // llama-server lance par le Mod) ou endpoint (Ollama, LM Studio, service
 // distant ; cle lue dans la variable d'environnement apiKeyEnv).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -21,10 +24,12 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
 
 #include "ai_model.hpp"
+#include "codedoc.hpp"
 #include "europa/base/path.hpp"
 #include "europa/modsdk/mod.hpp"
 #include "europa/process/process.hpp"
@@ -87,6 +92,9 @@ public:
         complete_thread_ = std::thread([this] { completion_loop(); });
         doc_thread_ = std::thread([this] { doc_loop(); });
         publish(false);
+        // Demarre au premier document ouvert : le modele local se charge
+        // pendant la lecture.
+        warm();
     }
 
     // ── Conversation ──
@@ -258,6 +266,109 @@ public:
         doc_cv_.notify_one();
     }
 
+    // ── Commandes de l'editeur (menu contextuel) ──
+    //
+    // Arguments donnes par l'interface : [chemin, {line, column,
+    // selectedText?}]. Le Mod lit le document, repere la fonction, fait
+    // rediger le commentaire puis l'insere par une modification d'espace de
+    // travail : l'insertion ne touche jamais au code.
+
+    struct Target {
+        fs::path path;
+        std::size_t line = 0;
+        std::string selected;
+        std::string text;
+        std::string language;
+    };
+
+    std::optional<Target> target(const Json& args) {
+        if (!args.is_array() || args.empty() || !args[0].is_string()) return std::nullopt;
+        Target t;
+        t.path = eu::path_from_utf8(args[0].get<std::string>());
+        if (args.size() > 1 && args[1].is_object()) {
+            t.line = static_cast<std::size_t>(std::max(0, args[1].value("line", 0)));
+            t.selected = args[1].value("selectedText", std::string());
+        }
+        try {
+            const Json d = mod_.document(t.path);
+            t.text = d.value("text", std::string());
+            t.language = d.value("language", std::string());
+        } catch (const std::exception& e) {
+            mod_.show_message("error", std::string("Document illisible : ") + e.what());
+            return std::nullopt;
+        }
+        return t;
+    }
+
+    void document_function(const Json& args) {
+        auto t = target(args);
+        if (!t) return;
+        auto f = codedoc::function_at(t->text, t->language, t->line);
+        if (!f) {
+            mod_.show_message("info", "Placez le curseur dans une fonction pour la commenter.");
+            return;
+        }
+        mod_.show_message("info", "Rédaction du commentaire de " + f->name + "…");
+        Json a{{"kind", "function"}, {"language", t->language}, {"name", f->name}, {"code", codedoc::span_text(t->text, *f)}};
+        document(Json::array({a}), [this, path = t->path, f = *f](Json r, std::string err) {
+            mod_.post([this, path, f, r = std::move(r), err = std::move(err)] {
+                if (!err.empty()) {
+                    mod_.show_message("error", "Assistant : " + err);
+                    return;
+                }
+                if (insert_doc(path, f, r.value("text", std::string())))
+                    mod_.show_message("info", "Commentaire ajouté à " + f.name + " (Ctrl+Z pour annuler).");
+            });
+        });
+    }
+
+    // « Commenter le fichier » : une fonction apres l'autre, du bas vers le
+    // haut (une insertion ne decale pas les suivantes), puis l'en-tete.
+    void document_file(const Json& args) {
+        auto t = target(args);
+        if (!t) return;
+        if (documenting_) {
+            mod_.show_message("info", "Commentaires déjà en cours de rédaction…");
+            return;
+        }
+        std::vector<codedoc::FnSpan> todo;
+        for (auto& f : codedoc::functions(t->text, t->language)) {
+            if (!f.documented) todo.push_back(std::move(f));
+        }
+        const bool header = codedoc::header_line(t->text, t->language).has_value();
+        if (todo.empty() && !header) {
+            mod_.show_message("info", "Toutes les fonctions de ce fichier ont déjà un commentaire.");
+            return;
+        }
+        documenting_ = true;
+        mod_.output("Assistant : rédaction de " + std::to_string(todo.size()) + " commentaire(s) pour " + eu::path_to_utf8(t->path) + "…\n");
+        const std::size_t total = todo.size() + (header ? 1 : 0);
+        document_next(t->path, std::move(todo), header, total, 0);
+    }
+
+    void open_chat() { mod_.open_view(kView); }
+
+    // Joint la selection, la fonction au curseur ou le fichier a la
+    // conversation ; pose `question` tout de suite si elle est donnee.
+    void discuss_code(const Json& args, bool whole_file, const std::string& question) {
+        auto t = target(args);
+        if (!t) return;
+        const std::string name = eu::path_to_utf8(t->path.filename());
+        std::string title = name, code = t->text;
+        if (!whole_file) {
+            if (t->selected.find_first_not_of(" \t\r\n") != std::string::npos) {
+                title = "sélection (" + name + ")";
+                code = t->selected;
+            } else if (auto f = codedoc::function_at(t->text, t->language, t->line)) {
+                title = f->name + " (" + name + ")";
+                code = codedoc::span_text(t->text, *f);
+            }
+        }
+        discuss(Json{{"title", title}, {"language", t->language}, {"code", code}, {"question", question}});
+        open_chat();
+        if (question.empty()) mod_.show_message("info", title + " est joint : posez votre question dans l'Assistant.");
+    }
+
     // ── Telechargement d'un modele local ──
 
     void download(const std::string& id) {
@@ -325,6 +436,122 @@ private:
         eu::modsdk::Mod::Reply reply;
     };
 
+    // Insere la documentation de `f` si sa declaration est toujours la (le
+    // texte a pu bouger : on retrouve la fonction par son nom et sa ligne).
+    bool insert_doc(const fs::path& path, const codedoc::FnSpan& f, const std::string& doc) {
+        if (doc.find_first_not_of(" \t\r\n") == std::string::npos) return false;
+        std::string text, language;
+        try {
+            const Json d = mod_.document(path);
+            text = d.value("text", std::string());
+            language = d.value("language", std::string());
+        } catch (const std::exception&) {
+            return false;
+        }
+        std::optional<codedoc::FnSpan> now;
+        auto dist = [&](const codedoc::FnSpan& g) { return g.decl > f.decl ? g.decl - f.decl : f.decl - g.decl; };
+        for (auto& g : codedoc::functions(text, language)) {
+            if (g.name == f.name && (!now || dist(g) < dist(*now))) now = std::move(g);
+        }
+        if (!now) return false;
+        const auto [line, indent] = codedoc::doc_insertion(text, language, *now);
+        insert_at(path, text, line, codedoc::format_doc(doc, language, indent, false));
+        return true;
+    }
+
+    // Insere `block` (lignes terminees par \n) au debut de la ligne `line`.
+    void insert_at(const fs::path& path, const std::string& text, std::size_t line, std::string block) {
+        std::size_t lines = 1, last_start = 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\n') {
+                ++lines;
+                last_start = i + 1;
+            }
+        }
+        std::size_t character = 0;
+        if (line >= lines) {
+            // Apres la derniere ligne (sans fin de ligne) : en fin de texte.
+            line = lines - 1;
+            for (std::size_t i = last_start; i < text.size(); ++i) {
+                const auto c = static_cast<unsigned char>(text[i]);
+                if ((c & 0xC0) != 0x80) character += c >= 0xF0 ? 2 : 1;
+            }
+            block.insert(block.begin(), '\n');
+            block.pop_back();
+        }
+        const Json pos{{"line", line}, {"character", character}};
+        const Json edit{{"range", {{"start", pos}, {"end", pos}}}, {"newText", block}};
+        mod_.apply_edit(Json{{"changes", {{eu::modsdk::file_uri(path), Json::array({edit})}}}}, "Commenter");
+    }
+
+    void document_next(fs::path path, std::vector<codedoc::FnSpan> todo, bool header, std::size_t total, std::size_t done) {
+        if (todo.empty()) {
+            if (header) document_header(path, total, done);
+            else finish_documenting(total, done);
+            return;
+        }
+        codedoc::FnSpan f = std::move(todo.back());
+        todo.pop_back();
+        mod_.show_message("info", "Commentaires : " + std::to_string(total - todo.size() - (header ? 1 : 0)) + "/" + std::to_string(total) + " · " + f.name + "…");
+        std::string text, language;
+        try {
+            const Json d = mod_.document(path);
+            text = d.value("text", std::string());
+            language = d.value("language", std::string());
+            if (!d.value("open", true)) return finish_documenting(total, done);  // fichier ferme : on s'arrete
+        } catch (const std::exception&) {
+            return finish_documenting(total, done);
+        }
+        Json a{{"kind", "function"}, {"language", language}, {"name", f.name}, {"code", codedoc::span_text(text, f)}};
+        document(Json::array({a}), [this, path, todo = std::move(todo), header, total, done, f](Json r, std::string err) mutable {
+            mod_.post([this, path, todo = std::move(todo), header, total, done, f, r = std::move(r), err = std::move(err)]() mutable {
+                if (!err.empty()) mod_.output("[intelligence] " + err + "\n");
+                const bool ok = err.empty() && insert_doc(path, f, r.value("text", std::string()));
+                document_next(path, std::move(todo), header, total, done + (ok ? 1 : 0));
+            });
+        });
+    }
+
+    void document_header(const fs::path& path, std::size_t total, std::size_t done) {
+        std::string text, language;
+        try {
+            const Json d = mod_.document(path);
+            text = d.value("text", std::string());
+            language = d.value("language", std::string());
+        } catch (const std::exception&) {
+            return finish_documenting(total, done);
+        }
+        mod_.show_message("info", "Commentaires : résumé du fichier…");
+        Json a{{"kind", "file"}, {"language", language}, {"name", eu::path_to_utf8(path.filename())}, {"code", text}};
+        document(Json::array({a}), [this, path, total, done](Json r, std::string err) {
+            mod_.post([this, path, total, done, r = std::move(r), err = std::move(err)] {
+                std::size_t n = done;
+                const std::string doc = r.is_object() ? r.value("text", std::string()) : std::string();
+                if (err.empty() && doc.find_first_not_of(" \t\r\n") != std::string::npos) {
+                    try {
+                        const Json d = mod_.document(path);
+                        const std::string now = d.value("text", std::string());
+                        const std::string lang = d.value("language", std::string());
+                        if (auto line = codedoc::header_line(now, lang)) {
+                            insert_at(path, now, *line, codedoc::format_doc(doc, lang, "", true) + "\n");
+                            ++n;
+                        }
+                    } catch (const std::exception&) {
+                    }
+                }
+                finish_documenting(total, n);
+            });
+        });
+    }
+
+    void finish_documenting(std::size_t total, std::size_t done) {
+        documenting_ = false;
+        const std::string m = "Assistant : " + std::to_string(done) + "/" + std::to_string(total) +
+                              " commentaire(s) ajouté(s) (Ctrl+Z annule une insertion à la fois).";
+        mod_.show_message("info", m);
+        mod_.output(m + "\n");
+    }
+
     fs::path state_dir() const { return components_dir() / "intelligence"; }
     fs::path models_dir() const { return state_dir() / "models"; }
     fs::path llama_dir() const { return components_dir() / "llama.cpp" / std::string(kLlamaBuild); }
@@ -362,6 +589,10 @@ private:
     // Element de la barre d'etat : modele actif (clic : vue Assistant).
     void publish_status() {
         const Backend b = backend();
+        // Cles de contexte : menus de l'editeur et propositions en ligne
+        // (clauses when de mod.json).
+        mod_.set_context("intelligence.ready", b.kind != BackendKind::None);
+        mod_.set_context("intelligence.inline", b.kind != BackendKind::None && settings_.inline_completion);
         if (b.kind == BackendKind::None) {
             mod_.set_status(Json{{"id", "intelligence.model"}, {"text", ""}});
             return;
@@ -372,8 +603,7 @@ private:
         mod_.set_status(Json{{"id", "intelligence.model"},
                              {"text", text},
                              {"tooltip", tip},
-                             {"command", "workbench:ai.chat"},
-                             {"inline", settings_.inline_completion}});
+                             {"command", "intelligence.openChat"}});
     }
 
     std::string base_url() const {
@@ -972,6 +1202,8 @@ private:
     std::shared_ptr<eu::process::Child> doc_child_;
     std::thread doc_thread_;
 
+    bool documenting_ = false;  // fil de travail seulement
+
     std::thread download_thread_;
     std::atomic<bool> download_cancel_{false};
     std::shared_ptr<eu::process::Child> download_child_;
@@ -1014,8 +1246,7 @@ int main() {
         if (args.is_array() && !args.empty() && args[0].is_string()) ai.ask(args[0].get<std::string>());
         return Json();
     });
-    // Etat (l'interface l'appelle a l'ouverture d'un fichier quand un modele
-    // est installe : c'est ce qui demarre le Mod).
+    // Etat du modele (pret, completion en ligne, nom).
     mod.command("intelligence.status", [&](const Json&) {
         ai.warm();
         return ai.status();
@@ -1026,6 +1257,30 @@ int main() {
     });
     mod.command("intelligence.downloadModel", [&](const Json& args) {
         ai.download(args.is_array() && !args.empty() && args[0].is_string() ? args[0].get<std::string>() : catalog().front().id);
+        return Json();
+    });
+    mod.command("intelligence.openChat", [&](const Json&) {
+        ai.open_chat();
+        return Json();
+    });
+    mod.command("intelligence.documentFunction", [&](const Json& args) {
+        ai.document_function(args);
+        return Json();
+    });
+    mod.command("intelligence.documentFile", [&](const Json& args) {
+        ai.document_file(args);
+        return Json();
+    });
+    mod.command("intelligence.explain", [&](const Json& args) {
+        ai.discuss_code(args, false, "Explique ce code simplement : ce qu'il fait, comment, et les points d'attention.");
+        return Json();
+    });
+    mod.command("intelligence.discussCode", [&](const Json& args) {
+        ai.discuss_code(args, false, {});
+        return Json();
+    });
+    mod.command("intelligence.discussFile", [&](const Json& args) {
+        ai.discuss_code(args, true, {});
         return Json();
     });
     mod.command_async("intelligence.complete", [&](const Json& args, eu::modsdk::Mod::Reply reply) { ai.complete(args, std::move(reply)); });

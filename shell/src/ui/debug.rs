@@ -192,6 +192,17 @@ impl Workbench {
             }
             list.extend(m.pointer("/contributes/debuggers").and_then(Value::as_array).cloned().unwrap_or_default());
         }
+        // Points d'entrée : {langage: expression d'une ligne}.
+        let mut entries = Vec::new();
+        for d in &list {
+            for (lang, re) in d.get("entryPoints").and_then(Value::as_object).into_iter().flatten() {
+                match re.as_str().map(regex::Regex::new) {
+                    Some(Ok(r)) => entries.push((lang.clone(), r)),
+                    _ => self.panel.log(&format!("entryPoints.{lang} : expression illisible")),
+                }
+            }
+        }
+        self.editors.set_entry_points(entries);
         self.debug.borrow_mut().debuggers = list;
         self.refresh_debug_view();
         self.refresh_run_candidates();

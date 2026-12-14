@@ -26,7 +26,7 @@ l'autre.
   en clair ou sombre ; menu Affichage › Thème, choix gardé dans
   `appearance.json` du dossier de configuration. Ils colorent les surfaces,
   l'éditeur (`--editor-*`, `--syntax-*`), le terminal (`--terminal-*`) et les
-  diagrammes UML (`--uml-*`).
+  diagrammes UML (`--graph-*`).
 
 ## Conséquences
 

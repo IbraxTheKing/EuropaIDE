@@ -24,20 +24,15 @@ pub struct RunView {
 /// Fichiers proposés au plus.
 const MAX_TARGETS: usize = 200;
 
-/// Le fichier peut-il être lancé (point d'entrée reconnu) ?
-pub fn is_launchable(language: &str, text: &str) -> bool {
-    match language {
-        "java" => text.contains("static void main(") || text.contains("void main()"),
-        "kotlin" => text.contains("fun main("),
-        "python" => text.contains("__main__") || !text.contains("def "),
-        "c" | "cpp" | "rust" | "go" => text.contains("main("),
-        "csharp" => text.contains("static void Main(") || text.contains("static async Task Main("),
-        _ => true,
-    }
+/// Le fichier peut-il être lancé ? Points d'entrée déclarés par le Mod du
+/// langage (`entry`), sinon tout fichier du langage.
+pub fn is_launchable(language: &str, text: &str, entries: &[(String, regex::Regex)]) -> bool {
+    let res: Vec<&regex::Regex> = entries.iter().filter(|(l, _)| l == language).map(|(_, r)| r).collect();
+    res.is_empty() || text.lines().any(|line| res.iter().any(|r| r.is_match(line)))
 }
 
 /// Fichiers lançables des dossiers `roots`, pour les langages `languages`.
-pub fn find_targets(roots: &[PathBuf], languages: &[String]) -> Vec<PathBuf> {
+pub fn find_targets(roots: &[PathBuf], languages: &[String], entries: &[(String, regex::Regex)]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in roots {
         for p in workspace::all_files(root, 30_000) {
@@ -51,7 +46,7 @@ pub fn find_targets(roots: &[PathBuf], languages: &[String]) -> Vec<PathBuf> {
                 continue;
             }
             let Ok(text) = workspace::read_text(&p) else { continue };
-            if is_launchable(lang, &text) {
+            if is_launchable(lang, &text, entries) {
                 out.push(p);
                 if out.len() >= MAX_TARGETS {
                     return out;
@@ -199,7 +194,7 @@ impl Workbench {
     pub(super) fn refresh_run_candidates(&self) {
         let languages = self.launchable_languages();
         *self.sidebar.runnable_languages.borrow_mut() = languages.clone();
-        let found = if languages.is_empty() { Vec::new() } else { find_targets(&self.sidebar.roots(), &languages) };
+        let found = if languages.is_empty() { Vec::new() } else { find_targets(&self.sidebar.roots(), &languages, &self.editors.entry_points()) };
         *self.run_candidates.borrow_mut() = found;
         self.refresh_run_view();
     }
@@ -215,9 +210,9 @@ impl Workbench {
         let candidates = self.run_candidates.borrow().clone();
         let languages = self.launchable_languages();
         view.empty.set_text(if languages.is_empty() {
-            "Aucun Mod de langage avec débogueur n'est actif. Ouvrez un projet Java ou Kotlin (édition Café) : le Mod s'active tout seul."
+            "Aucun Mod de langage avec débogueur n'est actif. Ouvrez un projet d'un langage pris en charge : son Mod s'active tout seul."
         } else if candidates.is_empty() {
-            "Aucun point d'entrée trouvé (méthode main…)."
+            "Aucun point d'entrée trouvé."
         } else {
             ""
         });
@@ -250,7 +245,11 @@ mod tests {
         std::fs::write(d.0.join("src/app/Main.java"), "class Main { public static void main(String[] a) {} }").unwrap();
         std::fs::write(d.0.join("src/app/Util.java"), "class Util {}").unwrap();
         std::fs::write(d.0.join("src/app/Outil.kt"), "fun main() {}").unwrap();
-        let found = find_targets(&[d.0.clone()], &["java".into(), "kotlin".into()]);
+        let entries = vec![
+            ("java".to_string(), regex::Regex::new(r"^\s*([^/*\s].*\s)?void\s+main\s*\(").unwrap()),
+            ("kotlin".to_string(), regex::Regex::new(r"^\s*([^/*\s].*\s)?fun\s+main\s*\(").unwrap()),
+        ];
+        let found = find_targets(&[d.0.clone()], &["java".into(), "kotlin".into()], &entries);
         let names: Vec<_> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert!(names.contains(&"Main.java".into()) && names.contains(&"Outil.kt".into()) && !names.contains(&"Util.java".into()), "{names:?}");
 

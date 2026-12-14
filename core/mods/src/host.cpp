@@ -32,11 +32,11 @@ namespace {
 
 // Version du protocole des Mods (docs/mods/protocole.md). Mineure : ajouts
 // compatibles ; majeure : rupture (les Mods « ^1.0 » restent servis en 1.x).
-constexpr std::string_view kModApi = "1.4";
+constexpr std::string_view kModApi = "1.6";
 
 // Fonctions de l'hote annoncees aux Mods (initialize.host.capabilities),
 // pour qu'un Mod sache ce qu'il peut utiliser.
-const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui"};
+const char* const kCapabilities[] = {"commands", "context", "events", "settings", "permissions", "languageServers", "debug", "tasks", "tools", "documents", "files", "ui", "editors", "window"};
 
 // Codes d'erreur propres a l'API des Mods.
 constexpr int kPermissionDenied = -32010;
@@ -174,7 +174,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     // Registre des commandes (id -> commande), toutes sources confondues.
     std::map<std::string, CommandEntry> commands;
     std::string commands_published;  // dernier evenement « commands » (evite les doublons)
-    std::string ui_published;        // derniers evenements « menus » et « views »
+    std::string ui_published;        // derniers evenements « menus », « views » et « customEditors »
+    // Editeurs specialises : id de l'editeur -> Mod ; session ouverte -> Mod.
+    std::map<std::string, std::size_t> editor_owner;
+    std::map<std::string, std::size_t> editor_sessions;
     // Espace de noms -> Mod (cles de contexte, evenements, commandes dynamiques).
     std::map<std::string, std::size_t> namespace_owner;
     // Contexte des clauses when : cles de l'interface et des Mods.
@@ -208,6 +211,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         std::vector<std::string> patterns;
     };
     std::vector<SaveParticipant> save_participants;
+    // Participants au renommage de fichiers (files/willRename) : memes filtres.
+    std::vector<SaveParticipant> rename_participants;
+    // Questions posees a l'utilisateur par un Mod (window/show*) : id -> Mod, reponse.
+    std::map<std::string, std::pair<std::size_t, rpc::Responder>> prompts;
+    std::uint64_t next_prompt = 0;
     std::map<std::string, std::size_t> view_owner;
     std::deque<Json> events;
     std::function<void()> wakeup;
@@ -385,16 +393,49 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         return {path_to_utf8(full), {}};
     }
 
+    // Editeur specialise declare (contributes.customEditors) : message
+    // d'erreur s'il est refuse.
+    static std::string check_custom_editor(const Manifest& mf, const Json& e) {
+        const std::string id = e.value("id", std::string());
+        if (id.empty() || !mf.owns_name(id)) return "editeur « " + id + " » hors de l'espace de noms du Mod";
+        const std::string kind = e.value("kind", std::string("graph"));
+        if (kind != "graph" && kind != "view") return id + " : genre d'editeur inconnu « " + kind + " » (graph ou view)";
+        const Json patterns = e.value("filePatterns", Json::array());
+        if (!patterns.is_array() || patterns.empty()) return id + " : filePatterns requis";
+        if (kind == "view" && e.contains("markup")) {
+            if (auto [path, err] = mod_file(mf, e.value("markup", std::string())); !err.empty()) return id + " : " + err;
+        }
+        return {};
+    }
+
     // Menus, barres d'outils, palette et vues des Mods utilisables, verifies
     // (emplacement, commande, clause when, fichiers .nuiv/.nuis).
     void emit_ui_contributions() {
-        Json menus = Json::object(), views = Json::array();
+        Json menus = Json::object(), views = Json::array(), editors = Json::array(), templates = Json::array();
+        Json inline_providers = Json::array();
+        Json layout{{"moduleMarkers", Json::array()}, {"sourceRoots", Json::array()},       {"testRoots", Json::array()},
+                    {"resourceRoots", Json::array()}, {"testResourceRoots", Json::array()}, {"exclude", Json::array()}};
         std::vector<std::pair<std::string, std::string>> notes;
         {
             std::lock_guard lock(mutex);
-            for (const auto& m : mods) {
+            editor_owner.clear();
+            for (std::size_t mi = 0; mi < mods.size(); ++mi) {
+                const auto& m = mods[mi];
                 if (!usable(m)) continue;
                 const auto& mf = m.manifest;
+                for (const auto& e : mf.contributes.value("customEditors", Json::array())) {
+                    if (auto err = check_custom_editor(mf, e); !err.empty()) {
+                        notes.emplace_back(mf.id, err);
+                        continue;
+                    }
+                    Json j = e;
+                    j["mod"] = mf.id;
+                    if (!j.contains("kind")) j["kind"] = "graph";
+                    if (!j.contains("priority")) j["priority"] = "default";
+                    if (j.contains("markup")) j["markupPath"] = mod_file(mf, e.value("markup", std::string())).first;
+                    editor_owner[e.value("id", std::string())] = mi;
+                    editors.push_back(std::move(j));
+                }
                 const Json declared = mf.contributes.value("menus", Json::object());
                 for (const auto& [where, items] : declared.items()) {
                     if (!known_menu(where)) {
@@ -438,6 +479,45 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                     if (ok) views.push_back(std::move(j));
                 }
             }
+            // Contenu initial des nouveaux fichiers et organisation des projets.
+            for (const auto& m : mods) {
+                if (!usable(m)) continue;
+                const auto& mf = m.manifest;
+                for (const auto& t : mf.contributes.value("fileTemplates", Json::array())) {
+                    const std::string command = t.value("command", std::string());
+                    const Json patterns = t.value("filePatterns", Json::array());
+                    if (!patterns.is_array() || patterns.empty()) {
+                        notes.emplace_back(mf.id, "fileTemplates : filePatterns requis");
+                        continue;
+                    }
+                    if (commands.find(command) == commands.end() && !mf.owns_name(command)) {
+                        notes.emplace_back(mf.id, "fileTemplates : commande inconnue « " + command + " »");
+                        continue;
+                    }
+                    templates.push_back(Json{{"mod", mf.id}, {"command", command}, {"filePatterns", patterns}});
+                }
+                // Propositions en ligne pendant la frappe (texte gris au curseur).
+                for (const auto& p : mf.contributes.value("inlineCompletionProviders", Json::array())) {
+                    const std::string command = p.value("command", std::string());
+                    if (commands.find(command) == commands.end() && !mf.owns_name(command)) {
+                        notes.emplace_back(mf.id, "inlineCompletionProviders : commande inconnue « " + command + " »");
+                        continue;
+                    }
+                    const std::string when = p.value("when", std::string());
+                    if (auto err = check_when(when); !err.empty()) {
+                        notes.emplace_back(mf.id, "inlineCompletionProviders : clause when illisible (" + err + ")");
+                        continue;
+                    }
+                    inline_providers.push_back(Json{{"mod", mf.id}, {"command", command}, {"when", when},
+                                                    {"languages", p.value("languages", Json::array())}});
+                }
+                const Json pl = mf.contributes.value("projectLayout", Json::object());
+                for (auto& [key, list] : layout.items()) {
+                    for (const auto& v : pl.is_object() ? pl.value(key, Json::array()) : Json::array()) {
+                        if (v.is_string() && std::find(list.begin(), list.end(), v) == list.end()) list.push_back(v);
+                    }
+                }
+            }
             // Ordre stable : groupe, ordre, titre.
             for (auto& [where, items] : menus.items()) {
                 std::stable_sort(items.begin(), items.end(), [](const Json& a, const Json& b) {
@@ -445,13 +525,62 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                            std::tuple(b.value("group", std::string()), b.value("order", 0), b.value("title", std::string()));
                 });
             }
-            auto dump = menus.dump() + views.dump();
+            auto dump = menus.dump() + views.dump() + editors.dump() + templates.dump() + layout.dump() + inline_providers.dump();
             if (dump == ui_published) return;
             ui_published = std::move(dump);
         }
         for (auto& [mod, text] : notes) mod_log(mod, text);
         emit(Json{{"type", "menus"}, {"menus", std::move(menus)}});
         emit(Json{{"type", "views"}, {"views", std::move(views)}});
+        emit(Json{{"type", "customEditors"}, {"editors", std::move(editors)}});
+        emit(Json{{"type", "fileTemplates"}, {"templates", std::move(templates)}});
+        emit(Json{{"type", "projectLayout"}, {"layout", std::move(layout)}});
+        emit(Json{{"type", "inlineCompletionProviders"}, {"providers", std::move(inline_providers)}});
+    }
+
+    // Sessions des editeurs specialises : l'interface ouvre un fichier dans
+    // l'editeur d'un Mod, lui transmet les modifications, demande le texte a
+    // enregistrer, puis ferme.
+    void editor_message(const std::string& type, const Json& msg) {
+        const Json request_id = msg.value("requestId", Json());
+        const std::string session = msg.value("session", std::string());
+        auto fail = [&](std::string why) {
+            if (!request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", request_id}, {"error", std::move(why)}});
+        };
+        if (session.empty()) return fail("session requise");
+        std::optional<std::size_t> target;
+        {
+            std::lock_guard lock(mutex);
+            if (type == "editorOpen") {
+                auto it = editor_owner.find(msg.value("editor", std::string()));
+                if (it != editor_owner.end()) {
+                    target = it->second;
+                    editor_sessions[session] = it->second;
+                }
+            } else if (auto it = editor_sessions.find(session); it != editor_sessions.end()) {
+                target = it->second;
+                if (type == "editorClose") editor_sessions.erase(it);
+            }
+        }
+        if (!target) return fail(type == "editorOpen" ? "editeur inconnu : " + msg.value("editor", std::string()) : "session inconnue : " + session);
+        if (type == "editorOpen") {
+            // Le Core lit le fichier : le Mod n'a pas besoin de fs.read pour l'ouvrir.
+            const std::string path = msg.value("path", std::string());
+            std::string text;
+            if (std::ifstream in(path_from_utf8(path), std::ios::binary); in) {
+                std::stringstream ss;
+                ss << in.rdbuf();
+                text = ss.str();
+            }
+            deliver(*target, Outgoing{"editor/open", Json{{"session", session}, {"editor", msg.value("editor", std::string())}, {"path", path}, {"text", std::move(text)}},
+                                      true, request_id});
+        } else if (type == "editorEdit") {
+            deliver(*target, Outgoing{"editor/edit", Json{{"session", session}, {"edit", msg.value("edit", Json::object())}}, true, request_id});
+        } else if (type == "editorSave") {
+            deliver(*target, Outgoing{"editor/save", Json{{"session", session}, {"path", msg.value("path", std::string())}}, true, request_id});
+        } else {
+            deliver(*target, Outgoing{"editor/close", Json{{"session", session}}, false, nullptr});
+        }
     }
 
     // Execute une commande pour `caller` (nullopt : l'interface).
@@ -491,6 +620,110 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
     std::string mod_id(std::size_t i) const {
         std::lock_guard lock(mutex);
         return mods[i].manifest.id;
+    }
+
+    // ── Questions a l'utilisateur (Mod API 1.6) ──
+
+    // Reponse de l'interface : null si l'utilisateur a annule.
+    void prompt_result(const Json& msg) {
+        std::optional<rpc::Responder> respond;
+        {
+            std::lock_guard lock(mutex);
+            auto it = prompts.find(msg.value("promptId", std::string()));
+            if (it == prompts.end()) return;
+            respond = it->second.second;
+            prompts.erase(it);
+        }
+        (*respond)(msg.value("result", Json()));
+    }
+
+    // Mod arrete : ses questions sont annulees (reponse null), l'interface les ferme.
+    void cancel_prompts(std::size_t i) {
+        std::vector<std::pair<std::string, rpc::Responder>> cancelled;
+        {
+            std::lock_guard lock(mutex);
+            for (auto it = prompts.begin(); it != prompts.end();) {
+                if (it->second.first == i) {
+                    cancelled.emplace_back(it->first, it->second.second);
+                    it = prompts.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto& [id, respond] : cancelled) {
+            respond(nullptr);
+            emit(Json{{"type", "promptClosed"}, {"promptId", id}});
+        }
+    }
+
+    // ── Renommage de fichiers (Mod API 1.6) ──
+
+    // Avant un deplacement ou un renommage : les Mods participants
+    // (contributes.renameParticipants) renvoient des WorkspaceEdit (packages,
+    // imports, references) que l'interface applique avant de deplacer.
+    void will_rename(const Json& msg) {
+        const Json request_id = msg.value("requestId", Json());
+        const Json files = msg.value("files", Json::array());
+        std::vector<std::size_t> targets;
+        {
+            std::lock_guard lock(mutex);
+            for (const auto& p : rename_participants) {
+                bool match = false;
+                for (const auto& f : files) {
+                    for (const char* k : {"oldPath", "newPath"}) {
+                        const std::string path = f.value(k, std::string());
+                        const std::string name = path_to_utf8(path_from_utf8(path).filename());
+                        for (const auto& g : p.patterns) match = match || glob_match(g, name) || glob_match(g, path);
+                        // Un dossier deplace contient peut-etre des fichiers concernes.
+                        match = match || (!path.empty() && std::filesystem::is_directory(path_from_utf8(path)));
+                    }
+                }
+                if (match && usable(mods[p.mod]) && std::find(targets.begin(), targets.end(), p.mod) == targets.end()) targets.push_back(p.mod);
+            }
+        }
+        struct Collect {
+            std::mutex m;
+            Json edits = Json::array();
+            Json participants = Json::array();
+            std::size_t pending = 0;
+            bool sent = false;
+        };
+        auto col = std::make_shared<Collect>();
+        col->pending = targets.size();
+        std::weak_ptr<Impl> weak = weak_from_this();
+        auto send = [weak, col, request_id]() {
+            auto self = weak.lock();
+            Json result;
+            {
+                std::lock_guard lock(col->m);
+                if (col->sent) return;
+                col->sent = true;
+                result = Json{{"edits", col->edits}, {"participants", col->participants}};
+            }
+            if (self) self->emit(Json{{"type", "result"}, {"requestId", request_id}, {"result", std::move(result)}});
+        };
+        if (targets.empty()) return send();
+        const auto budget = std::chrono::milliseconds(msg.value("timeoutMs", 10000));
+        std::thread([send, budget] {
+            std::this_thread::sleep_for(budget);
+            send();
+        }).detach();
+        for (auto i : targets) {
+            const std::string id = mod_id(i);
+            deliver(i, Outgoing{"files/willRename", Json{{"files", files}}, true, nullptr, [col, send, id](rpc::Result r) {
+                                    bool last = false;
+                                    {
+                                        std::lock_guard lock(col->m);
+                                        if (r && r->is_object() && (r->contains("changes") || r->contains("documentChanges"))) {
+                                            col->edits.push_back(*r);
+                                            col->participants.push_back(id);
+                                        }
+                                        last = --col->pending == 0;
+                                    }
+                                    if (last) send();
+                                }});
+        }
     }
 
     // ── Contexte (clauses when) ──
@@ -691,6 +924,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         std::lock_guard lock(mutex);
         document_types.clear();
         save_participants.clear();
+        rename_participants.clear();
         for (std::size_t i = 0; i < mods.size(); ++i) {
             const auto& m = mods[i];
             if (!usable(m)) continue;
@@ -722,19 +956,27 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
                 }
                 save_participants.push_back(std::move(p));
             }
+            for (const auto& rp : m.manifest.contributes.value("renameParticipants", Json::array())) {
+                SaveParticipant p{i, {}, {}};
+                for (const auto& g : rp.value("filePatterns", Json::array())) {
+                    if (g.is_string()) p.patterns.push_back(g.get<std::string>());
+                }
+                if (!p.patterns.empty()) rename_participants.push_back(std::move(p));
+            }
         }
     }
 
     void emit_document_types() {
-        Json types = Json::array(), participants = Json::array();
+        Json types = Json::array(), participants = Json::array(), renames = Json::array();
         {
             std::lock_guard lock(mutex);
             for (const auto& t : document_types) types.push_back(t);
             for (const auto& p : save_participants) {
                 participants.push_back(Json{{"mod", mods[p.mod].manifest.id}, {"languages", p.languages}, {"patterns", p.patterns}});
             }
+            for (const auto& p : rename_participants) renames.push_back(Json{{"mod", mods[p.mod].manifest.id}, {"filePatterns", p.patterns}});
         }
-        emit(Json{{"type", "documentTypes"}, {"types", std::move(types)}, {"saveParticipants", std::move(participants)}});
+        emit(Json{{"type", "documentTypes"}, {"types", std::move(types)}, {"saveParticipants", std::move(participants)}, {"renameParticipants", std::move(renames)}});
     }
 
     // Le Mod i peut-il lire (write = false) ou ecrire ce chemin ? Son propre
@@ -1344,6 +1586,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (o.on_result) o.on_result(rpc_error(error));
             if (!o.ui_request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", o.ui_request_id}, {"error", error}});
         }
+        cancel_prompts(i);
         message("error", name + " : " + error);
         emit_list();
     }
@@ -1502,6 +1745,20 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             });
         };
         forward("view/update", "view");
+        // Nouveau document d'une session d'editeur ouverte par ce Mod.
+        c.peer().on_notification("editor/update", [weak, i](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            const std::string session = params.value("session", std::string());
+            {
+                std::lock_guard lock(self->mutex);
+                auto it = self->editor_sessions.find(session);
+                if (it == self->editor_sessions.end() || it->second != i) return;
+            }
+            Json e = params;
+            e["type"] = "editorUpdate";
+            self->emit(std::move(e));
+        });
         // Proprietes des widgets d'une vue .nuiv : {view, values: {id: {prop: valeur}}}.
         c.peer().on_notification("view/set", [weak, i](const Json& params) {
             auto self = weak.lock();
@@ -1513,6 +1770,40 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
             self->emit(Json{{"type", "viewSet"}, {"mod", self->mod_id(i)}, {"view", view}, {"values", params.value("values", Json::object())}});
         });
+        // Ouvrir ou montrer une vue du Mod (onglet d'editeur si location = editor).
+        c.peer().on_notification("view/open", [weak, i](const Json& params) {
+            auto self = weak.lock();
+            if (!self) return;
+            const std::string view = params.value("view", std::string());
+            if (self->owner(self->view_owner, view) != std::optional<std::size_t>(i)) {
+                self->mod_log(self->mod_id(i), "view/open : la vue « " + view + " » n'est pas declaree par ce Mod");
+                return;
+            }
+            self->emit(Json{{"type", "viewOpen"}, {"mod", self->mod_id(i)}, {"view", view}, {"title", params.value("title", std::string())}});
+        });
+        // Questions a l'utilisateur : l'interface repond par promptResult.
+        for (const char* kind : {"quickPick", "inputBox", "openDialog"}) {
+            const std::string method = std::string("window/show") + static_cast<char>(std::toupper(kind[0])) + (kind + 1);
+            c.peer().on_request_async(method, [weak, i, kind = std::string(kind)](const Json& params, rpc::Responder respond) {
+                auto self = weak.lock();
+                if (!self) return respond(nullptr);
+                std::string prompt_id;
+                {
+                    std::lock_guard lock(self->mutex);
+                    prompt_id = self->mods[i].manifest.id + "#" + std::to_string(++self->next_prompt);
+                    self->prompts.emplace(prompt_id, std::pair{i, respond});
+                }
+                Json e = params.is_object() ? params : Json::object();
+                e["type"] = "prompt";
+                e["kind"] = kind;
+                e["promptId"] = prompt_id;
+                e["mod"] = self->mod_id(i);
+                self->emit(std::move(e));
+            });
+        }
+        // Ouvrir un dossier (projet cree par le Mod) : l'interface demande
+        // d'abord d'enregistrer les documents modifies.
+        forward("workspace/openFolder", "openFolder");
         forward("status/set", "status");
         forward("output/append", "output");
         forward("window/showMessage", "message");
@@ -1965,6 +2256,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             if (o.on_result) o.on_result(rpc_error(error));
             if (!o.ui_request_id.is_null()) emit(Json{{"type", "result"}, {"requestId", o.ui_request_id}, {"error", error}});
         }
+        cancel_prompts(i);
         message("error", name + " : " + error);
         emit_list();
     }
@@ -1993,6 +2285,7 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             }
         }
         old.reset();  // attend la fin des threads de lecture
+        cancel_prompts(i);
         if (restart) {
             message("warning", name + " s'est arrete (code " + std::to_string(code) + "), relance.");
             activate(i);
@@ -2013,6 +2306,23 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
         // Les taches et surveillances d'un Mod desactive s'arretent avec lui.
         if (final_state == State::Disabled && task_manager) task_manager->cancel_owner(mod_id(i));
         if (final_state == State::Disabled && watcher) watcher->unwatch_prefix(mod_id(i) + "/");
+        if (final_state == State::Disabled) {
+            // Ses editeurs ouverts sont fermes par l'interface.
+            std::vector<std::string> closed;
+            {
+                std::lock_guard lock(mutex);
+                for (auto it = editor_sessions.begin(); it != editor_sessions.end();) {
+                    if (it->second == i) {
+                        closed.push_back(it->first);
+                        it = editor_sessions.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (const auto& sid : closed) emit(Json{{"type", "editorUpdate"}, {"session", sid}, {"closed", true}, {"error", mod_id(i) + " est desactive."}});
+            cancel_prompts(i);
+        }
         if (c) {
             (void)c->peer().call("shutdown", nullptr, std::chrono::milliseconds(1500));
             c->peer().notify("exit", nullptr);
@@ -2582,7 +2892,11 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             std::lock_guard lock(mutex);
             for (std::size_t i = 0; i < mods.size(); ++i) {
                 for (const auto& a : mods[i].manifest.activation) {
-                    if (a == event) matching.push_back(i);
+                    // « onLanguage:* » : le premier document ouvert, quel qu'il soit.
+                    if (a == event || (a == "onLanguage:*" && event.starts_with("onLanguage:"))) {
+                        matching.push_back(i);
+                        break;
+                    }
                 }
             }
         }
@@ -2611,6 +2925,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             } else if (!r) {
                 message("error", r.error().message);
             }
+        } else if (type == "editorOpen" || type == "editorEdit" || type == "editorSave" || type == "editorClose") {
+            editor_message(type, msg);
         } else if (type == "willSave") {
             will_save(msg);
         } else if (type == "documentType") {
@@ -2655,6 +2971,10 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
             } else if (!r) {
                 message("error", r.error().message);
             }
+        } else if (type == "promptResult") {
+            prompt_result(msg);
+        } else if (type == "willRenameFiles") {
+            will_rename(msg);
         } else if (type == "viewAction") {
             const auto i = owner(view_owner, msg.value("view", std::string()));
             if (!i) return;

@@ -65,7 +65,7 @@ impl Workbench {
         }
         let to = to_dir.join(name);
         let (shown_from, shown_to) = (self.sidebar.display_path(from), self.sidebar.display_path(to_dir));
-        let java = from.extension().is_some_and(|e| e == "java" || e == "kt") || from.is_dir();
+        let follows = self.rename_has_participants(from);
         let d = Dialog {
             kind: DialogKind::Question,
             title: format!("Déplacer « {} » ?", name.to_string_lossy()),
@@ -73,7 +73,7 @@ impl Workbench {
                 "{shown_from}\n→ {}/{}{}",
                 if shown_to.is_empty() { "." } else { &shown_to },
                 name.to_string_lossy(),
-                if java { "\n\nLes packages, imports et références Java/Kotlin seront mis à jour." } else { "" }
+                if follows { "\n\nLes Mods concernés mettront à jour le code (packages, imports, références)." } else { "" }
             ),
             buttons: vec![
                 DialogButton { label: "Déplacer".into(), role: ButtonRole::Default },

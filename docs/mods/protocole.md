@@ -1,4 +1,4 @@
-# Protocole des Mods hors processus (Mod API 1.4)
+# Protocole des Mods hors processus (Mod API 1.6)
 
 Un Mod hors processus est un exécutable lancé par l'hôte des Mods du Core
 (`core/mods`). Il dialogue avec l'hôte en **JSON-RPC 2.0** sur son entrée et sa
@@ -38,7 +38,8 @@ déclare l'exécutable et ce que le Mod apporte :
 - `${exe}` vaut `.exe` sous Windows, rien ailleurs ; `${platform}` vaut
   `linux-x64`, `windows-arm64`… ; `${modDir}` est le dossier du Mod.
 - Activation : `onStartup`, `workspaceContains:<motif>` (`**/Dockerfile`,
-  `.git`…), `onLanguage:<id>`, `onCommand:<id>`, `onView:<id>`. Sans
+  `.git`…), `onLanguage:<id>` (`onLanguage:*` : premier document ouvert,
+  quel que soit son langage), `onCommand:<id>`, `onView:<id>`. Sans
   évènement correspondant, le Mod démarre à sa première commande ou quand sa
   vue s'affiche. À l'ouverture d'un espace de travail, l'hôte parcourt **une
   seule fois** tous ses dossiers (12 niveaux, 100 000 entrées au plus ;
@@ -412,6 +413,154 @@ Un raccourci déjà pris par l'IDE ou par un Mod chargé avant est ignoré
 
 L'API C expose `europa_when_evaluate(clause, contexte)` (1, 0, ou -1 si
 illisible) : une seule implémentation des clauses, dans le Core.
+
+## Mod API 1.5 : éditeurs spécialisés
+
+Un Mod peut ouvrir certains fichiers dans un éditeur autre que l'éditeur de
+texte, sans écrire de code d'interface : l'interface dessine, le Mod donne le
+sens. `host.capabilities` contient `editors`.
+
+### Déclaration
+
+`contributes.customEditors[]` : `{id, title, kind, filePatterns, priority,
+markup, style}`. `id` est dans l'espace de noms du Mod ; `filePatterns`
+(obligatoire) : motifs de noms (`*.uml.json`) ou de chemins
+(`*/diagrams/*.json`) ; `priority` : `default` (le fichier s'ouvre dans cet
+éditeur) ou `option` (l'éditeur de texte reste le choix par défaut).
+`kind` :
+
+- `graph` : éditeur de graphes générique de l'interface (nœuds à en-tête et
+  compartiments, liens stylés, outils, glisser, relier, renommer,
+  supprimer). Aucun sens n'y est codé : UML, schémas, automates… sont des
+  Mods.
+- `view` : vue `.nuiv`/`.nuis` du Mod (`markup`, `style`, vérifiés comme les
+  vues de la Mod API 1.4), mise à jour par `editor/update` (`values`, comme
+  `view/set`) et dont les actions arrivent par `editor/edit`.
+
+L'interface reçoit `customEditors` (éditeurs vérifiés, avec `mod`, `kind`,
+`priority`, `markupPath`).
+
+### Sessions
+
+Chaque fichier ouvert est une session (`session`, chaîne opaque).
+
+| Message (hôte → Mod) | Type | Paramètres | Réponse |
+|---|---|---|---|
+| `editor/open` | requête | `{session, editor, path, text}` (le Core lit le fichier) | état |
+| `editor/edit` | requête | `{session, edit}` | état |
+| `editor/save` | requête | `{session, path}` | `{text}` : l'interface l'écrit |
+| `editor/close` | notification | `{session}` | — |
+
+État : `{document, modified, message, select}`. Le Mod peut aussi pousser
+un état par la notification `editor/update` `{session, ...état}` (seulement
+pour ses sessions ; l'interface reçoit `editorUpdate`). Un Mod désactivé
+ferme ses sessions (`editorUpdate` avec `closed: true` et `error`).
+
+### Document de graphe (`kind: graph`)
+
+```json
+{
+  "nodes": [{"id": "a", "x": 40, "y": 40,
+             "header": [{"text": "Compte", "bold": true, "italic": true}],
+             "sections": [[{"id": "attr:0", "text": "- solde : double", "underline": false,
+                            "edit": {"title": "Modifier", "text": "- solde : double"}}]],
+             "file": "src/Compte.java", "edit": {"title": "Renommer", "text": "Compte"}}],
+  "edges": [{"id": "r0", "from": "b", "to": "a", "line": "solid", "start": "diamond",
+             "end": "none", "label": "comptes 0..*", "edit": {"title": "Relation"}}],
+  "tools": [{"id": "addClass", "title": "Classe", "icon": "add", "accent": false,
+             "tooltip": "…", "needsSelection": false, "prompt": {"title": "Nouvelle classe"}}],
+  "edgeKinds": [{"id": "association", "title": "Association"}],
+  "create": {"title": "Nouveau nœud"},
+  "empty": "Texte affiché quand le graphe est vide."
+}
+```
+
+`line` : `solid` ou `dashed` ; `start`/`end` : `none`, `arrow`, `triangle`,
+`triangle-filled`, `diamond`, `diamond-filled`. Un élément sans `edit` ne se
+modifie pas. Couleurs : propriétés `--graph-*` du thème (`.nuis`).
+
+Gestes envoyés dans `edit` : `{kind: "move", node, x, y}`, `{kind: "tool",
+tool, selection, at, value}` (`value` : saisie du `prompt`), `{kind:
+"connect", from, to, edgeKind}`, `{kind: "delete", node | node+item |
+edge}`, `{kind: "edit", node, item?, value}` ou `{kind: "edit", edge,
+value}`, `{kind: "create", at, value}` (double-clic sur le fond). Le Mod
+renvoie le nouveau document : l'interface ne modifie jamais le modèle
+elle-même.
+
+Exemple : l'éditeur UML du Mod Java (`mods/java/src/uml_editor.cpp`,
+`docs/mods/uml.md`).
+
+## Mod API 1.6 : interface sans code dans l'IDE
+
+Ce qu'un Mod montrait par du code propre dans l'interface passe par des
+contrats génériques. `host.capabilities` contient `window`.
+
+### Questions à l'utilisateur
+
+| Requête (Mod → hôte) | Paramètres | Réponse (null si annulé) |
+|---|---|---|
+| `window/showQuickPick` | `{title, placeholder, items: [chaîne \| {label, description, detail, picked}], canPickMany, at}` | `{index}` ou `{indices}` |
+| `window/showInputBox` | `{title, prompt, value, placeholder, buttons: [libellés]}` | `{value, button}` |
+| `window/showOpenDialog` | `{title, folders, defaultPath}` | `{path}` |
+
+`at: "cursor"` ouvre la liste sous le curseur de l'éditeur courant (comme
+les actions rapides ; Espace coche en choix multiple), sinon dans un
+dialogue avec filtre. L'interface reçoit `prompt` (`promptId`, `kind`,
+`mod` et les paramètres) et répond `{"type": "promptResult", promptId,
+result}`. Un Mod arrêté a ses questions annulées (`promptClosed`). SDK :
+`show_quick_pick`, `show_input_box`, `show_open_dialog` (sans bloquer :
+réponse sur le fil de travail).
+
+### Pages en onglet, dossier
+
+- `views[].location: "editor"` : vue `.nuiv` ouverte dans un onglet par la
+  notification `view/open {view, title}` (UI : `viewOpen`) ; `view/set` et
+  `view/action` comme dans la barre latérale. Un champ texte envoie aussi
+  chaque frappe : `view/action` avec `item: "change"` (Entrée : `item` vide).
+- `workspace/openFolder {path, file}` (UI : `openFolder`) : ouvre un dossier
+  (projet créé), après avoir proposé d'enregistrer les documents modifiés.
+
+### Éditeur, explorateur
+
+- Commandes lancées depuis l'éditeur (raccourci, menu `editor/context`) :
+  arguments `[chemin, {line, column, selectedText}]` (depuis 0 ;
+  `selectedText` seulement s'il y a une sélection). Le Mod lit le texte avec
+  `documents/get` et modifie le document par `documents/applyEdit`
+  (permission `fs.write`).
+- Clé de contexte `editorHasSelection` (menus « … la sélection »).
+- `Ctrl+Espace` est gardé par l'éditeur et passé à la commande de Mod qui le
+  déclare (`keybindings`, `ctrl+space`) et dont la clause `when` est vraie.
+- Clé de contexte `resourceRole` : `module`, `sources`, `tests`,
+  `resources`, `testResources` (d'après `projectLayout`), vide sinon.
+
+### Contributions
+
+- `fileTemplates: [{filePatterns, command}]` : contenu d'un nouveau
+  fichier ; la commande reçoit `[{path, root}]` et renvoie `{text}`.
+- `projectLayout: {moduleMarkers, sourceRoots, testRoots, resourceRoots,
+  testResourceRoots, exclude}` : réuni pour tous les Mods (UI :
+  `projectLayout`) ; motifs de dossiers segment par segment (`*`, `?`,
+  `{a,b}`), les tests cherchés avant les sources.
+- `renameParticipants: [{filePatterns}]` + requête `files/willRename
+  {files: [{oldPath, newPath}]}` → `WorkspaceEdit` (ou null). L'interface
+  envoie `willRenameFiles` avant de déplacer ou renommer ; le Core réunit
+  les modifications des Mods concernés (`{edits, participants}`), avec un
+  délai (`timeoutMs`, 10 s par défaut). SDK : `on_will_rename`.
+- `debuggers[].entryPoints: {langage: expression}` : ligne qui déclare un
+  point d'entrée (icône ▶, fichiers lançables).
+- `inlineCompletionProviders: [{command, languages, when}]` : propositions
+  en gris pendant la frappe (UI : `inlineCompletionProviders`). Après une
+  pause, l'interface appelle la commande du premier fournisseur dont le
+  langage (liste vide : tous) et la clause `when` conviennent, avec
+  `[{path, language, line, column, prefix, suffix, lineRest, maxTokens}]` ;
+  la commande renvoie `{text}` (vide : rien à proposer). Une demande à la
+  fois ; une réponse arrivée après une frappe est ignorée. Le Mod règle sa
+  clause par ses clés de contexte (`context/set`).
+
+### Désactiver un Mod
+
+`"mods.disabled": [ids]` dans les paramètres, ou `"<id du Mod>": {"enabled":
+false}` pour n'importe quel Mod : il n'est pas chargé.
 
 ## Débogage
 

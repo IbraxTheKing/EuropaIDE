@@ -129,16 +129,29 @@ TEST_CASE("le Mod Intelligence complete le code et redige la documentation", "[a
     fs::create_directories(ws);
     eu::mods::Host h(config(ws, "http://127.0.0.1:8080/v1"));
     h.start();
-    // Demarre a la demande de l'interface (fichier ouvert, modele regle) ;
-    // barre d'etat : modele pret, completion en ligne active.
+    // L'interface annonce les propositions en ligne du Mod (clause when).
+    auto providers = wait_event(h, [](const Json& e) { return e.value("type", "") == "inlineCompletionProviders"; });
+    REQUIRE(providers);
+    REQUIRE((*providers)["providers"].size() == 1);
+    CHECK((*providers)["providers"][0]["command"] == "intelligence.complete");
+    CHECK((*providers)["providers"][0]["when"] == "intelligence.inline");
+    // Demarre au premier document ouvert ; cles de contexte et barre d'etat :
+    // modele pret, completion en ligne active.
+    h.post(Json{{"type", "didOpen"}, {"path", eu::path_to_utf8(ws / "A.java")}, {"language", "java"}, {"text", "class A {}"}});
+    // (Les deux evenements arrivent dans un ordre quelconque.)
+    bool inline_on = false;
+    Json st;
+    auto both = wait_event(h, [&](const Json& e) {
+        if (e.value("type", "") == "context" && e.contains("values") && e["values"].value("intelligence.inline", false)) inline_on = true;
+        if (e.value("type", "") == "status" && e.value("id", "") == "intelligence.model") st = e;
+        return inline_on && !st.is_null();
+    });
+    REQUIRE(both);
+    CHECK(st["command"] == "intelligence.openChat");
     h.post(Json{{"type", "command"}, {"command", "intelligence.status"}, {"requestId", 6}});
-    auto st = wait_event(h, [](const Json& e) { return e.value("type", "") == "status" && e.value("id", "") == "intelligence.model"; });
-    REQUIRE(st);
-    CHECK((*st)["inline"] == true);
     auto ready = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 6; });
     REQUIRE(ready);
     CHECK((*ready)["result"]["ready"] == true);
-    CHECK((*st)["command"] == "workbench:ai.chat");
 
     h.post(Json{{"type", "command"},
                 {"command", "intelligence.complete"},
@@ -155,6 +168,24 @@ TEST_CASE("le Mod Intelligence complete le code et redige la documentation", "[a
     r = wait_event(h, [](const Json& e) { return e.value("type", "") == "result" && e.value("requestId", 0) == 8; });
     REQUIRE(r);
     CHECK((*r)["result"]["text"] == "Additionne a et b.\n@param a premier terme");
+
+    // Menu de l'editeur : le Mod repere la fonction au curseur, fait rediger
+    // le commentaire et l'insere au-dessus (modification d'espace de travail).
+    const auto calc = ws / "Calc.java";
+    h.post(Json{{"type", "didOpen"}, {"path", eu::path_to_utf8(calc)}, {"language", "java"},
+                {"text", "class Calc {\n    int add(int a, int b) {\n        return a + b;\n    }\n}\n"}});
+    h.post(Json{{"type", "command"},
+                {"command", "intelligence.documentFunction"},
+                {"args", Json::array({eu::path_to_utf8(calc), Json{{"line", 2}, {"column", 8}}})},
+                {"requestId", 10}});
+    auto edit = wait_event(h, [](const Json& e) { return e.value("type", "") == "applyEdit"; });
+    REQUIRE(edit);
+    const Json changes = (*edit)["edit"]["changes"];
+    REQUIRE(changes.size() == 1);
+    const Json first = changes.begin().value()[0];
+    CHECK(first["range"]["start"]["line"] == 1);
+    CHECK(first["range"]["start"]["character"] == 0);
+    CHECK(first["newText"] == "    /**\n     * Additionne a et b.\n     * @param a premier terme\n     */\n");
 
     // Extrait joint a la conversation, question posee tout de suite.
     h.post(Json{{"type", "command"},

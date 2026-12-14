@@ -88,11 +88,10 @@ pub struct Editors {
     pub generate_requested: Signal<PathBuf>,
     /// Éléments cochés dans une liste de `CodeEditor::show_checklist`.
     pub choices_checked: Signal<(PathBuf, Vec<usize>)>,
-    /// Pause de frappe dans un document : proposition de l'IA possible.
+    /// Pause de frappe dans un document : proposition en ligne possible.
     pub inline_requested: Signal<PathBuf>,
-    /// Modèle d'IA disponible : complétion en ligne et entrées « Assistant »
-    /// du menu contextuel.
-    ai: Cell<AiMenu>,
+    /// Un Mod fournit des propositions en ligne.
+    inline: Cell<bool>,
     /// Avant l'enregistrement demandé d'un document texte : si le crochet
     /// renvoie true, il appellera lui-même `save_path_now` (participants
     /// des Mods : modifications appliquées d'abord).
@@ -101,15 +100,9 @@ pub struct Editors {
     /// chemin -> [(commande, titre)] ; choisies, elles émettent
     /// `context_command` « mod:<commande> ».
     pub extra_context: RefCell<Option<Rc<dyn Fn(&Path) -> Vec<(String, String)>>>>,
-}
-
-/// Ce que l'IA propose dans l'éditeur.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub struct AiMenu {
-    /// Entrées « Commenter / Expliquer / Discuter » du menu contextuel.
-    pub menu: bool,
-    /// Propositions en gris pendant la frappe.
-    pub inline: bool,
+    /// Points d'entrée par langage (`contributes.debuggers[].entryPoints`
+    /// des Mods : expression d'une ligne qui déclare un main).
+    entry_points: RefCell<Vec<(String, regex::Regex)>>,
 }
 
 impl Editors {
@@ -123,6 +116,7 @@ impl Editors {
             root: RefCell::new(PathBuf::new()),
             welcome_command: Signal::new(),
             changed: Signal::new(),
+            entry_points: RefCell::new(Vec::new()),
             message: Signal::new(),
             cursor_moved: Signal::new(),
             opened: Signal::new(),
@@ -142,7 +136,7 @@ impl Editors {
             extra_context: RefCell::new(None),
             choices_checked: Signal::new(),
             inline_requested: Signal::new(),
-            ai: Cell::new(AiMenu::default()),
+            inline: Cell::new(false),
         });
 
         let w = Rc::downgrade(&me);
@@ -243,7 +237,7 @@ impl Editors {
             }
         };
         let editor = CodeEditor::new(&text);
-        editor.set_run_marker(run_marker_for(path));
+        editor.set_run_marker(self.run_marker_for(path));
         let w = Rc::downgrade(self);
         let ew = Rc::downgrade(&editor);
         editor.run_requested.connect(move |line| {
@@ -315,7 +309,7 @@ impl Editors {
                 me.generate_requested.emit(&p);
             }
         });
-        editor.set_inline_enabled(self.ai.get().inline);
+        editor.set_inline_enabled(self.inline.get());
         let w = Rc::downgrade(self);
         let ew = Rc::downgrade(&editor);
         editor.inline_requested.connect(move |_| {
@@ -368,19 +362,6 @@ impl Editors {
                 a
             };
             let mut menu = Menu::new("");
-            if me.ai.get().menu {
-                // Assistant d'IA : sur la sélection, sinon la fonction au curseur.
-                let what = if e.selected_text().is_empty() { "la fonction" } else { "la sélection" };
-                // Entrées à plat (les sous-menus des menus contextuels ne sont
-                // pas rendus pareil sur toutes les plateformes).
-                menu = menu
-                    .action(&command("ai.document_function", "IA : commenter la fonction"))
-                    .action(&command("ai.document_file", "IA : commenter tout le fichier"))
-                    .action(&command("ai.explain", &format!("IA : expliquer {what}")))
-                    .action(&command("ai.discuss", &format!("IA : discuter de {what}…")))
-                    .action(&command("ai.discuss_file", "IA : discuter du fichier…"))
-                    .separator();
-            }
             let extra = me.extra_context.borrow().clone();
             if let Some(extra) = extra {
                 let items = extra(&menu_path);
@@ -442,6 +423,30 @@ impl Editors {
         })
     }
 
+    /// Onglet déjà ouvert pour `path` : le montre.
+    pub fn show_if_open(&self, path: &Path) -> bool {
+        match self.index_of(path) {
+            Some(i) => {
+                self.tabs.set_current_index(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ferme l'éditeur de texte de `path` s'il n'est pas modifié (le fichier
+    /// va s'ouvrir dans un éditeur spécialisé) ; true s'il a été fermé.
+    pub fn close_text_if_unmodified(&self, path: &Path) -> bool {
+        let i = self.docs.borrow().iter().position(|d| !d.modified && matches!(d.page, Page::Editor(..)) && d.path.as_deref() == Some(path));
+        match i {
+            Some(i) => {
+                self.force_close(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Ouvre un document dans une vue personnalisée (diagramme…).
     pub fn open_custom(self: &Rc<Self>, path: &Path, doc: Rc<dyn CustomDoc>, icon: StandardIcon) {
         if let Some(i) = self.index_of(path) {
@@ -468,13 +473,13 @@ impl Editors {
     }
 
     /// Éditeur qui affiche `path`.
-    /// Modèle d'IA prêt (ou plus) : met à jour tous les éditeurs.
-    pub fn set_ai(&self, ai: AiMenu) {
-        if self.ai.replace(ai) == ai {
+    /// Propositions en ligne fournies par un Mod (ou plus) : tous les éditeurs.
+    pub fn set_inline_enabled(&self, on: bool) {
+        if self.inline.replace(on) == on {
             return;
         }
         for (_, e) in self.open_documents() {
-            e.set_inline_enabled(ai.inline);
+            e.set_inline_enabled(on);
         }
     }
 
@@ -889,50 +894,35 @@ mod tests {
     }
 }
 
-/// Lignes qui déclarent un point d'entrée, selon le langage du fichier.
-fn run_marker_for(path: &Path) -> Option<fn(&str) -> bool> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("java") => Some(is_java_main),
-        Some("kt") => Some(is_kotlin_main),
-        _ => None,
+impl Editors {
+    /// Points d'entrée déclarés par les Mods : [(langage, expression)] ;
+    /// les éditeurs ouverts sont mis à jour.
+    pub fn set_entry_points(&self, list: Vec<(String, regex::Regex)>) {
+        let same = {
+            let cur = self.entry_points.borrow();
+            cur.len() == list.len() && cur.iter().zip(&list).all(|(a, b)| a.0 == b.0 && a.1.as_str() == b.1.as_str())
+        };
+        if same {
+            return;
+        }
+        *self.entry_points.borrow_mut() = list;
+        for (p, e) in self.open_documents() {
+            e.set_run_marker(self.run_marker_for(&p));
+        }
     }
-}
 
-/// `public static void main(String[] args)` ou, depuis Java 21, `void main()`.
-pub fn is_java_main(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("//") || t.starts_with('*') {
-        return false;
+    /// Lignes qui déclarent un point d'entrée, selon le langage du fichier.
+    fn run_marker_for(&self, path: &Path) -> Option<super::code_editor::RunMarker> {
+        let lang = crate::workspace::language_id(path);
+        let res: Vec<regex::Regex> = self.entry_points.borrow().iter().filter(|(l, _)| l == lang).map(|(_, r)| r.clone()).collect();
+        if res.is_empty() {
+            return None;
+        }
+        Some(Rc::new(move |line: &str| res.iter().any(|r| r.is_match(line))))
     }
-    let Some(i) = t.find("void main(").or_else(|| t.find("void main (")) else { return false };
-    let before = &t[..i];
-    before.split_whitespace().all(|w| matches!(w, "public" | "static" | "protected" | "final" | "synchronized" | "strictfp") || w.starts_with('@'))
-}
 
-/// `fun main(` au niveau du fichier ou dans un `companion object`.
-pub fn is_kotlin_main(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("//") || t.starts_with('*') {
-        return false;
-    }
-    let Some(i) = t.find("fun main(") else { return false };
-    t[..i].split_whitespace().all(|w| matches!(w, "public" | "internal" | "suspend") || w.starts_with('@'))
-}
-
-#[cfg(test)]
-mod run_marker_tests {
-    use super::*;
-
-    #[test]
-    fn detects_entry_points() {
-        assert!(is_java_main("    public static void main(String[] args) {"));
-        assert!(is_java_main("void main() {"));
-        assert!(!is_java_main("    // public static void main(String[] args)"));
-        assert!(!is_java_main("    main(args);"));
-        assert!(!is_java_main("    private void mainLoop() {"));
-        assert!(is_kotlin_main("fun main() {"));
-        assert!(is_kotlin_main("fun main(args: Array<String>) {"));
-        assert!(is_kotlin_main("    @JvmStatic fun main(args: Array<String>) {"));
-        assert!(!is_kotlin_main("    val x = fun main() {}") );
+    /// Points d'entrée déclarés : [(langage, expression)].
+    pub fn entry_points(&self) -> Vec<(String, regex::Regex)> {
+        self.entry_points.borrow().clone()
     }
 }

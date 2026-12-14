@@ -349,7 +349,7 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.4");
+    CHECK(init["host"]["modApi"] == "1.6");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -524,4 +524,128 @@ TEST_CASE("interface declarative : menus, vues .nuiv, view/set", "[mods][host][u
     run(h, 2, "ami.viewset", {"test.panneau", {{"etat", {{"text", "vole"}}}}});
     REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e["text"].get<std::string>().find("n'est pas declaree") != std::string::npos; }));
     CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "viewSet"; }, std::chrono::seconds(1)));
+}
+
+TEST_CASE("editeurs specialises : declaration, sessions, enregistrement", "[mods][host][editors]") {
+    const Json editors = Json::array({{{"id", "test.lignes"}, {"title", "Lignes"}, {"kind", "graph"}, {"filePatterns", {"*.lignes"}}},
+                                      {{"id", "autre.vole"}, {"title", "Vole"}, {"filePatterns", {"*.x"}}},             // hors espace de noms
+                                      {{"id", "test.sans"}, {"title", "Sans motif"}},                                   // filePatterns requis
+                                      {{"id", "test.bizarre"}, {"kind", "canvas3d"}, {"filePatterns", {"*.y"}}}});  // genre inconnu
+    const auto dir = make_mods("europa-contract-editors", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.echo"})}, {"customEditors", editors}}}}}});
+    const auto file = std::filesystem::temp_directory_path() / "europa-contract-editors.lignes";
+    std::ofstream(file, std::ios::binary) << "a\nb\n";
+    TestHost h(config(dir));
+    h.start();
+    auto list = wait_for(h, [](const Json& e) { return e["type"] == "customEditors"; });
+    REQUIRE(list);
+    REQUIRE((*list)["editors"].size() == 1);
+    CHECK((*list)["editors"][0]["id"] == "test.lignes");
+    CHECK((*list)["editors"][0]["mod"] == "com.europaide.test");
+    CHECK((*list)["editors"][0]["priority"] == "default");
+
+    // Ouverture : le Core lit le fichier pour le Mod.
+    h.post(Json{{"type", "editorOpen"}, {"editor", "test.lignes"}, {"session", "s1"}, {"path", eu::path_to_utf8(file)}, {"requestId", 1}});
+    auto opened = wait_for(h, result_of(1));
+    REQUIRE(opened);
+    CHECK((*opened)["result"]["document"]["lines"] == Json::array({"a", "b"}));
+
+    // Modification : reponse et document pousse par le Mod.
+    h.post(Json{{"type", "editorEdit"}, {"session", "s1"}, {"edit", {{"append", "c"}}}, {"requestId", 2}});
+    REQUIRE(wait_for(h, result_of(2)));
+    auto upd = wait_for(h, [](const Json& e) { return e["type"] == "editorUpdate" && e["session"] == "s1"; });
+    REQUIRE(upd);
+    CHECK((*upd)["document"]["lines"].size() == 3);
+
+    // Enregistrement : le Mod donne le texte, l'interface l'ecrit.
+    h.post(Json{{"type", "editorSave"}, {"session", "s1"}, {"requestId", 3}});
+    auto saved = wait_for(h, result_of(3));
+    REQUIRE(saved);
+    CHECK((*saved)["result"]["text"] == "a\nb\nc\n");
+
+    // Editeur inconnu, session inconnue, fermeture.
+    h.post(Json{{"type", "editorOpen"}, {"editor", "test.absent"}, {"session", "s2"}, {"path", eu::path_to_utf8(file)}, {"requestId", 4}});
+    auto unknown = wait_for(h, result_of(4));
+    REQUIRE(unknown);
+    CHECK((*unknown)["error"].get<std::string>().find("inconnu") != std::string::npos);
+    h.post(Json{{"type", "editorClose"}, {"session", "s1"}});
+    REQUIRE(wait_for(h, output_containing("editeur ferme s1")));
+    h.post(Json{{"type", "editorSave"}, {"session", "s1"}, {"requestId", 5}});
+    auto gone = wait_for(h, result_of(5));
+    REQUIRE(gone);
+    CHECK(gone->contains("error"));
+    std::filesystem::remove(file);
+}
+
+TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mods][host][window]") {
+    const Json contributes{{"commands", commands({"test.call", "test.viewopen", "test.echo"})},
+                           {"views", Json::array({{{"id", "test.page"}, {"title", "Page"}, {"location", "editor"}}})},
+                           {"fileTemplates", Json::array({{{"filePatterns", {"*.lignes"}}, {"command", "test.echo"}},
+                                                          {{"filePatterns", {"*.x"}}, {"command", "autre.vole"}},  // commande d'un autre
+                                                          {{"command", "test.echo"}}})},                            // motifs requis
+                           {"projectLayout", {{"moduleMarkers", {"build.lignes"}}, {"sourceRoots", {"lignes"}}, {"exclude", {".cache-lignes"}}}},
+                           {"renameParticipants", Json::array({{{"filePatterns", {"*.lignes"}}}})},
+                           {"inlineCompletionProviders", Json::array({{{"command", "test.echo"}, {"when", "test.pret"}, {"languages", {"lignes"}}},
+                                                                      {{"command", "autre.vole"}}})},
+                           {"menus", {{"commandPalette", Json::array({{{"command", "test.echo"}}})}}}};
+    const auto dir = make_mods("europa-contract-window", {{"com.europaide.test", {{"contributes", contributes}}}});
+    TestHost h(config(dir));
+    h.start();
+
+    auto templates = wait_for(h, [](const Json& e) { return e["type"] == "fileTemplates"; });
+    REQUIRE(templates);
+    REQUIRE((*templates)["templates"].size() == 1);
+    CHECK((*templates)["templates"][0]["command"] == "test.echo");
+    auto layout = wait_for(h, [](const Json& e) { return e["type"] == "projectLayout"; });
+    REQUIRE(layout);
+    CHECK((*layout)["layout"]["moduleMarkers"] == Json::array({"build.lignes"}));
+    CHECK((*layout)["layout"]["exclude"] == Json::array({".cache-lignes"}));
+    auto menus = wait_for(h, [](const Json& e) { return e["type"] == "menus"; });
+    REQUIRE(menus);
+    CHECK((*menus)["menus"]["commandPalette"].size() == 1);
+    auto inline_providers = wait_for(h, [](const Json& e) { return e["type"] == "inlineCompletionProviders"; });
+    REQUIRE(inline_providers);
+    REQUIRE((*inline_providers)["providers"].size() == 1);
+    CHECK((*inline_providers)["providers"][0]["when"] == "test.pret");
+    CHECK((*inline_providers)["providers"][0]["languages"] == Json::array({"lignes"}));
+
+    // Question : l'interface recoit « prompt », sa reponse revient au Mod.
+    h.post(Json{{"type", "command"}, {"command", "test.call"}, {"args", {"window/showInputBox", {{"title", "Nom"}, {"value", "A"}}}}, {"requestId", 1}});
+    auto prompt = wait_for(h, [](const Json& e) { return e["type"] == "prompt"; });
+    REQUIRE(prompt);
+    CHECK((*prompt)["kind"] == "inputBox");
+    CHECK((*prompt)["title"] == "Nom");
+    CHECK((*prompt)["mod"] == "com.europaide.test");
+    h.post(Json{{"type", "promptResult"}, {"promptId", (*prompt)["promptId"]}, {"result", {{"value", "Client"}}}});
+    auto answered = wait_for(h, result_of(1));
+    REQUIRE(answered);
+    CHECK((*answered)["result"]["value"] == "Client");
+
+    // Choix multiple annule : null.
+    h.post(Json{{"type", "command"}, {"command", "test.call"}, {"args", {"window/showQuickPick", {{"items", {"a", "b"}}, {"canPickMany", true}}}}, {"requestId", 2}});
+    auto pick = wait_for(h, [](const Json& e) { return e["type"] == "prompt" && e["kind"] == "quickPick"; });
+    REQUIRE(pick);
+    h.post(Json{{"type", "promptResult"}, {"promptId", (*pick)["promptId"]}, {"result", nullptr}});
+    auto cancelled = wait_for(h, result_of(2));
+    REQUIRE(cancelled);
+    CHECK((*cancelled)["result"].is_null());
+
+    // Vue en onglet : seulement une vue du Mod.
+    run(h, 3, "test.viewopen", {"test.page"});
+    auto opened = wait_for(h, [](const Json& e) { return e["type"] == "viewOpen"; });
+    REQUIRE(opened);
+    CHECK((*opened)["view"] == "test.page");
+    run(h, 4, "test.viewopen", {"autre.page"});
+    CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "viewOpen" && e["view"] == "autre.page"; }, std::chrono::seconds(1)));
+
+    // Renommage : modifications des participants concernes.
+    h.post(Json{{"type", "willRenameFiles"}, {"files", {{{"oldPath", "/w/a.lignes"}, {"newPath", "/w/b.lignes"}}}}, {"requestId", 5}});
+    auto renamed = wait_for(h, result_of(5));
+    REQUIRE(renamed);
+    REQUIRE((*renamed)["result"]["edits"].size() == 1);
+    CHECK((*renamed)["result"]["participants"] == Json::array({"com.europaide.test"}));
+    CHECK((*renamed)["result"]["edits"][0]["changes"].contains("file:///w/a.lignes"));
+    h.post(Json{{"type", "willRenameFiles"}, {"files", {{{"oldPath", "/w/a.txt"}, {"newPath", "/w/b.txt"}}}}, {"requestId", 6}});
+    auto none = wait_for(h, result_of(6));
+    REQUIRE(none);
+    CHECK((*none)["result"]["edits"].empty());
 }

@@ -18,18 +18,18 @@
 //! `GtkPaned`/`NSSplitView`/grille WinUI, onglets `AdwTabBar`/`TabView`,
 //! menus selon la convention de la plateforme.
 
-mod assistant;
 mod code_editor;
 mod contributions;
+mod custom_editors;
 mod debug;
 mod documents;
 mod drops;
 mod editors;
 mod errors;
 mod files;
-mod generate;
-mod jdk;
-mod jvm;
+mod graph_editor;
+mod hover;
+mod inline;
 mod language;
 pub mod look;
 mod mod_views;
@@ -39,8 +39,7 @@ mod run_targets;
 mod sidebar;
 mod structure;
 mod terminal;
-mod templates;
-mod uml;
+mod prompts;
 mod welcome;
 mod workspaces;
 
@@ -59,7 +58,6 @@ use crate::workspace::{FileTree, WorkspaceSpec};
 pub use editors::Editors;
 pub use panel::Panel;
 pub use code_editor::EditCommand;
-pub use files::FileTemplate;
 pub use sidebar::{Sidebar, View};
 
 /// Charge l'apparence d'EuropaIDE : ui/europaide.nuis (embarqué), le thème
@@ -106,7 +104,8 @@ pub struct Workbench {
     /// Terminal intégré, créé au premier affichage de sa page.
     terminal: RefCell<Option<Rc<terminal::Terminal>>>,
     /// Commandes contribuées par les Mods : (id, titre, catégorie).
-    mod_commands: RefCell<Vec<(String, String, String, Option<(String, String)>)>>,
+    /// Commandes des Mods installées : id, titre, catégorie, raccourci, dans le menu.
+    mod_commands: RefCell<Vec<(String, String, String, Option<(String, String)>, bool)>>,
     /// Interface déclarative des Mods : menus (évènement `menus`), contexte
     /// du Core, registre des commandes, barre d'outils des Mods.
     ui_menus: RefCell<Value>,
@@ -120,6 +119,9 @@ pub struct Workbench {
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
     task_definitions: RefCell<Vec<Value>>,
+    /// Éditeurs spécialisés des Mods et sessions ouvertes.
+    custom_editors: RefCell<Vec<Value>>,
+    sessions: RefCell<Vec<custom_editors::Session>>,
     /// Participants des Mods à l'enregistrement, et documents en attente d'eux.
     save_participants: RefCell<Vec<Value>>,
     saving: RefCell<std::collections::HashSet<PathBuf>>,
@@ -128,9 +130,14 @@ pub struct Workbench {
     lang: RefCell<language::LanguageState>,
     /// Envoi différé du texte modifié aux serveurs de langage.
     sync_timer: Timer,
-    /// Contenu initial des nouveaux fichiers, par extension (voir
-    /// [`Workbench::register_file_template`]).
-    file_templates: RefCell<HashMap<String, FileTemplate>>,
+    /// Modèles des Mods (`contributes.fileTemplates`) : {mod, command, filePatterns}.
+    mod_templates: RefCell<Vec<Value>>,
+    /// Vues des Mods (évènement `views`) et vues ouvertes en onglet.
+    ui_views: RefCell<Vec<Value>>,
+    view_tabs: RefCell<HashMap<String, Rc<contributions::ViewTab>>>,
+    view_tab_paths: RefCell<HashMap<PathBuf, String>>,
+    /// Motifs des fichiers dont un Mod suit les déplacements (renameParticipants).
+    rename_patterns: RefCell<Vec<String>>,
     nav: RefCell<navigation::NavState>,
     debug: RefCell<debug::DebugState>,
     /// Raccourcis des actions, pour les touches gardées par l'éditeur.
@@ -140,7 +147,7 @@ pub struct Workbench {
     last_trigger: RefCell<Option<(String, std::time::Instant)>>,
     key_forwarding: Cell<KeySource>,
     /// Assistant d'IA : complétion en ligne et commentaires en cours.
-    ai: RefCell<assistant::AiState>,
+    inline: RefCell<inline::InlineState>,
     /// Espace de travail ouvert (dossier seul ou fichier .europa-workspace).
     workspace: RefCell<WorkspaceSpec>,
     /// Fichier lancé par F5 (voir ui/run_targets.rs).
@@ -229,20 +236,26 @@ impl Workbench {
             palette_titles: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
             task_definitions: RefCell::new(Vec::new()),
+            custom_editors: RefCell::new(Vec::new()),
+            sessions: RefCell::new(Vec::new()),
             save_participants: RefCell::new(Vec::new()),
             saving: RefCell::new(std::collections::HashSet::new()),
             next_request: Cell::new(1),
             pending: RefCell::new(HashMap::new()),
             lang: RefCell::new(language::LanguageState::default()),
             sync_timer: Timer::with_interval(language::SYNC_DELAY_MS),
-            file_templates: RefCell::new(HashMap::new()),
+            mod_templates: RefCell::new(Vec::new()),
+            ui_views: RefCell::new(Vec::new()),
+            view_tabs: RefCell::new(HashMap::new()),
+            view_tab_paths: RefCell::new(HashMap::new()),
+            rename_patterns: RefCell::new(Vec::new()),
             nav: RefCell::new(navigation::NavState::default()),
             debug: RefCell::new(debug::DebugState::default()),
             shortcuts: RefCell::new(Vec::new()),
             weak_self: RefCell::new(Weak::new()),
             last_trigger: RefCell::new(None),
             key_forwarding: Cell::new(KeySource::None),
-            ai: RefCell::new(assistant::AiState::default()),
+            inline: RefCell::new(inline::InlineState::default()),
             workspace: RefCell::new(spec),
             activated: RefCell::new(Vec::new()),
             debug_target: RefCell::new(None),
@@ -265,11 +278,10 @@ impl Workbench {
             }
         });
         wb.wire_files();
-        wb.register_language_templates();
         wb.install_actions();
         wb.wire_navigation();
-        wb.wire_generate();
-        wb.wire_assistant();
+        wb.wire_hover();
+        wb.wire_inline();
         let me = Rc::downgrade(&wb);
         wb.sidebar.toggle_requested.connect(move |_| {
             if let Some(me) = me.upgrade() {
@@ -389,9 +401,6 @@ impl Workbench {
             }
             "status" => {
                 self.status.set_mod_item(self, e);
-                if text("id") == "intelligence.model" {
-                    self.on_ai_status(e);
-                }
             }
             "output" | "log" => {
                 for line in text("text").lines() {
@@ -435,6 +444,25 @@ impl Workbench {
             "applyEdit" => self.on_apply_edit(e),
             "documentTypes" => self.on_document_types(e),
             "menus" => self.on_menus(e),
+            "customEditors" => self.on_custom_editors(e),
+            "fileTemplates" => self.on_file_templates(e),
+            "inlineCompletionProviders" => self.on_inline_providers(e),
+            "projectLayout" => self.on_project_layout(e),
+            "prompt" => {
+                if let Some(me) = self.self_weak().upgrade() {
+                    me.on_prompt(e);
+                }
+            }
+            "promptClosed" => self.on_prompt_closed(e),
+            "viewOpen" => self.on_view_open(e),
+            "openFolder" => {
+                let path = PathBuf::from(text("path"));
+                let file = Some(PathBuf::from(text("file"))).filter(|f| !f.as_os_str().is_empty());
+                if let (true, Some(me)) = (path.is_dir(), self.self_weak().upgrade()) {
+                    me.open_folder_and_file(&path, file.as_deref());
+                }
+            }
+            "editorUpdate" => self.on_editor_update(e),
             "views" => self.on_views(e),
             "viewSet" => self.on_view_set(e),
             "context" => self.on_context(e),
@@ -492,20 +520,22 @@ impl Workbench {
 
     /// Menu « Outils » : commandes contribuées par les Mods, par catégorie.
     fn install_mod_commands(self: &Rc<Self>, mods: &[Value]) {
-        let mut cmds: Vec<(String, String, String, Option<(String, String)>)> = Vec::new();
+        let mut cmds: Vec<(String, String, String, Option<(String, String)>, bool)> = Vec::new();
         for m in mods {
             if matches!(m.get("state").and_then(Value::as_str), Some("disabled" | "incompatible")) {
                 continue;
             }
             for c in m.pointer("/contributes/commands").and_then(Value::as_array).into_iter().flatten() {
                 let id = c.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                if id.is_empty() || c.get("menu").and_then(Value::as_bool) == Some(false) {
+                let in_menu = c.get("menu").and_then(Value::as_bool) != Some(false);
+                // Ctrl+Espace reste à l'éditeur, qui le passe aux Mods (run_editor_key).
+                let shortcut = self.mod_shortcut(&id).filter(|(k, _)| !contributions::EDITOR_KEYS.contains(&k.as_str()));
+                if id.is_empty() || (!in_menu && shortcut.is_none()) {
                     continue;
                 }
                 let title = c.get("title").and_then(Value::as_str).unwrap_or(&id).to_string();
                 let category = c.get("category").and_then(Value::as_str).unwrap_or("Mods").to_string();
-                let shortcut = self.mod_shortcut(&id);
-                cmds.push((id, title, category, shortcut));
+                cmds.push((id, title, category, shortcut, in_menu));
             }
         }
         // Tâches nommées des Mods (gestionnaire de tâches du Core).
@@ -515,7 +545,7 @@ impl Workbench {
                 continue;
             }
             let label = t.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).unwrap_or(name);
-            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string(), None));
+            cmds.push((format!("task:{name}"), label.to_string(), "Tâches".to_string(), None, true));
         }
         if *self.mod_commands.borrow() == cmds {
             return;
@@ -525,7 +555,7 @@ impl Workbench {
         self.shortcuts.borrow_mut().retain(|(_, id)| !id.starts_with("mod."));
         self.palette_titles.borrow_mut().retain(|(id, _, _)| !id.starts_with("mod."));
         let mut categories: Vec<(String, Menu)> = Vec::new();
-        for (id, title, category, shortcut) in &cmds {
+        for (id, title, category, shortcut, in_menu) in &cmds {
             let me = Rc::downgrade(self);
             let cmd = id.clone();
             // Un raccourci déjà pris par l'IDE ou un autre Mod reste à son premier détenteur.
@@ -546,13 +576,16 @@ impl Workbench {
                 if !when.is_empty() && !crate::mods::when(&when, &w.context_for(None, None, None)) {
                     return;
                 }
-                w.run_mod_command(&cmd, json!([]), |w, r| {
+                w.run_mod_command(&cmd, w.editor_args(), |w, r| {
                     if let Err(e) = r {
                         w.status.set_message(&e);
                         w.panel.log(&e);
                     }
                 });
             });
+            // Une commande hors menu mais avec un raccourci y figure quand
+            // même : un raccourci n'est actif que dans un menu.
+            let _ = in_menu;
             match categories.iter_mut().find(|(c, _)| c == category) {
                 Some((_, m)) => *m = m.clone().action(&a),
                 None => categories.push((category.clone(), Menu::new(category).action(&a))),
@@ -648,10 +681,13 @@ impl Workbench {
     }
 
     pub fn open(&self, path: &Path) {
-        if uml::is_diagram(path) && self.editors.editor_for(path).is_none() && self.open_diagram(path) {
-            self.sidebar.reveal(path);
-            self.refresh_status();
-            return;
+        let custom = self.custom_editor_for(path);
+        if let (Some(ed), Some(me)) = (custom, self.self_weak().upgrade()) {
+            if me.open_custom_editor(path, &ed) {
+                self.sidebar.reveal(path);
+                self.refresh_status();
+                return;
+            }
         }
         self.editors.open(path);
         self.sidebar.reveal(path);
@@ -752,77 +788,8 @@ impl Workbench {
         }
     }
 
-    /// Ouvre un diagramme UML dans son éditeur ; `false` si le fichier n'en
-    /// est pas un (il s'ouvre alors en texte).
-    fn open_diagram(&self, path: &Path) -> bool {
-        let view = match uml::DiagramView::open(path) {
-            Ok(v) => v,
-            Err(e) => {
-                self.panel.log(&format!("{} n'est pas un diagramme lisible ({e}) : ouverture en texte.", path.display()));
-                return false;
-            }
-        };
-        let editors = Rc::downgrade(&self.editors);
-        let p = path.to_path_buf();
-        view.modified_changed.connect(move |_| {
-            if let Some(ed) = editors.upgrade() {
-                ed.custom_changed(&p);
-            }
-        });
-        let root = self.sidebar.root();
-        view.open_source.connect({
-            let editors = Rc::downgrade(&self.editors);
-            move |rel| {
-                let f = root.join(rel);
-                if let (Some(ed), true) = (editors.upgrade(), f.is_file()) {
-                    ed.open(&f);
-                }
-            }
-        });
-        let weak_view = Rc::downgrade(&view);
-        let me = self.self_weak();
-        let file = path.to_path_buf();
-        view.command.connect(move |(cmd, model)| {
-            let Some(me) = me.upgrade() else { return };
-            let wv = weak_view.clone();
-            let label = cmd.clone();
-            me.status.set_message(&format!("{}…", uml_label(cmd)));
-            me.run_mod_command(cmd, json!([{"model": model, "file": file.to_string_lossy()}]), move |wb, r| match r {
-                Err(e) => wb.show_error(&format!("{} impossible", uml_label(&label)), &e),
-                Ok(v) => match label.as_str() {
-                    "uml.extract" => {
-                        if let (Some(view), Some(m)) = (wv.upgrade(), v.get("model")) {
-                            view.set_model(m.clone());
-                        }
-                        wb.status.set_message("Diagramme mis à jour depuis le code (Ctrl+S pour l'enregistrer).");
-                    }
-                    "uml.generate" => {
-                        let n = |k: &str| v.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-                        wb.sidebar.refresh_tree();
-                        wb.status.set_message(&format!("Code généré : {} fichier(s) créé(s), {} complété(s), {} ignoré(s).", n("created"), n("updated"), n("skipped")));
-                        if n("skipped") > 0 {
-                            wb.panel.show_output();
-                        }
-                    }
-                    _ => {
-                        wb.sidebar.refresh_tree();
-                        wb.status.set_message("Diagramme exporté en PlantUML.");
-                    }
-                },
-            });
-        });
-        self.editors.open_custom(path, view, StandardIcon::Dashboard);
-        true
-    }
 }
 
-fn uml_label(cmd: &str) -> &'static str {
-    match cmd {
-        "uml.extract" => "Relecture du code",
-        "uml.generate" => "Génération du code",
-        _ => "Export PlantUML",
-    }
-}
 
 impl Workbench {
 
@@ -871,18 +838,6 @@ impl Workbench {
         let new_file = self.action("file.new", "Nouveau fichier…", Some("Primary+N"), move |w| {
             if let Some(me) = w2() {
                 me.prompt_new_file(&w.new_item_dir());
-            }
-        });
-        let w2 = weak.clone();
-        let new_project = self.action("project.new", "Nouveau projet Java ou Kotlin…", None, move |_| {
-            if let Some(me) = w2() {
-                me.show_new_project();
-            }
-        });
-        let w2 = weak.clone();
-        let project_jdk = self.action("project.jdk", "JDK du projet…", None, move |_| {
-            if let Some(me) = w2() {
-                me.show_jdk_page();
             }
         });
         let w2 = weak.clone();
@@ -1021,12 +976,6 @@ impl Workbench {
         });
         let quick_fix = self.action("nav.quick_fix", "Actions rapides et correctifs", Some("Primary+."), |w| w.quick_fix());
         let organize = self.action("nav.organize_imports", "Organiser les imports", Some("Shift+Alt+O"), |w| w.organize_imports());
-        let generate = self.action("code.generate", "Générer… (Ctrl+Espace dans l'éditeur)", None, |w| {
-            if let Some(p) = w.editors.current_path() {
-                w.generate_menu(&p);
-            }
-        });
-        let test = self.action("nav.test", "Aller au test ou le créer", Some("Primary+Shift+T"), |w| w.go_to_test());
 
         // Construire, exécuter, déboguer : débogueurs déclarés par les Mods.
         let build = self.action("run.build", "Construire", Some("Primary+Shift+B"), |w| w.run_build()).with_icon(StandardIcon::Build);
@@ -1068,8 +1017,6 @@ impl Workbench {
             Menu::new("Fichier")
                 .action(&new_file)
                 .action(&new_folder)
-                .action(&new_project)
-                .action(&project_jdk)
                 .separator()
                 .action(&open_file)
                 .action(&open_folder)
@@ -1102,7 +1049,6 @@ impl Workbench {
                 .action(&format)
                 .action(&organize)
                 .action(&quick_fix)
-                .action(&generate)
                 .action(&rename_symbol)
                 .separator()
                 .action(&find),
@@ -1123,7 +1069,7 @@ impl Workbench {
                 .submenu(theme_menu)
                 .separator()
                 .action(&refresh),
-            Menu::new("Aller").action(&definition).action(&references).action(&symbols).action(&test).separator().action(&hover),
+            Menu::new("Aller").action(&definition).action(&references).action(&symbols).separator().action(&hover),
             Menu::new("Exécuter")
                 .action(&start)
                 .action(&start_nodebug)

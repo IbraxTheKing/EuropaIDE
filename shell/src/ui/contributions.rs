@@ -5,7 +5,8 @@
 //! Contexte d'une clause : clés du Core (`context/set` des Mods, préfixées
 //! par leur espace de noms) et clés de l'interface : `editorLangId`,
 //! `resourcePath`, `resourceFilename`, `resourceExtname`,
-//! `explorerResourceIsFolder`, `view`.
+//! `explorerResourceIsFolder`, `resourceRole` (organisation des projets :
+//! `module`, `sources`, `tests`, `resources`, `testResources`), `view`.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -20,7 +21,52 @@ use crate::mods;
 /// Entrée de menu contribuée : commande, titre, icône.
 pub(super) type MenuEntry = (String, String, Option<String>);
 
+/// Touches gardées par l'éditeur et passées aux Mods par `run_editor_key`.
+pub(super) const EDITOR_KEYS: &[&str] = &["Primary+Space"];
+
 impl Workbench {
+    /// Arguments d'une commande lancée depuis l'éditeur (raccourci, menu
+    /// contextuel) : `[chemin, {line, column}]` (positions depuis 0), ou `[]`
+    /// sans document.
+    pub(super) fn editor_args(&self) -> Value {
+        match self.current_doc() {
+            Some((p, e)) => {
+                let pos = e.cursor_pos();
+                let mut at = json!({"line": pos.line, "column": pos.column});
+                let selected = e.selected_text();
+                if !selected.is_empty() {
+                    at["selectedText"] = json!(selected);
+                }
+                json!([p.to_string_lossy(), at])
+            }
+            None => json!([]),
+        }
+    }
+
+    /// Touche gardée par l'éditeur (Ctrl+Espace) : commande de Mod qui la
+    /// déclare et dont la clause when est vraie ; false s'il n'y en a pas.
+    pub(super) fn run_editor_key(&self, key: &str, path: &Path) -> bool {
+        let ctx = self.context_for(Some(path), Some(false), None);
+        let command = {
+            let meta = self.command_meta.borrow();
+            meta.iter()
+                .filter(|(id, m)| m.get("enabled").and_then(Value::as_bool) != Some(false) && !id.is_empty())
+                .find_map(|(id, m)| {
+                    m.get("keybindings")?.as_array()?.iter().find_map(|kb| {
+                        let k = if cfg!(target_os = "macos") { kb.get("mac").and_then(Value::as_str).or_else(|| kb.get("key").and_then(Value::as_str)) } else { kb.get("key").and_then(Value::as_str) }?;
+                        (normalize_key(k).eq_ignore_ascii_case(key) && mods::when(&str_of(kb, "when"), &ctx)).then(|| id.clone())
+                    })
+                })
+        };
+        match command {
+            Some(c) => {
+                self.run_contributed(&c, self.editor_args());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn wire_contributions(self: &Rc<Self>) {
         let w = Rc::downgrade(self);
         *self.editors.extra_context.borrow_mut() = Some(Rc::new(move |p: &Path| {
@@ -56,6 +102,8 @@ impl Workbench {
         if let Some(p) = &path {
             if is_dir != Some(true) {
                 ctx.insert("editorLangId".into(), json!(self.language_of(p)));
+                let selection = self.editors.editor_for(p).is_some_and(|e| !e.selected_text().is_empty());
+                ctx.insert("editorHasSelection".into(), json!(selection));
             }
             ctx.insert("resourcePath".into(), json!(p.to_string_lossy()));
             ctx.insert("resourceFilename".into(), json!(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
@@ -63,6 +111,9 @@ impl Workbench {
         }
         if let Some(d) = is_dir {
             ctx.insert("explorerResourceIsFolder".into(), json!(d));
+        }
+        if let Some(p) = &path {
+            ctx.insert("resourceRole".into(), json!(resource_role(p)));
         }
         if let Some(v) = view {
             ctx.insert("view".into(), json!(v));
@@ -110,17 +161,71 @@ impl Workbench {
     /// `views` : vues des Mods (balisage `.nuiv` compris).
     pub(super) fn on_views(self: &Rc<Self>, e: &Value) {
         let views = e.get("views").and_then(Value::as_array).cloned().unwrap_or_default();
+        *self.ui_views.borrow_mut() = views.clone();
         for err in self.sidebar.set_views(&views) {
             self.panel.log(&format!("Vue de Mod illisible : {err}"));
         }
         self.refresh_view_titles();
     }
 
-    /// `viewSet` : propriétés des widgets d'une vue `.nuiv`.
+    /// `viewSet` : propriétés des widgets d'une vue `.nuiv` (barre latérale
+    /// ou onglet).
     pub(super) fn on_view_set(&self, e: &Value) {
         let view = str_of(e, "view");
-        if !self.sidebar.set_view_values(&view, e.get("values").unwrap_or(&Value::Null)) {
+        let values = e.get("values").unwrap_or(&Value::Null);
+        if let Some(tab) = self.view_tabs.borrow().get(&view) {
+            tab.view.set_values(values);
+            return;
+        }
+        if !self.sidebar.set_view_values(&view, values) {
             self.panel.log(&format!("view/set : vue inconnue « {view} »"));
+        }
+    }
+
+    /// `viewOpen` : vue `location: editor` dans un onglet (créé au premier
+    /// appel), vue de la barre latérale montrée.
+    pub(super) fn on_view_open(self: &Rc<Self>, e: &Value) {
+        let id = str_of(e, "view");
+        let Some(v) = self.ui_views.borrow().iter().find(|v| str_of(v, "id") == id).cloned() else { return };
+        if v.get("location").and_then(Value::as_str).unwrap_or("sidebar") != "editor" {
+            self.sidebar.show_container(v.get("container").and_then(Value::as_str).unwrap_or("scm"));
+            return;
+        }
+        let title = Some(str_of(e, "title")).filter(|t| !t.is_empty()).unwrap_or_else(|| str_of(&v, "title"));
+        // Chemin relatif : jamais celui d'un fichier (toujours absolus).
+        let key = std::path::PathBuf::from(&title);
+        if self.editors.show_if_open(&key) {
+            return;
+        }
+        let tab = match ViewTab::new(&id, &v) {
+            Ok(t) => t,
+            Err(err) => return self.show_error(&format!("Vue « {title} » illisible"), &err),
+        };
+        let me = Rc::downgrade(self);
+        tab.view.action.connect(move |a: &mod_views::ViewAction| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "viewAction", "view": a.view, "item": a.item, "action": a.action, "value": a.value}));
+            }
+        });
+        self.view_tabs.borrow_mut().insert(id.clone(), tab.clone());
+        self.view_tab_paths.borrow_mut().insert(key.clone(), id.clone());
+        self.editors.open_custom(&key, tab, StandardIcon::Page);
+        self.post_to_mods(json!({"type": "viewOpened", "view": id}));
+    }
+
+    /// `projectLayout` : organisation des projets réunie par le Core.
+    pub(super) fn on_project_layout(&self, e: &Value) {
+        let layout = crate::workspace::ProjectLayout::from_json(e.get("layout").unwrap_or(&Value::Null));
+        let on = !layout.module_markers.is_empty() || !layout.source_roots.is_empty();
+        if crate::workspace::set_project_layout(layout) {
+            self.sidebar.set_layout_available(on);
+        }
+    }
+
+    /// Onglet d'une vue fermé.
+    pub(super) fn on_view_tab_closed(&self, path: &Path) {
+        if let Some(id) = self.view_tab_paths.borrow_mut().remove(path) {
+            self.view_tabs.borrow_mut().remove(&id);
         }
     }
 
@@ -343,6 +448,27 @@ enum PaletteTarget {
     Mod(String),
 }
 
+/// Rôle d'un chemin dans l'organisation des projets des Mods : `module`
+/// (dossier de module), `sources`, `tests`, `resources`, `testResources`
+/// (racine ou dossier dessous), sinon vide.
+pub(super) fn resource_role(path: &Path) -> &'static str {
+    use crate::workspace::{folder_role, FolderRole};
+    if path.is_dir() && folder_role(path) == FolderRole::Module {
+        return "module";
+    }
+    for p in path.ancestors().take(24) {
+        match folder_role(p) {
+            FolderRole::Sources => return "sources",
+            FolderRole::Tests => return "tests",
+            FolderRole::Resources => return "resources",
+            FolderRole::TestResources => return "testResources",
+            FolderRole::Module => return "",
+            _ => {}
+        }
+    }
+    ""
+}
+
 /// Raccourci affiché : touche principale de l'OS.
 fn display_key(k: &str) -> String {
     k.replace("Primary", if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" })
@@ -380,5 +506,43 @@ mod tests {
         assert_eq!(normalize_key("ctrl+shift+g"), "Primary+Shift+G");
         assert_eq!(normalize_key("cmd+alt+f12"), "Primary+Alt+F12");
         assert_eq!(normalize_key("shift+enter"), "Shift+Enter");
+    }
+}
+
+/// Vue `.nuiv` d'un Mod dans un onglet d'éditeur (`location: editor`).
+pub(super) struct ViewTab {
+    root: VBoxLayout,
+    pub view: Rc<mod_views::ModView>,
+}
+
+impl ViewTab {
+    fn new(id: &str, v: &Value) -> Result<Rc<Self>, String> {
+        let markup = str_of(v, "markupPath");
+        if markup.is_empty() {
+            return Err("la vue n'a pas de balisage .nuiv (markup)".into());
+        }
+        let view = mod_views::ModView::new(id);
+        let style = str_of(v, "stylePath");
+        let style = (!style.is_empty()).then(|| std::path::PathBuf::from(style));
+        view.load_markup(Path::new(&markup), style.as_deref(), &str_of(v, "mod"))?;
+        let root = VBoxLayout::with_spacing(0);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        root.add_widget(&view.root);
+        Ok(Rc::new(Self { root, view }))
+    }
+}
+
+impl super::editors::CustomDoc for ViewTab {
+    fn widget(&self) -> &VBoxLayout {
+        &self.root
+    }
+
+    fn is_modified(&self) -> bool {
+        false
+    }
+
+    fn save(&self, _: &Path) -> Result<(), String> {
+        Ok(())
     }
 }

@@ -26,10 +26,6 @@ pub enum ExplorerCommand {
     Delete(PathBuf),
     /// Montrer dans l'Explorateur, le Finder ou Fichiers.
     Reveal(PathBuf),
-    /// Classe Java ou Kotlin dans ce dossier (package déduit).
-    NewClass(PathBuf),
-    /// Module Maven ou Gradle du projet.
-    NewModule,
     /// Ajouter un dossier à l'espace de travail.
     AddFolder,
     /// Retirer un dossier de l'espace de travail (rien n'est supprimé).
@@ -130,12 +126,12 @@ pub struct Sidebar {
     /// Fichier créé depuis l'explorateur (après écriture de son contenu
     /// initial).
     pub file_created: Signal<PathBuf>,
-    /// Mod Java et Kotlin présent : classes et modules dans l'explorateur.
-    jvm: Cell<bool>,
+    /// Organisation des projets déclarée par un Mod (modules, racines de
+    /// sources) : vue Projet proposée.
+    layout: Cell<bool>,
     /// Reconnaît les fichiers lançables (« Choisir comme fichier à exécuter »).
     /// (langages qui ont un débogueur).
     pub runnable_languages: RefCell<Vec<String>>,
-    module_button: RefCell<Option<PushButton>>,
     /// Vue Projet (packages) ou vue fichiers, pour les projets Java et
     /// Kotlin.
     project_view: Cell<bool>,
@@ -247,11 +243,10 @@ impl Sidebar {
             page_shown: Signal::new(),
             row_dropped: Signal::new(),
             files_dropped: Signal::new(),
-            jvm: Cell::new(false),
+            layout: Cell::new(false),
             project_view: Cell::new(true),
             view_button: RefCell::new(None),
             runnable_languages: RefCell::new(Vec::new()),
-            module_button: RefCell::new(None),
         };
         s.show(View::Explorer);
         s
@@ -360,18 +355,6 @@ impl Sidebar {
 
     /// Met à jour la page Mods et crée les conteneurs et vues contribués.
     pub fn set_mods(self: &Rc<Self>, mods: &[Value]) {
-        let jvm = mods.iter().any(|m| {
-            str_of(m, "state") != "disabled"
-                && m.pointer("/contributes/commands").and_then(Value::as_array).is_some_and(|c| c.iter().any(|c| c.get("id").and_then(Value::as_str) == Some("java.newModule")))
-        });
-        self.jvm.set(jvm);
-        if let Some(b) = self.module_button.borrow().as_ref() {
-            b.set_visible(jvm);
-        }
-        if let Some(b) = self.view_button.borrow().as_ref() {
-            b.set_visible(jvm);
-        }
-        self.apply_project_view();
         let infos: Vec<ModInfo> = mods
             .iter()
             .map(|m| ModInfo {
@@ -728,20 +711,7 @@ impl Sidebar {
             });
             a
         };
-        let mut menu = Menu::new("");
-        if self.jvm.get() {
-            // Sans borne sur la racine : sous Windows elle peut s'écrire
-            // autrement (\\?\, casse) que le dossier cliqué.
-            let in_sources = dir
-                .ancestors()
-                .take(12)
-                .any(|p| matches!(workspace::folder_role(p), FolderRole::Sources | FolderRole::Tests));
-            if in_sources {
-                menu = menu.action(&act("ctx.new_class", "Nouvelle classe Java ou Kotlin…", ExplorerCommand::NewClass(dir.clone())));
-            }
-            menu = menu.action(&act("ctx.new_module", "Nouveau module…", ExplorerCommand::NewModule)).separator();
-        }
-        let mut menu = menu
+        let mut menu = Menu::new("")
             .action(&act("ctx.new_file", "Nouveau fichier…", ExplorerCommand::NewFile(dir.clone())))
             .action(&act("ctx.new_folder", "Nouveau dossier…", ExplorerCommand::NewFolder(dir.clone())))
             .separator();
@@ -800,7 +770,7 @@ impl Sidebar {
 
     /// Vue Projet (packages façon NetBeans) seulement avec le Mod Java.
     fn apply_project_view(&self) {
-        let on = self.jvm.get() && self.project_view.get();
+        let on = self.layout.get() && self.project_view.get();
         if let Some(b) = self.view_button.borrow().as_ref() {
             b.set_icon(if self.project_view.get() { StandardIcon::Folder } else { StandardIcon::Code });
             b.set_tool_tip(if self.project_view.get() { "Afficher les dossiers" } else { "Afficher les packages (vue Projet)" });
@@ -811,6 +781,17 @@ impl Sidebar {
         }
     }
 
+    /// Organisation des projets des Mods changée : vue Projet proposée si
+    /// un Mod déclare des modules ; l'arborescence est relue.
+    pub fn set_layout_available(&self, on: bool) {
+        self.layout.set(on);
+        if let Some(b) = self.view_button.borrow().as_ref() {
+            b.set_visible(on);
+        }
+        self.apply_project_view();
+        self.refresh_tree();
+    }
+
     /// Boutons de l'en-tête de l'explorateur.
     fn add_explorer_tools(self: &Rc<Self>) {
         let tools: [(StandardIcon, &str, u8); 4] = [
@@ -819,23 +800,10 @@ impl Sidebar {
             (StandardIcon::Refresh, "Actualiser l'explorateur", 2),
             (StandardIcon::CollapseAll, "Tout replier", 3),
         ];
-        let module = PushButton::new("");
-        module.set_icon(StandardIcon::Extensions);
-        module.add_class("explorer-tool");
-        module.set_tool_tip("Nouveau module Java ou Kotlin…");
-        module.set_visible(self.jvm.get());
-        let me = Rc::downgrade(self);
-        module.clicked().connect(move |_| {
-            if let Some(me) = me.upgrade() {
-                me.explorer_command.emit(&ExplorerCommand::NewModule);
-            }
-        });
-        self.explorer_tools.add_widget(&module);
-        *self.module_button.borrow_mut() = Some(module);
         let view = PushButton::new("");
         view.set_icon(StandardIcon::Code);
         view.add_class("explorer-tool");
-        view.set_visible(self.jvm.get());
+        view.set_visible(self.layout.get());
         let me = Rc::downgrade(self);
         view.clicked().connect(move |_| {
             if let Some(me) = me.upgrade() {
