@@ -95,6 +95,11 @@ public:
     // Traite un message recu (objet ou lot JSON-RPC).
     void receive(std::string_view message);
 
+    // Observe chaque message envoye (`outgoing`) ou recu, tel quel (trace du
+    // protocole). Vide : plus d'observation.
+    using Tap = std::function<void(bool outgoing, std::string_view message)>;
+    void set_tap(Tap tap);
+
     // Echoue toutes les requetes en attente ; plus rien n'est envoye ensuite.
     void close(std::string reason = "connexion fermee");
     [[nodiscard]] bool closed() const;
@@ -116,6 +121,8 @@ private:
     std::unordered_map<std::string, NotificationHandler> notifications_;
     std::function<void(std::string_view, const Json&)> other_;
     std::unordered_map<std::int64_t, ResponseCallback> pending_;
+    std::shared_ptr<const Tap> tap_;  // sous mutex_
+    [[nodiscard]] std::shared_ptr<const Tap> tap() const;
 };
 
 }  // namespace eu::rpc

@@ -349,7 +349,7 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.6");
+    CHECK(init["host"]["modApi"] == "1.7");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -648,4 +648,64 @@ TEST_CASE("interactions : questions, vues en onglet, modeles et renommage", "[mo
     auto none = wait_for(h, result_of(6));
     REQUIRE(none);
     CHECK((*none)["result"]["edits"].empty());
+}
+
+TEST_CASE("services entre Mods : declaration, appel, permission, version", "[mods][host][services]") {
+    const Json caller_perm{{"id", "mod.services"}, {"scope", {{"services", {"test.calcul"}}}}};
+    const auto dir = make_mods(
+        "europa-contract-services",
+        {{"com.europaide.test", {{"services", {{"test.calcul", "1.2.0"}, {"autre.vole", "1.0.0"}}}, {"contributes", {{"commands", commands({"test.call"})}}}}},
+         {"com.europaide.ami", {{"permissions", Json::array({caller_perm})}, {"contributes", {{"commands", commands({"ami.call"})}}}}},
+         {"com.europaide.intrus", {{"contributes", {{"commands", commands({"intrus.call"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+
+    // Liste : seulement les services dans l'espace de noms du Mod.
+    auto list = run(h, 1, "ami.call", {"services/list"});
+    REQUIRE(list["result"].is_array());
+    REQUIRE(list["result"].size() == 1);
+    CHECK(list["result"][0]["service"] == "test.calcul");
+    CHECK(list["result"][0]["mod"] == "com.europaide.test");
+
+    // Appel : le Core demarre le fournisseur et lui passe l'appelant.
+    CHECK(run(h, 2, "ami.call", {"services/call", {{"service", "test.calcul"}, {"method", "add"}, {"params", {{"a", 2}, {"b", 3}}}}})["result"] == 5);
+    auto who = run(h, 3, "ami.call", {"services/call", {{"service", "test.calcul"}, {"method", "who"}}});
+    CHECK(who["result"]["caller"] == "com.europaide.ami");
+    // Version : plage non servie.
+    auto old = run(h, 4, "ami.call", {"services/call", {{"service", "test.calcul"}, {"method", "add"}, {"version", "^2.0"}}});
+    CHECK(old["result"]["code"] == -32011);
+    // Sans la permission mod.services : refuse.
+    auto denied = run(h, 5, "intrus.call", {"services/call", {{"service", "test.calcul"}, {"method", "add"}}});
+    CHECK(denied["result"]["code"] == -32010);
+    // Service hors de l'espace de noms du fournisseur : inconnu.
+    auto stolen = run(h, 6, "ami.call", {"services/call", {{"service", "autre.vole"}, {"method", "add"}}});
+    CHECK(stolen["result"]["code"] == -32011);
+    // Erreur du fournisseur transmise a l'appelant.
+    auto bad = run(h, 7, "ami.call", {"services/call", {{"service", "test.calcul"}, {"method", "nope"}}});
+    CHECK(bad["result"]["error"].get<std::string>().find("inconnue") != std::string::npos);
+}
+
+TEST_CASE("trace du protocole d'un Mod", "[mods][host][trace]") {
+    const auto dir = make_mods("europa-contract-trace", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.echo"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    h.post(Json{{"type", "setTrace"}, {"mod", "com.europaide.test"}, {"on", true}});
+    run(h, 1, "test.echo", {42});
+    auto out = wait_for(h, [](const Json& e) {
+        return e["type"] == "trace" && e["direction"] == "out" && e["message"].get<std::string>().find("command/execute") != std::string::npos;
+    });
+    REQUIRE(out);
+    CHECK((*out)["mod"] == "com.europaide.test");
+    auto in = wait_for(h, [](const Json& e) { return e["type"] == "trace" && e["direction"] == "in" && e["message"].get<std::string>().find("42") != std::string::npos; });
+    REQUIRE(in);
+    // Etat detaille : trace active, messages comptes.
+    auto state = state_of(h.list(), "com.europaide.test");
+    CHECK(state["trace"] == true);
+    CHECK(state["messages"]["sent"].get<std::uint64_t>() > 0);
+    CHECK(state["messages"]["received"].get<std::uint64_t>() > 0);
+    // Coupee : plus de trace.
+    h.post(Json{{"type", "setTrace"}, {"mod", "*"}, {"on", false}});
+    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "mods"; }));
+    run(h, 2, "test.echo", {"silence"});
+    CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "trace" && e["message"].get<std::string>().find("silence") != std::string::npos; }, std::chrono::seconds(1)));
 }

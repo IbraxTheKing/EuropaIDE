@@ -1,0 +1,5 @@
+/* Styles de la vue du Modèle : seulement des propriétés natives. */
+#modele { spacing: 8; margin: 12; }
+.modele-titre { text-style: title; }
+.modele-aide { text-style: caption; }
+.modele-boutons { spacing: 6; }

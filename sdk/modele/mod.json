@@ -1,0 +1,44 @@
+{
+  "$schema": "https://schemas.europaide.org/mod/v1.json",
+  "manifestVersion": 1,
+  "id": "com.europaide.modele",
+  "name": "Modèle de Mod",
+  "version": "0.1.0",
+  "description": "Point de départ d'un nouveau Mod : commande, vue .nuiv/.nuis, paramètre, évènements et service offert aux autres Mods.",
+  "category": "integration",
+  "publisher": "europaide",
+  "license": "MIT",
+  "engines": { "core": "*", "modApi": "^1.7" },
+  "activation": ["onCommand:modele.bonjour", "onView:modele.vue"],
+  "entryPoints": {
+    "process": { "executable": "bin/europa-mod-modele${exe}" }
+  },
+  "services": { "modele.compteur": "1.0.0" },
+  "permissions": [],
+  "contributes": {
+    "commands": [
+      { "id": "modele.bonjour", "title": "Dire bonjour", "category": "Modèle" },
+      { "id": "modele.compter", "title": "Compter un clic (service)", "category": "Modèle" }
+    ],
+    "menus": {
+      "commandPalette": [{ "command": "modele.bonjour" }, { "command": "modele.compter" }]
+    },
+    "viewContainers": [{ "id": "modele", "title": "Modèle", "icon": "extensions" }],
+    "views": [
+      {
+        "id": "modele.vue",
+        "title": "Modèle",
+        "location": "sidebar",
+        "container": "modele",
+        "markup": "resources/views/modele.nuiv",
+        "style": "resources/views/modele.nuis"
+      }
+    ],
+    "settings": {
+      "type": "object",
+      "properties": {
+        "salutation": { "type": "string", "default": "Bonjour", "description": "Mot affiché par « Dire bonjour »." }
+      }
+    }
+  }
+}

@@ -43,7 +43,10 @@
         <List id="mods-list"/>
       </ScrollArea>
       <Label id="mod-detail" class="note">Aucun Mod trouvé. Ils sont cherchés dans le dossier mods/ à côté d'EuropaIDE (ou EUROPA_MODS_DIR).</Label>
-      <Button id="mod-toggle" visible="false">Désactiver</Button>
+      <HBox class="mod-actions">
+        <Button id="mod-toggle" visible="false">Désactiver</Button>
+        <Button id="mod-trace" visible="false">Tracer le protocole</Button>
+      </HBox>
     </VBox>
   </Stack>
 </VBox>

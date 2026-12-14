@@ -402,6 +402,15 @@ impl Workbench {
             "status" => {
                 self.status.set_mod_item(self, e);
             }
+            "trace" => {
+                let arrow = match text("direction").as_str() {
+                    "out" => "→",
+                    "in" => "←",
+                    _ => "·",
+                };
+                let who = e.get("mod").and_then(Value::as_str).map(|m| m.rsplit('.').next().unwrap_or(m).to_string()).unwrap_or_default();
+                self.panel.log(&format!("[trace {who}] {arrow} {}", text("message")));
+            }
             "output" | "log" => {
                 for line in text("text").lines() {
                     self.panel.log(&format!("[{short}] {line}"));
@@ -648,6 +657,15 @@ impl Workbench {
         self.sidebar.mod_enabled.connect(move |(id, on)| {
             if let Some(me) = me.upgrade() {
                 me.post_to_mods(json!({"type": if *on { "enable" } else { "disable" }, "id": id}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.sidebar.mod_trace_toggled.connect(move |(id, on)| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "setTrace", "mod": id, "on": on}));
+                if *on {
+                    me.panel.log(&format!("Trace du protocole de {id} : messages dans ce panneau (→ vers le Mod, ← reçus)."));
+                }
             }
         });
         self.wire_language();

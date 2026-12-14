@@ -61,3 +61,6 @@ add_subdirectory(web)
 add_subdirectory(intelligence)
 add_subdirectory(java)
 add_subdirectory(typescript)
+
+# Modele de Mod du SDK (dans aucune edition ; construit pour ses tests).
+add_subdirectory(${PROJECT_SOURCE_DIR}/sdk/modele ${CMAKE_BINARY_DIR}/sdk/modele)

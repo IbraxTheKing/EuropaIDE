@@ -217,6 +217,25 @@ public:
     // recoit [{oldPath, newPath}] et renvoie un WorkspaceEdit (ou null).
     void on_will_rename(std::function<Json(const Json& files)> handler);
 
+    // ── Mod API 1.7 : services entre Mods ──
+    // Un service est declare dans mod.json (« services »: {"java.project":
+    // "1.0.0"}, dans l'espace de noms du Mod) ; les autres Mods l'appellent
+    // via le Core avec la permission mod.services (portee « services »).
+    // Le gestionnaire s'execute sur le fil de travail ; une exception devient
+    // une erreur pour l'appelant. A declarer avant run().
+    using ServiceHandler = std::function<Json(const std::string& method, const Json& params, const std::string& caller)>;
+    void provide_service(std::string service, ServiceHandler handler);
+    // Appelle `method` du service (version : plage semver, « * » par defaut).
+    // Bloquant : jamais depuis le fil de lecture, ni depuis un gestionnaire
+    // de service si l'autre Mod peut rappeler celui-ci (interblocage) ;
+    // exception en cas d'erreur.
+    Json call_service(std::string_view service, std::string_view method, Json params = Json::object(), std::string_view version = "*");
+    // Sans bloquer : `then(resultat, erreur)` sur le fil de travail.
+    void call_service_async(std::string service, std::string method, Json params,
+                            std::function<void(Json result, std::string error)> then, std::string version = "*");
+    // Services disponibles : [{service, version, mod, state}].
+    Json list_services();
+
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);
 

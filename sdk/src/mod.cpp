@@ -22,6 +22,7 @@ struct Mod::Impl {
     mutable std::mutex init_mutex;
 
     std::map<std::string, std::function<Json(const Json&)>> commands;
+    std::map<std::string, Mod::ServiceHandler> services;
     std::map<std::string, std::function<void(const Json&, Mod::Reply)>> async_commands;
     std::map<std::string, std::function<void(const Json&)>> notifications;
     std::map<std::string, std::function<Json(const Json&)>> requests;
@@ -547,6 +548,36 @@ void Mod::open_folder(const std::filesystem::path& folder, const std::filesystem
 void Mod::on_will_rename(std::function<Json(const Json&)> handler) {
     on_request("files/willRename", [handler = std::move(handler)](const Json& params) { return handler(params.value("files", Json::array())); });
 }
+
+void Mod::provide_service(std::string service, ServiceHandler handler) {
+    const bool first = impl_->services.empty();
+    impl_->services[std::move(service)] = std::move(handler);
+    if (!first) return;
+    on_request("services/handle", [this](const Json& params) -> Json {
+        const std::string name = params.value("service", std::string());
+        auto it = impl_->services.find(name);
+        if (it == impl_->services.end()) throw std::runtime_error("service inconnu : " + name);
+        return it->second(params.value("method", std::string()), params.value("params", Json()), params.value("caller", std::string()));
+    });
+}
+
+Json Mod::call_service(std::string_view service, std::string_view method, Json params, std::string_view version) {
+    return request("services/call", Json{{"service", service}, {"method", method}, {"params", std::move(params)}, {"version", version}});
+}
+
+void Mod::call_service_async(std::string service, std::string method, Json params, std::function<void(Json, std::string)> then,
+                             std::string version) {
+    auto peer = impl_->peer;
+    std::thread([this, peer, p = Json{{"service", service}, {"method", method}, {"params", std::move(params)}, {"version", version}},
+                 then = std::move(then)]() mutable {
+        auto r = peer->call("services/call", std::move(p), std::chrono::minutes(5));
+        Json result = r ? *r : Json();
+        std::string error = r ? std::string() : r.error().message;
+        post([then = std::move(then), result = std::move(result), error = std::move(error)]() mutable { then(std::move(result), std::move(error)); });
+    }).detach();
+}
+
+Json Mod::list_services() { return request("services/list", Json::object()); }
 
 void Mod::on_will_save(WillSaveHandler handler) { impl_->will_save = std::move(handler); }
 

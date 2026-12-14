@@ -69,6 +69,9 @@ pub struct ModInfo {
     pub activated_by: String,
     /// Évènements d'activation du manifeste.
     pub activation: Vec<String>,
+    /// Description complète donnée par le Core (permissions, services,
+    /// dépendances, processus, trace…).
+    pub raw: Value,
 }
 
 const VIEWS: [(View, StandardIcon, &str); 5] = [
@@ -119,6 +122,7 @@ pub struct Sidebar {
     mods: RefCell<Vec<ModInfo>>,
     mod_detail: Label,
     mod_toggle: PushButton,
+    mod_trace: PushButton,
     /// Fichier choisi dans l'explorateur ou les résultats de recherche.
     pub file_activated: Signal<PathBuf>,
     /// Commande de l'explorateur (barre d'outils, menu contextuel).
@@ -147,6 +151,8 @@ pub struct Sidebar {
     pub view_opened: Signal<String>,
     /// Activer (true) ou désactiver un Mod.
     pub mod_enabled: Signal<(String, bool)>,
+    /// Trace du protocole d'un Mod demandée (id, activée).
+    pub mod_trace_toggled: Signal<(String, bool)>,
     /// Page « Exécution et débogage », remplie par le workbench.
     pub run_page: VBoxLayout,
     /// Page affichée (indice).
@@ -195,6 +201,7 @@ impl Sidebar {
         let mods_list: ListWidget = view.get("mods-list");
         let mod_detail: Label = view.get("mod-detail");
         let mod_toggle: PushButton = view.get("mod-toggle");
+        let mod_trace: PushButton = view.get("mod-trace");
 
         let s = Self {
             root,
@@ -231,6 +238,7 @@ impl Sidebar {
             mods: RefCell::new(Vec::new()),
             mod_detail,
             mod_toggle,
+            mod_trace,
             file_activated: Signal::new(),
             explorer_command: Signal::new(),
             file_created: Signal::new(),
@@ -239,6 +247,7 @@ impl Sidebar {
             extra_context: RefCell::new(None),
             view_opened: Signal::new(),
             mod_enabled: Signal::new(),
+            mod_trace_toggled: Signal::new(),
             run_page: run,
             page_shown: Signal::new(),
             row_dropped: Signal::new(),
@@ -366,6 +375,7 @@ impl Sidebar {
                 error: str_of(m, "error"),
                 activated_by: str_of(m, "activatedBy"),
                 activation: m.get("activation").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+                raw: m.clone(),
             })
             .collect();
         if *self.mods.borrow() != infos {
@@ -462,10 +472,17 @@ impl Sidebar {
                 if !m.error.is_empty() {
                     text = format!("{text}\n\nErreur : {}", m.error);
                 }
+                for line in mod_details(&m.raw) {
+                    text.push('\n');
+                    text.push_str(&line);
+                }
                 self.mod_detail.set_text(text);
                 let disabled = m.state == "disabled" || m.state == "failed";
                 self.mod_toggle.set_text(if disabled { "Activer" } else { "Désactiver" });
                 self.mod_toggle.set_visible(true);
+                let tracing = m.raw.get("trace").and_then(Value::as_bool).unwrap_or(false);
+                self.mod_trace.set_text(if tracing { "Arrêter la trace" } else { "Tracer le protocole" });
+                self.mod_trace.set_visible(true);
             }
             None => {
                 self.mod_detail.set_text(if mods.is_empty() {
@@ -474,8 +491,15 @@ impl Sidebar {
                     "Choisissez un Mod pour voir son état."
                 });
                 self.mod_toggle.set_visible(false);
+                self.mod_trace.set_visible(false);
             }
         }
+    }
+
+    fn toggle_selected_trace(&self) {
+        let Some(m) = self.mods_list.current_row().and_then(|r| self.mods.borrow().get(r).cloned()) else { return };
+        let on = !m.raw.get("trace").and_then(Value::as_bool).unwrap_or(false);
+        self.mod_trace_toggled.emit(&(m.id, on));
     }
 
     fn toggle_selected_mod(&self) {
@@ -985,6 +1009,12 @@ pub fn wire(s: &Rc<Sidebar>) {
         }
     });
     let me = Rc::downgrade(s);
+    s.mod_trace.clicked().connect(move |_| {
+        if let Some(me) = me.upgrade() {
+            me.toggle_selected_trace();
+        }
+    });
+    let me = Rc::downgrade(s);
     s.query.text_changed().connect(move |t| {
         if let Some(me) = me.upgrade() {
             me.run_search(t);
@@ -1046,6 +1076,69 @@ pub(crate) fn rel(root: &Path, p: &Path) -> String {
 }
 
 /// Pourquoi le Mod tourne, ou ce qui le démarrera.
+/// Lignes de détail d'un Mod : processus, services, dépendances,
+/// permissions, messages échangés.
+fn mod_details(m: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let strings = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::Object(o)) => o.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let pid = m.get("pid").and_then(Value::as_i64).filter(|p| *p > 0);
+    let restarts = m.get("restarts").and_then(Value::as_i64).unwrap_or(0);
+    if pid.is_some() || restarts > 0 {
+        let mut l = String::from("Processus");
+        if let Some(p) = pid {
+            l.push_str(&format!(" {p}"));
+        }
+        if restarts > 0 {
+            l.push_str(&format!(", relancé {restarts} fois"));
+        }
+        out.push(format!("{l}."));
+    }
+    let services = strings(m.get("services"));
+    if !services.is_empty() {
+        out.push(format!("Services offerts : {}.", services.join(", ")));
+    }
+    let provides = strings(m.get("provides"));
+    if !provides.is_empty() {
+        out.push(format!("Capacités : {}.", provides.join(", ")));
+    }
+    let deps: Vec<String> = m
+        .get("dependencies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let name = d.get("id").or_else(|| d.get("capability")).and_then(Value::as_str).unwrap_or_default();
+            format!("{name} {}", d.get("version").and_then(Value::as_str).unwrap_or("*"))
+        })
+        .collect();
+    if !deps.is_empty() {
+        out.push(format!("Dépend de : {}.", deps.join(", ")));
+    }
+    let perms: Vec<String> = m.get("permissions").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("id")?.as_str().map(str::to_string)).collect();
+    if !perms.is_empty() {
+        out.push(format!("Permissions : {}.", perms.join(", ")));
+    }
+    if let Some(msgs) = m.get("messages") {
+        let n = |k: &str| msgs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        if n("sent") + n("received") > 0 {
+            out.push(format!("Messages : {} envoyés, {} reçus.", n("sent"), n("received")));
+        }
+    }
+    if m.get("trace").and_then(Value::as_bool) == Some(true) {
+        out.push("Trace du protocole active (panneau Sortie).".into());
+    }
+    if !out.is_empty() {
+        out.insert(0, String::new());
+    }
+    out
+}
+
 fn activation_text(m: &ModInfo) -> String {
     if matches!(m.state.as_str(), "running" | "starting") {
         return format!("Actif{}.", super::workspaces::activation_reason(&m.activated_by));

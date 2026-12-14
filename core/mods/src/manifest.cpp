@@ -147,6 +147,7 @@ Expected<Manifest> parse_manifest(const Json& j, const std::filesystem::path& di
         read("capabilities", m.capability_dependencies);
     }
     if (auto p = j.find("provides"); p != j.end() && p->is_object()) m.provides = *p;
+    if (auto p = j.find("services"); p != j.end() && p->is_object()) m.services = *p;
     if (auto ps = j.find("permissions"); ps != j.end() && ps->is_array()) {
         for (const auto& p : *ps) {
             if (!p.is_object() || str(p, "id").empty()) continue;
