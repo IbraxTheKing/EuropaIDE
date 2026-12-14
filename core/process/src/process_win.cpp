@@ -35,6 +35,7 @@ struct Child::Impl {
     HANDLE err = nullptr;
     std::mutex mutex;
     std::optional<int> status;
+    HANDLE tree = nullptr;  // Job Object propre (Spec::kill_tree)
 };
 
 namespace {
@@ -146,6 +147,7 @@ Child::~Child() {
     close_handle(impl_->out);
     close_handle(impl_->err);
     close_handle(impl_->process);
+    close_handle(impl_->tree);
 }
 
 Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
@@ -248,6 +250,12 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
                           narrow(program.wstring()) + " : " + e);
     }
     if (HANDLE job = job_object()) AssignProcessToJobObject(job, pi.hProcess);
+    // Job imbrique (Windows 8+) : les sous-processus y entrent aussi.
+    HANDLE tree = nullptr;
+    if (spec.kill_tree) {
+        tree = CreateJobObjectW(nullptr, nullptr);
+        if (tree && !AssignProcessToJobObject(tree, pi.hProcess)) close_handle(tree);
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
 
@@ -257,6 +265,7 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
     impl->in = in_w;
     impl->out = out_r;
     impl->err = err_r;
+    impl->tree = tree;
     return std::unique_ptr<Child>(new Child(std::move(impl)));
 }
 
@@ -294,7 +303,9 @@ std::optional<int> Child::try_wait() {
 
 void Child::kill() {
     std::lock_guard lock(impl_->mutex);
-    if (!impl_->status) TerminateProcess(impl_->process, 137);
+    if (impl_->status) return;
+    if (impl_->tree) TerminateJobObject(impl_->tree, 137);
+    TerminateProcess(impl_->process, 137);
 }
 
 long Child::pid() const noexcept { return static_cast<long>(impl_->pid); }

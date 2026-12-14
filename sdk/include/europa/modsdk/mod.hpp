@@ -136,6 +136,31 @@ public:
     // settings() renvoie deja les nouvelles valeurs.
     void on_settings_changed(std::function<void(const Json& settings)> handler);
 
+    // ── Mod API 1.2 : taches et outils ──
+    // Tache : {command, args, cwd, env, label, group, input, background,
+    // capture, dependsOn, dependsOrder, problemMatcher} ou {task: "nom"}.
+    // Demande la permission process.spawn ; « ${workspace} » et « ${modDir} »
+    // sont remplaces. Sortie dans la Sortie de l'IDE, problemes reconnus
+    // dans Problemes.
+
+    // Lance et attend la fin : evenement « ended » ({exitCode, ok,
+    // cancelled, error, durationMs, stdout/stderr si capture}).
+    Json run_task(Json task);
+    // Lance sans attendre ; renvoie l'id d'execution (suivi par on_task).
+    std::string start_task(Json task);
+    bool cancel_task(std::string_view run_id);
+    // Tache nommee (espace de noms du Mod), lancable depuis l'interface.
+    void define_task(Json task);
+    // Analyseur de sortie nomme : {name, regexp, file, line, column,
+    // severity, message, code, source, progress}.
+    void define_problem_matcher(Json matcher);
+    // Etats des taches du Mod (started, progress, diagnostics, ended, et
+    // output si {forwardOutput: true}), sur le fil de travail.
+    void on_task(std::function<void(const Json& event)> handler);
+    // Outil installe ? {name | names, paths, versionArgs, versionRegex,
+    // version (plage)} -> {found, path, version, satisfies, output}.
+    Json detect_tool(Json query);
+
     // Execute `task` sur le fil de travail (apres les taches en attente).
     void post(std::function<void()> task);
 

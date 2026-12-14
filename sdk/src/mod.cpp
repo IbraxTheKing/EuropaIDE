@@ -33,6 +33,7 @@ struct Mod::Impl {
     std::function<void()> focus;
     std::function<void()> shutdown;
     std::function<void(const Json&)> settings_changed;
+    std::function<void(const Json&)> task_event;
 
     // Mod API 1.1 : commandes dynamiques et abonnements (modifiables apres run()).
     std::mutex dyn_mutex;
@@ -149,7 +150,7 @@ int Mod::run() {
     p.on_request("initialize", [&d](const Json& params) -> rpc::Result {
         std::lock_guard lock(d.init_mutex);
         d.init = params;
-        return Json{{"modApi", "1.1"}};
+        return Json{{"modApi", "1.2"}};
     });
     p.on_notification("initialized", [&d](const Json&) {
         // Abonnements declares avant run() : envoyes avant on_initialized.
@@ -180,6 +181,9 @@ int Mod::run() {
             }
             for (auto& h : handlers) h(event, source, data);
         });
+    });
+    p.on_notification("tasks/didChange", [&d](const Json& params) {
+        if (d.task_event) d.post([&d, params] { d.task_event(params); });
     });
     p.on_notification("settings/didChange", [&d](const Json& params) {
         {
@@ -409,6 +413,28 @@ Json Mod::update_setting(std::string_view key, Json value, std::string_view targ
 }
 
 void Mod::on_settings_changed(std::function<void(const Json&)> handler) { impl_->settings_changed = std::move(handler); }
+
+Json Mod::run_task(Json task) {
+    task["wait"] = true;
+    auto r = impl_->peer->call("tasks/run", std::move(task), std::chrono::hours(24));
+    if (!r) throw std::runtime_error("tasks/run : " + r.error().message);
+    return *r;
+}
+
+std::string Mod::start_task(Json task) {
+    task.erase("wait");
+    return request("tasks/run", std::move(task)).value("runId", std::string());
+}
+
+bool Mod::cancel_task(std::string_view run_id) { return request("tasks/cancel", Json{{"runId", run_id}}).get<bool>(); }
+
+void Mod::define_task(Json task) { request("tasks/define", std::move(task)); }
+
+void Mod::define_problem_matcher(Json matcher) { request("tasks/defineMatcher", std::move(matcher)); }
+
+void Mod::on_task(std::function<void(const Json&)> handler) { impl_->task_event = std::move(handler); }
+
+Json Mod::detect_tool(Json query) { return request("tools/detect", std::move(query)); }
 
 void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});

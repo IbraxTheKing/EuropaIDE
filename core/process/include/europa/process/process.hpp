@@ -29,6 +29,10 @@ struct Spec {
     std::filesystem::path cwd;
     // Variables ajoutees ou remplacees dans l'environnement herite.
     std::vector<std::pair<std::string, std::string>> env;
+    // kill() arrete aussi les processus lances par l'enfant (groupe de
+    // processus sous POSIX, Job Object sous Windows) : taches de
+    // construction (make, gradle…) dont les sous-processus doivent suivre.
+    bool kill_tree = false;
 };
 
 class Child {

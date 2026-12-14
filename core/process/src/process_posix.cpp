@@ -38,6 +38,7 @@ struct Child::Impl {
     int err = -1;
     std::mutex wait_mutex;
     std::optional<int> status;
+    bool group = false;  // enfant chef de son groupe de processus
 };
 
 namespace {
@@ -154,6 +155,7 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
         if (::getppid() != parent) ::_exit(127);
 #endif
         ::signal(SIGPIPE, SIG_DFL);
+        if (spec.kill_tree) ::setpgid(0, 0);
         ::dup2(in[0], 0);
         ::dup2(out[1], 1);
         ::dup2(err[1], 2);
@@ -186,6 +188,8 @@ Expected<std::unique_ptr<Child>> Child::spawn(const Spec& spec) {
 
     auto impl = std::make_unique<Impl>();
     impl->pid = pid;
+    impl->group = spec.kill_tree;
+    if (spec.kill_tree) ::setpgid(pid, pid);  // aussi cote parent : pas de course avec kill()
     impl->in = in[1];
     impl->out = out[0];
     impl->err = err[0];
@@ -243,7 +247,9 @@ std::optional<int> Child::try_wait() {
 
 void Child::kill() {
     std::lock_guard lock(impl_->wait_mutex);
-    if (!impl_->status) ::kill(impl_->pid, SIGKILL);
+    if (impl_->status) return;
+    if (impl_->group) ::kill(-impl_->pid, SIGKILL);
+    ::kill(impl_->pid, SIGKILL);
 }
 
 long Child::pid() const noexcept { return impl_->pid; }

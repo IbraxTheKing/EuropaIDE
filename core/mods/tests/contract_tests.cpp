@@ -348,5 +348,53 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.1");
+    CHECK(init["host"]["modApi"] == "1.2");
+}
+
+TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
+    const std::string exe = eu::path_to_utf8(EUROPA_TEST_TASK);
+    const Json matcher{{"name", "test.cc"}, {"regexp", R"(^(.+):(\d+):(\d+): (error|warning): (.*)$)"}};
+    const Json build{{"name", "test.build"}, {"label", "Construire"}, {"group", "build"}, {"command", exe},
+                     {"args", {"err:src/x.cpp:2:3: error: boom", "exit:1"}}, {"problemMatcher", "test.cc"}};
+    const Json spawn{{"id", "process.spawn"}, {"reason", "Lancer les outils de test."}};
+    const Json test_extra{{"permissions", Json::array({spawn})},
+                          {"contributes", {{"commands", commands({"test.task", "test.detect"})}, {"problemMatchers", Json::array({matcher})}, {"tasks", Json::array({build})}}}};
+    const auto dir = make_mods("europa-contract-tasks", {{"com.europaide.test", test_extra},
+                                                         {"com.europaide.ami", {{"contributes", {{"commands", commands({"ami.task"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    auto defs = wait_for(h, [](const Json& e) { return e["type"] == "tasks"; });
+    REQUIRE(defs);
+    REQUIRE((*defs)["definitions"].size() == 1);
+    CHECK((*defs)["definitions"][0]["name"] == "test.build");
+
+    // L'interface lance la tache : sortie, diagnostics dans Problemes, fin.
+    h.post(Json{{"type", "runTask"}, {"task", "test.build"}, {"requestId", 1}});
+    auto r = wait_for(h, result_of(1));
+    REQUIRE(r);
+    const std::string run_id = (*r)["result"]["runId"];
+    auto diag = wait_for(h, [](const Json& e) { return e["type"] == "diagnostics" && e["server"] == "task:test.build" && !e["diagnostics"].empty(); });
+    REQUIRE(diag);
+    CHECK((*diag)["diagnostics"][0]["message"] == "boom");
+    CHECK((*diag)["path"].get<std::string>().find("x.cpp") != std::string::npos);
+    auto ended = wait_for(h, [&](const Json& e) { return e["type"] == "task" && e["event"] == "ended" && e["runId"] == run_id; });
+    REQUIRE(ended);
+    CHECK((*ended)["exitCode"] == 1);
+
+    // Un Mod lance une tache ponctuelle et attend son resultat.
+    auto done = run(h, 2, "test.task", {{{"command", exe}, {"args", {"out:salut"}}, {"wait", true}, {"capture", true}}})["result"];
+    CHECK(done["ok"] == true);
+    CHECK(done["stdout"].get<std::string>().find("salut") != std::string::npos);
+    // Le Mod proprietaire est prevenu des etats de ses taches.
+    REQUIRE(wait_for(h, output_containing("tache ended")));
+
+    // Sans process.spawn : refuse.
+    CHECK(run(h, 3, "ami.task", {{{"command", exe}}})["result"]["code"] == -32010);
+
+    // Detection d'outil : chemin, version, plage.
+    auto tool = run(h, 4, "test.detect", {{{"paths", {exe}}, {"versionArgs", {"out:outil version 1.2.3"}}, {"version", ">=1.0"}}})["result"];
+    CHECK(tool["found"] == true);
+    CHECK(tool["version"] == "1.2.3");
+    CHECK(tool["satisfies"] == true);
+    CHECK(run(h, 5, "test.detect", {{{"names", {"europa-outil-absent"}}}})["result"]["found"] == false);
 }

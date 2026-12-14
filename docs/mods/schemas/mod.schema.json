@@ -606,6 +606,99 @@
               }
             }
           }
+        },
+        "problemMatchers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/problemMatcher"
+          },
+          "description": "Analyseurs de sortie des tâches (lignes → diagnostics)."
+        },
+        "tasks": {
+          "type": "array",
+          "description": "Tâches lancées par le gestionnaire de tâches du Core (permission process.spawn requise).",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Identifiant dans un espace de noms du Mod."
+              },
+              "label": {
+                "type": "string"
+              },
+              "group": {
+                "type": "string",
+                "description": "build, test, run, clean… (libre)."
+              },
+              "command": {
+                "type": "string",
+                "description": "Programme : nom cherché dans le PATH, chemin absolu, ou chemin relatif au Mod. Variables ${workspace}, ${modDir}, ${exe}, ${platform}."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Relatif à l'espace de travail ; défaut : sa racine."
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "input": {
+                "type": "string"
+              },
+              "background": {
+                "type": "boolean",
+                "description": "Tâche longue (serveur, surveillance) : hors limite de parallélisme."
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "dependsOrder": {
+                "enum": [
+                  "sequence",
+                  "parallel"
+                ]
+              },
+              "problemMatcher": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/problemMatcher"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "$ref": "#/$defs/problemMatcher"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
         }
       }
     },
@@ -897,6 +990,63 @@
           "type": "boolean",
           "default": false,
           "description": "true = demandée à l'exécution, le Mod fonctionne sans."
+        }
+      }
+    },
+    "problemMatcher": {
+      "type": "object",
+      "required": [
+        "name",
+        "regexp"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Nom dans un espace de noms du Mod (« cpp.gcc »)."
+        },
+        "regexp": {
+          "type": "string",
+          "description": "Expression régulière ECMAScript appliquée à chaque ligne de sortie."
+        },
+        "file": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "severity": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "message": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "code": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source": {
+          "type": "string"
+        },
+        "defaultSeverity": {
+          "enum": [
+            "error",
+            "warning",
+            "info",
+            "hint"
+          ]
+        },
+        "progress": {
+          "type": "string",
+          "description": "Expression dont le groupe 1 est un pourcentage."
         }
       }
     }
