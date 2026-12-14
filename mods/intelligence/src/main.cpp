@@ -447,7 +447,7 @@ private:
             std::lock_guard lock(slot_mutex);
             slot = child;
         }
-        (void)child->write(curl_config(url, api_key(), body));
+        (void)child->write(curl_config(url, api_key(), std::make_optional<Json>(body)));
         child->close_stdin();
         std::string err;
         std::thread errs([&] {
