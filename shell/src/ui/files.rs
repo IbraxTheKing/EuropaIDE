@@ -453,6 +453,7 @@ impl Workbench {
     }
 
     fn quit_now(&self) {
+        self.save_session();
         self.shutdown_mods();
         self.window.set_confirm_close(false);
         self.window.close();

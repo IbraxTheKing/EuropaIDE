@@ -11,6 +11,7 @@ mod highlight;
 mod lsp;
 mod mods;
 mod recent;
+mod session;
 mod ui;
 mod workspace;
 
@@ -67,12 +68,18 @@ fn main() -> ExitCode {
     let app = nativeui::Application::new("org.europaide.EuropaIDE");
     ui::install_styles();
     let workbench = ui::Workbench::with_workspace(spec, core_version);
-    for f in paths {
+    let files: Vec<PathBuf> = paths.collect();
+    // Sans fichier demandé : les fichiers de la dernière fois sur ce dossier.
+    if files.is_empty() {
+        workbench.restore_session();
+    }
+    for f in files {
         let f = if f.is_absolute() { f } else { root.join(f) };
         workbench.open(&f);
     }
     workbench.show();
     app.exec();
+    workbench.save_session();
     workbench.shutdown_mods();
     ExitCode::SUCCESS
 }

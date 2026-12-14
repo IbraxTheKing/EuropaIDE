@@ -27,6 +27,7 @@ mod drops;
 mod editors;
 mod errors;
 mod files;
+mod find;
 mod graph_editor;
 mod hover;
 mod inline;
@@ -36,6 +37,7 @@ mod mod_views;
 mod navigation;
 mod panel;
 mod run_targets;
+mod settings_page;
 mod sidebar;
 mod structure;
 mod terminal;
@@ -118,6 +120,8 @@ pub struct Workbench {
     palette_titles: RefCell<Vec<(String, String, Option<String>)>>,
     /// Dernière liste des Mods et tâches définies (menu « Outils »).
     last_mods: RefCell<Vec<Value>>,
+    /// Page Paramètres (créée à la première ouverture).
+    settings_page: RefCell<Option<Rc<settings_page::SettingsPage>>>,
     task_definitions: RefCell<Vec<Value>>,
     /// Éditeurs spécialisés des Mods et sessions ouvertes.
     custom_editors: RefCell<Vec<Value>>,
@@ -235,6 +239,7 @@ impl Workbench {
             toolbar_entries: RefCell::new(Vec::new()),
             palette_titles: RefCell::new(Vec::new()),
             last_mods: RefCell::new(Vec::new()),
+            settings_page: RefCell::new(None),
             task_definitions: RefCell::new(Vec::new()),
             custom_editors: RefCell::new(Vec::new()),
             sessions: RefCell::new(Vec::new()),
@@ -392,6 +397,7 @@ impl Workbench {
                 self.sidebar.set_mods(&list);
                 self.report_activations(&list);
                 *self.last_mods.borrow_mut() = list.clone();
+                self.refresh_settings_page();
                 self.install_mod_commands(&list);
                 self.on_languages_changed(&list);
                 self.on_debuggers_changed(&list);
@@ -631,6 +637,13 @@ impl Workbench {
         self.editors.cursor_moved.connect(move |pos| {
             if let Some(me) = me.upgrade() {
                 me.status.set_position(*pos);
+                // Plusieurs curseurs : leur nombre dans la barre d'état.
+                let n = me.editors.current_editor().map_or(1, |e| e.cursor_count());
+                if n > 1 {
+                    if let Some((l, c)) = *pos {
+                        me.status.position.set_text(format!("Ligne {l}, colonne {c} ({n} curseurs)"));
+                    }
+                }
                 me.show_mark_at_cursor();
             }
         });
@@ -849,6 +862,132 @@ impl Workbench {
         }
     }
 
+    /// Commande sur l'éditeur courant (rien sans document texte).
+    fn with_editor(&self, f: impl FnOnce(&Rc<code_editor::CodeEditor>)) {
+        if let Some(e) = self.editors.current_editor() {
+            f(&e);
+        }
+    }
+
+    /// Rouvrir les fichiers au démarrage (`editor.restoreSession`, oui par défaut).
+    fn restore_enabled(&self) -> bool {
+        mods::load_settings(&self.sidebar.root()).get(settings_page::RESTORE_SESSION).and_then(Value::as_bool).unwrap_or(true)
+    }
+
+    /// Enregistre les fichiers ouverts, l'onglet actif et les curseurs du dossier.
+    pub fn save_session(&self) {
+        if !self.restore_enabled() {
+            return;
+        }
+        let files = self.editors.open_documents().into_iter().map(|(p, e)| {
+            let (l, c) = e.cursor();
+            (p, l, c)
+        });
+        let s = crate::session::Session { files: files.collect(), active: self.editors.current_path() };
+        if let Err(e) = crate::session::save(&self.current_location(), &s) {
+            self.panel.log(&format!("Session non enregistrée : {e}"));
+        }
+    }
+
+    /// Rouvre les fichiers de la dernière session sur ce dossier.
+    pub fn restore_session(&self) {
+        if !self.restore_enabled() {
+            return;
+        }
+        let Some(s) = crate::session::load(&self.current_location()) else { return };
+        for (p, line, col) in &s.files {
+            self.open(p);
+            if let Some(e) = self.editors.editor_for(p) {
+                e.go_to_line(*line, Some(*col));
+            }
+        }
+        if let Some(a) = &s.active {
+            self.open(a);
+        }
+    }
+
+    /// Ctrl+, : page Paramètres (apparence, éditeur, Mods).
+    fn open_settings(self: &Rc<Self>) {
+        let existing = self.settings_page.borrow().clone();
+        let page = match existing {
+            Some(p) => p,
+            None => {
+                let p = settings_page::SettingsPage::new();
+                let w = Rc::downgrade(self);
+                p.setting_changed.connect(move |(m, key, value, workspace)| {
+                    if let Some(me) = w.upgrade() {
+                        let target = if *workspace { "workspace" } else { "user" };
+                        me.post_to_mods(json!({"type": "updateSetting", "mod": m, "key": key, "value": value, "target": target}));
+                        me.status.set_message(&format!("Paramètre « {key} » enregistré ({}).", if *workspace { "projet" } else { "utilisateur" }));
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.mod_toggled.connect(move |(id, on)| {
+                    if let Some(me) = w.upgrade() {
+                        me.post_to_mods(json!({"type": if *on { "enable" } else { "disable" }, "id": id}));
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.shell_setting.connect(move |(key, value)| {
+                    let Some(me) = w.upgrade() else { return };
+                    let (user, _) = mods::settings_files(&me.sidebar.root());
+                    match mods::write_top_setting(&user, key, value.clone()) {
+                        Ok(()) => me.status.set_message(&format!("Paramètre « {key} » enregistré.")),
+                        Err(e) => me.show_error("Paramètre non enregistré", &e),
+                    }
+                });
+                let w = Rc::downgrade(self);
+                p.open_file.connect(move |workspace| {
+                    let Some(me) = w.upgrade() else { return };
+                    let (user, ws) = mods::settings_files(&me.sidebar.root());
+                    let file = if *workspace { ws } else { user };
+                    if !file.exists() {
+                        if let Err(e) = mods::write_top_setting(&file, "$schema", Value::Null) {
+                            return me.show_error("Fichier de paramètres impossible à créer", &e);
+                        }
+                    }
+                    me.open(&file);
+                });
+                let w = Rc::downgrade(self);
+                p.action.connect(move |id| {
+                    if let Some(me) = w.upgrade() {
+                        me.trigger_action(id);
+                    }
+                });
+                *self.settings_page.borrow_mut() = Some(p.clone());
+                p
+            }
+        };
+        let shell = mods::load_settings(&self.sidebar.root());
+        page.set_data(&self.last_mods.borrow(), &shell);
+        self.editors.open_tool("settings", "Paramètres", StandardIcon::Settings, &page.root);
+        page.focus_search();
+    }
+
+    /// Les Mods ont changé : la page Paramètres ouverte suit.
+    fn refresh_settings_page(&self) {
+        let page = self.settings_page.borrow().clone();
+        if let Some(p) = page.filter(|_| self.editors.tool_open("settings")) {
+            p.set_data(&self.last_mods.borrow(), &mods::load_settings(&self.sidebar.root()));
+        }
+    }
+
+    /// Ctrl+G : demande une ligne (et une colonne : « 12:5 »).
+    fn prompt_go_to_line(&self) {
+        let Some(e) = self.editors.current_editor() else { return };
+        let (line, _) = e.cursor();
+        let n = e.line_count();
+        let input = nativeui::system::DialogInput { text: line.to_string(), placeholder: format!("1 à {n}"), selection: None };
+        let w = Rc::downgrade(&e);
+        nativeui::system::ask_text(Some(&self.window), "Aller à la ligne", &format!("Ligne (1 à {n}), ou ligne:colonne."), "Aller", input, move |t| {
+            let (Some(e), Some(t)) = (w.upgrade(), t) else { return };
+            let mut parts = t.trim().splitn(2, [':', ',']);
+            let Some(line) = parts.next().and_then(|l| l.trim().parse::<usize>().ok()) else { return };
+            let col = parts.next().and_then(|c| c.trim().parse::<usize>().ok());
+            e.go_to_line(line, col);
+        });
+    }
+
     fn install_actions(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
         let weak = move || me.upgrade();
@@ -951,6 +1090,12 @@ impl Workbench {
             }
         });
         let w2 = weak.clone();
+        let settings = self.action("app.settings", "Paramètres…", Some("Primary+,"), move |_| {
+            if let Some(me) = w2() {
+                me.open_settings();
+            }
+        });
+        let w2 = weak.clone();
         let quit = self.action("app.quit", "Quitter", Some("Primary+Q"), move |_| {
             if let Some(me) = w2() {
                 me.request_quit();
@@ -959,6 +1104,29 @@ impl Workbench {
 
         let format = self.action("edit.format", "Mettre en forme le document", Some("Shift+Alt+F"), |w| w.format_document());
         let find = self.action("edit.find_in_files", "Rechercher dans les fichiers", Some("Primary+Shift+F"), |w| w.show_view(View::Search));
+        // Recherche dans le document (barre en haut de l'éditeur).
+        let find_doc = self.action("edit.find", "Rechercher…", Some("Primary+F"), |w| w.with_editor(|e| e.open_find(false)));
+        let replace_doc = self.action("edit.replace", "Remplacer…", Some("Primary+H"), |w| w.with_editor(|e| e.open_find(true)));
+        let find_next = self.action("edit.find_next", "Occurrence suivante", Some("F3"), |w| w.with_editor(|e| e.find_next(false)));
+        let find_prev = self.action("edit.find_previous", "Occurrence précédente", Some("Shift+F3"), |w| w.with_editor(|e| e.find_next(true)));
+
+        // Sélection : curseurs multiples et lignes.
+        let add_next = self.action("selection.add_next", "Ajouter l'occurrence suivante", Some("Primary+D"), |w| w.with_editor(|e| e.add_next_occurrence()));
+        let all_occ = self.action("selection.all_occurrences", "Sélectionner toutes les occurrences", Some("Primary+Shift+L"), |w| w.with_editor(|e| e.select_all_occurrences()));
+        let cursor_up = self.action("selection.cursor_above", "Ajouter un curseur au-dessus", Some("Primary+Alt+Up"), |w| w.with_editor(|e| e.add_cursor_vertical(true)));
+        let cursor_down = self.action("selection.cursor_below", "Ajouter un curseur en dessous", Some("Primary+Alt+Down"), |w| w.with_editor(|e| e.add_cursor_vertical(false)));
+        let line_up = self.action("selection.move_line_up", "Déplacer la ligne vers le haut", Some("Alt+Up"), |w| w.with_editor(|e| e.move_lines(true)));
+        let line_down = self.action("selection.move_line_down", "Déplacer la ligne vers le bas", Some("Alt+Down"), |w| w.with_editor(|e| e.move_lines(false)));
+        let copy_up = self.action("selection.copy_line_up", "Dupliquer la ligne au-dessus", Some("Shift+Alt+Up"), |w| w.with_editor(|e| e.copy_lines(true)));
+        let copy_down = self.action("selection.copy_line_down", "Dupliquer la ligne en dessous", Some("Shift+Alt+Down"), |w| w.with_editor(|e| e.copy_lines(false)));
+        let delete_line = self.action("selection.delete_line", "Supprimer la ligne", Some("Primary+Shift+K"), |w| w.with_editor(|e| e.delete_lines()));
+
+        // Pliage du code (blocs repérés par l'indentation, tous langages).
+        let fold = self.action("fold.fold", "Replier le bloc", Some("Primary+-"), |w| w.with_editor(|e| e.fold()));
+        let unfold = self.action("fold.unfold", "Déplier le bloc", Some("Primary+="), |w| w.with_editor(|e| e.unfold()));
+        let fold_all = self.action("fold.fold_all", "Tout replier", Some("Primary+Alt+-"), |w| w.with_editor(|e| e.fold_all()));
+        let unfold_all = self.action("fold.unfold_all", "Tout déplier", Some("Primary+Alt+="), |w| w.with_editor(|e| e.unfold_all()));
+        let go_line = self.action("nav.line", "Aller à la ligne…", Some("Primary+G"), |w| w.prompt_go_to_line());
 
         let explorer = self.action("view.explorer", "Explorateur", Some("Primary+Shift+E"), |w| w.show_view(View::Explorer));
         let search = self.action("view.search", "Recherche", None, |w| w.show_view(View::Search));
@@ -1054,6 +1222,8 @@ impl Workbench {
                 .separator()
                 .action(&close)
                 .separator()
+                .action(&settings)
+                .separator()
                 .action(&quit),
             Menu::new("Édition")
                 .action(&undo)
@@ -1069,7 +1239,22 @@ impl Workbench {
                 .action(&quick_fix)
                 .action(&rename_symbol)
                 .separator()
+                .action(&find_doc)
+                .action(&replace_doc)
+                .action(&find_next)
+                .action(&find_prev)
                 .action(&find),
+            Menu::new("Sélection")
+                .action(&add_next)
+                .action(&all_occ)
+                .action(&cursor_up)
+                .action(&cursor_down)
+                .separator()
+                .action(&line_up)
+                .action(&line_down)
+                .action(&copy_up)
+                .action(&copy_down)
+                .action(&delete_line),
             Menu::new("Affichage")
                 .action(&palette)
                 .separator()
@@ -1084,10 +1269,12 @@ impl Workbench {
                 .action(&problems)
                 .action(&terminal)
                 .separator()
+                .submenu(Menu::new("Pliage").action(&fold).action(&unfold).action(&fold_all).action(&unfold_all))
+                .separator()
                 .submenu(theme_menu)
                 .separator()
                 .action(&refresh),
-            Menu::new("Aller").action(&definition).action(&references).action(&symbols).separator().action(&hover),
+            Menu::new("Aller").action(&go_line).separator().action(&definition).action(&references).action(&symbols).separator().action(&hover),
             Menu::new("Exécuter")
                 .action(&start)
                 .action(&start_nodebug)
@@ -1311,6 +1498,20 @@ mod tests {
     use nativeui_platform::{Mutation, Prop, UiEvent};
 
     #[test]
+    fn settings_page_opens_once_from_its_shortcut() {
+        let (_app, _b) = headless_app();
+        let d = TempDir::new();
+        let wb = Workbench::new(d.0.clone(), "0.1.0".into());
+        let tabs = wb.editors.tabs.count();
+        wb.trigger_action("app.settings");
+        assert!(wb.editors.tool_open("settings"));
+        assert_eq!(wb.editors.tabs.count(), tabs + 1);
+        wb.trigger_action("app.settings");
+        assert_eq!(wb.editors.tabs.count(), tabs + 1, "une seule page Paramètres");
+        assert!(wb.shortcuts.borrow().iter().any(|(s, id)| id == "app.settings" && s.primary && s.key == Key::Char(',')));
+    }
+
+    #[test]
     fn style_sheets_are_valid() {
         for (name, text) in [
             ("europaide.nuis", include_str!("../../ui/europaide.nuis")),
@@ -1337,7 +1538,7 @@ mod tests {
             Mutation::Set { prop: Prop::MenuBar(m), .. } => Some(m.clone()),
             _ => None,
         });
-        assert_eq!(menus.expect("menus").len(), 6);
+        assert_eq!(menus.expect("menus").len(), 7);
 
         wb.open(&file);
         assert_eq!(wb.editors.tabs.count(), 2);

@@ -175,6 +175,27 @@ pub fn load_settings(workspace: &Path) -> Value {
     merged
 }
 
+/// Écrit une clé en tête de `settings.json` (paramètres de l'interface,
+/// `null` la retire). Les commentaires du fichier ne sont pas conservés.
+pub fn write_top_setting(file: &Path, key: &str, value: Value) -> Result<(), String> {
+    let mut all = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&strip_comments(&t)).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let obj = all.as_object_mut().expect("objet");
+    if value.is_null() {
+        obj.remove(key);
+    } else {
+        obj.insert(key.to_string(), value);
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?;
+    std::fs::write(file, text + "\n").map_err(|e| e.to_string())
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("EuropaIDE"))
