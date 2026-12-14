@@ -61,6 +61,11 @@ bool Peer::send(const Json& message) {
     return writer_(text);
 }
 
+void Peer::set_strict_params(bool strict) {
+    std::lock_guard lock(mutex_);
+    strict_params_ = strict;
+}
+
 void Peer::set_tap(Tap t) {
     std::lock_guard lock(mutex_);
     tap_ = t ? std::make_shared<const Tap>(std::move(t)) : nullptr;
@@ -168,13 +173,27 @@ void Peer::dispatch(const Json& message) {
 
     if (method_it != message.end() && method_it->is_string()) {
         const std::string method = method_it->get<std::string>();
+        bool strict = false;
+        {
+            std::lock_guard lock(mutex_);
+            strict = strict_params_;
+        }
+        const bool params_ok = !strict || params.is_object();
         if (id_it != message.end()) {
             // Requete.
+            if (!id_it->is_string() && !id_it->is_number_integer() && !id_it->is_null()) {
+                send_response(nullptr, std::unexpected(ResponseError{codes::InvalidRequest, "identifiant de requete invalide", nullptr}));
+                return;
+            }
             AsyncRequestHandler handler;
             {
                 std::lock_guard lock(mutex_);
                 auto it = requests_.find(method);
                 if (it != requests_.end()) handler = it->second;
+            }
+            if (!params_ok) {
+                send_response(*id_it, std::unexpected(ResponseError{codes::InvalidParams, "params doit etre un objet : " + method, nullptr}));
+                return;
             }
             if (!handler) {
                 send_response(*id_it, std::unexpected(ResponseError{codes::MethodNotFound, "methode inconnue : " + method, nullptr}));
@@ -188,12 +207,16 @@ void Peer::dispatch(const Json& message) {
                 handler(params, r);
             } catch (const RpcException& e) {
                 r(std::unexpected(e.error));
+            } catch (const Json::exception& e) {
+                // Champ manquant ou du mauvais type dans params.
+                r(std::unexpected(ResponseError{codes::InvalidParams, std::string("params invalides : ") + e.what(), nullptr}));
             } catch (const std::exception& e) {
                 r(std::unexpected(ResponseError{codes::InternalError, e.what(), nullptr}));
             }
             return;
         }
         // Notification.
+        if (!params_ok) return;
         NotificationHandler handler;
         std::function<void(std::string_view, const Json&)> other;
         {

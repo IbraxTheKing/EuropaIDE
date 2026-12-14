@@ -64,7 +64,7 @@ std::optional<std::string> FrameReader::next() {
         if (eol == std::string_view::npos) break;
         headers.remove_prefix(eol + 2);
     }
-    if (!length) {
+    if (!length || *length > max_message_) {
         corrupted_ = true;
         return std::nullopt;
     }

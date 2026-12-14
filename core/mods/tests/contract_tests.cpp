@@ -12,6 +12,7 @@
 #include "../src/lsp_session.hpp"
 #include "europa/base/path.hpp"
 #include "europa/mods/host.hpp"
+#include "europa/mods/manifest.hpp"
 #include "europa/mods/semver.hpp"
 #include "europa/mods/settings.hpp"
 #include "europa/mods/when.hpp"
@@ -341,15 +342,17 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     h.start();
     auto denied = run(h, 1, "test.server", {"/usr/bin/true"})["result"];
     CHECK(denied["code"] == -32010);
-    // Avec process.spawn : accepte ; hors portee, seulement journalise.
-    CHECK(run(h, 2, "ami.server", {"/usr/bin/true"})["result"] == Json::object());
-    REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "log" && e.value("text", std::string()).find("hors de la portee") != std::string::npos; }));
+    // Avec process.spawn : la portee « executables » est appliquee.
+    auto outside = run(h, 2, "ami.server", {"/usr/bin/true"})["result"];
+    CHECK(outside["code"] == -32010);
+    CHECK(outside["error"].get<std::string>().find("ne couvre pas") != std::string::npos);
+    CHECK(run(h, 20, "ami.server", {"/opt/outils/node"})["result"] == Json::object());
     const auto perms = state_of(h.list(), "com.europaide.ami")["permissions"];
     REQUIRE(perms.size() == 1);
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.7");
+    CHECK(init["host"]["modApi"] == "1.8");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -708,4 +711,53 @@ TEST_CASE("trace du protocole d'un Mod", "[mods][host][trace]") {
     REQUIRE(wait_for(h, [](const Json& e) { return e["type"] == "mods"; }));
     run(h, 2, "test.echo", {"silence"});
     CHECK_FALSE(wait_for(h, [](const Json& e) { return e["type"] == "trace" && e["message"].get<std::string>().find("silence") != std::string::npos; }, std::chrono::seconds(1)));
+}
+
+TEST_CASE("validation stricte des messages des Mods", "[mods][host][security]") {
+    const auto dir = make_mods("europa-contract-strict", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.call"})}}}}}});
+    TestHost h(config(dir));
+    h.start();
+    // params doit etre un objet : -32602, le gestionnaire n'est pas appele.
+    auto r = run(h, 1, "test.call", {"services/list", Json::array({1, 2})});
+    CHECK(r["result"]["code"] == -32602);
+    // Champ du mauvais type : -32602 aussi (et non une erreur interne).
+    r = run(h, 2, "test.call", {"tasks/cancel", Json{{"runId", Json::array()}}});
+    CHECK(r["result"]["code"] == -32602);
+    // Requete valide : acceptee.
+    r = run(h, 3, "test.call", {"services/list", Json::object()});
+    CHECK_FALSE(r["result"].contains("code"));
+}
+
+TEST_CASE("limite memoire des Mods", "[mods][host][security]") {
+    const auto dir = make_mods("europa-contract-memory",
+                               {{"com.europaide.test", {{"runtime", {{"maxMemoryMb", 64}}}, {"contributes", {{"commands", commands({"test.allocate", "test.echo"})}}}}},
+                                {"com.europaide.libre", {{"contributes", {{"commands", commands({"libre.allocate"})}}}}}});
+    auto c = config(dir);
+    c.watchdog_interval = std::chrono::milliseconds(50);
+    TestHost h(c);
+    h.start();
+    run(h, 1, "test.echo", {1});
+    auto state = state_of(h.list(), "com.europaide.test");
+    CHECK(state["limits"]["maxMemoryMb"] == 64);
+    // Sans limite (ni manifeste ni hote) : rien ne se passe.
+    run(h, 2, "libre.allocate", {80});
+    // 128 Mo de plus que la limite : arret, echec sans relance.
+    h.post(Json{{"type", "command"}, {"command", "test.allocate"}, {"args", {128}}, {"requestId", 3}});
+    auto failed = wait_for(h, [](const Json& e) {
+        if (e["type"] != "mods") return false;
+        auto m = state_of(e["mods"], "com.europaide.test");
+        return m.value("state", std::string()) == "failed";
+    });
+    REQUIRE(failed);
+    auto m = state_of((*failed)["mods"], "com.europaide.test");
+    CHECK(m["error"].get<std::string>().find("limite mémoire dépassée") != std::string::npos);
+    CHECK(state_of(h.list(), "com.europaide.libre")["state"] == "running");
+    CHECK(state_of(h.list(), "com.europaide.libre")["memory"]["peakMB"].get<std::uint64_t>() >= 80);
+}
+
+TEST_CASE("runtime.maxMemoryMb invalide", "[mods][manifest][security]") {
+    const auto dir = make_mods("europa-contract-memory-bad", {{"com.europaide.test", {{"runtime", {{"maxMemoryMb", 8}}}}}});
+    auto parsed = eu::mods::load_manifest(dir / "com.europaide.test" / "mod.json");
+    REQUIRE_FALSE(parsed);
+    CHECK(parsed.error().message().find("maxMemoryMb") != std::string::npos);
 }

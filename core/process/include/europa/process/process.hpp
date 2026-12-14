@@ -8,6 +8,7 @@
 // CreateProcessW sous Windows (sans fenetre de console, tue avec l'IDE).
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -81,6 +82,11 @@ struct Output {
 
 // Valeur d'une variable d'environnement du processus courant (UTF-8).
 [[nodiscard]] std::optional<std::string> get_env(std::string_view name);
+
+// Memoire residente (octets) du processus `pid` ; vide s'il n'existe plus
+// ou si le systeme ne la donne pas. Linux : /proc/<pid>/statm ; macOS :
+// proc_pidinfo ; Windows : WorkingSetSize.
+[[nodiscard]] std::optional<std::uint64_t> resident_bytes(long pid);
 
 // Chemin de l'executable courant.
 [[nodiscard]] std::filesystem::path current_executable();

@@ -6,6 +6,7 @@
 // manifeste complet reste disponible dans `raw` (et `contributes` pour
 // l'interface).
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -58,6 +59,9 @@ struct Manifest {
     std::vector<std::string> activation;
     std::string isolation = "process";
     std::string restart_policy = "on-failure";
+    // runtime.maxMemoryMb : memoire residente maximale du processus du
+    // Mod (0 = limite de l'hote, HostConfig::default_memory_limit_mb).
+    std::uint64_t memory_limit_mb = 0;
     Json contributes = Json::object();
     // Plages de versions acceptees (engines) ; vides : tout.
     std::string engine_core;
