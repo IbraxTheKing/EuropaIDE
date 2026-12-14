@@ -107,6 +107,7 @@ impl Workbench {
         if copied.is_empty() {
             return;
         }
+        self.files_created(&copied);
         self.sidebar.expand(dir);
         self.sidebar.refresh_tree();
         if let [one] = copied.as_slice() {

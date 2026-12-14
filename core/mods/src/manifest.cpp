@@ -268,6 +268,8 @@ const std::set<std::string>& skipped_dirs() {
 
 }  // namespace
 
+bool is_skipped_dir(std::string_view name) { return skipped_dirs().contains(std::string(name)); }
+
 WorkspaceIndex WorkspaceIndex::scan(const std::vector<std::filesystem::path>& roots, int max_depth, std::size_t max_entries) {
     WorkspaceIndex index;
     for (const auto& root : roots) {

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <thread>
 
+#include "../src/lsp_session.hpp"
 #include "europa/base/path.hpp"
 #include "europa/mods/host.hpp"
 #include "europa/mods/semver.hpp"
@@ -348,7 +349,7 @@ TEST_CASE("permissions verifiees par le Core", "[mods][host]") {
     CHECK(perms[0]["id"] == "process.spawn");
     const auto init = run(h, 3, "ami.init")["result"];
     CHECK(init["permissions"] == Json{"process.spawn"});
-    CHECK(init["host"]["modApi"] == "1.2");
+    CHECK(init["host"]["modApi"] == "1.3");
 }
 
 TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, detection d'outils", "[mods][host][tasks]") {
@@ -397,4 +398,80 @@ TEST_CASE("taches des Mods : definitions, analyseurs, attente, permissions, dete
     CHECK(tool["version"] == "1.2.3");
     CHECK(tool["satisfies"] == true);
     CHECK(run(h, 5, "test.detect", {{{"names", {"europa-outil-absent"}}}})["result"]["found"] == false);
+}
+
+TEST_CASE("documents et fichiers : types, fs par le Core, surveillance, willSave", "[mods][host][files]") {
+    const auto ws = std::filesystem::temp_directory_path() / "europa-contract-files-ws";
+    std::filesystem::remove_all(ws);
+    std::filesystem::create_directories(ws / "src");
+    const auto outside = std::filesystem::temp_directory_path() / "europa-contract-files-dehors.txt";
+    std::ofstream(outside) << "secret";
+    const Json fs_write{{"id", "fs.write"}, {"reason", "Ecrire dans le projet."}, {"scope", {{"paths", {"${workspace}"}}}}};
+    const Json test_extra{
+        {"permissions", Json::array({fs_write})},
+        {"contributes",
+         {{"commands", commands({"test.call"})},
+          {"languages", Json::array({{{"id", "txt"}, {"extensions", {".txt"}}}})},
+          {"documentTypes", Json::array({{{"id", "test.diagramme"}, {"name", "Diagramme"}, {"extensions", {".diag.txt"}}, {"editor", "test.editeur"}}})},
+          {"saveParticipants", Json::array({{{"languages", {"txt"}}}})}}}};
+    const auto dir = make_mods("europa-contract-files", {{"com.europaide.test", test_extra},
+                                                         {"com.europaide.ami", {{"contributes", {{"commands", commands({"ami.call"})}}}}}});
+    HostConfig c = config(dir);
+    c.workspace = ws;
+    TestHost h(c);
+    h.start();
+    auto types = wait_for(h, [](const Json& e) { return e["type"] == "documentTypes"; });
+    REQUIRE(types);
+    CHECK((*types)["saveParticipants"].size() == 1);
+
+    // Type de document : l'extension la plus longue l'emporte sur le langage.
+    h.post(Json{{"type", "documentType"}, {"path", eu::path_to_utf8(ws / "a.diag.txt")}, {"requestId", 1}});
+    auto t = wait_for(h, result_of(1));
+    REQUIRE(t);
+    CHECK((*t)["result"]["type"]["id"] == "test.diagramme");
+    CHECK((*t)["result"]["candidates"].size() == 2);
+    CHECK(run(h, 2, "test.call", {"documents/typeOf", {{"path", eu::path_to_utf8(ws / "b.txt")}}})["result"]["type"]["id"] == "txt");
+
+    // fs/* par le Core, dans la portee de la permission.
+    const std::string file = eu::path_to_utf8(ws / "src" / "note.txt");
+    CHECK(run(h, 3, "test.call", {"fs/write", {{"path", file}, {"text", "bonjour"}}})["result"] == Json::object());
+    auto changed = wait_for(h, [&](const Json& e) { return e["type"] == "filesChanged" && e["changes"][0]["path"] == file; });
+    REQUIRE(changed);
+    CHECK((*changed)["changes"][0]["type"] == "created");
+    CHECK((*changed)["source"] == "com.europaide.test");
+    CHECK(run(h, 4, "test.call", {"fs/read", {{"path", file}}})["result"]["text"] == "bonjour");
+    CHECK(run(h, 5, "test.call", {"fs/read", {{"path", file}, {"encoding", "base64"}}})["result"]["base64"] == "Ym9uam91cg==");
+    CHECK(run(h, 6, "test.call", {"fs/stat", {{"path", file}}})["result"]["size"] == 7);
+    CHECK(run(h, 7, "test.call", {"fs/list", {{"path", eu::path_to_utf8(ws / "src")}}})["result"][0]["name"] == "note.txt");
+    // Hors portee, chemin relatif, Mod sans permission : refuse.
+    CHECK(run(h, 8, "test.call", {"fs/read", {{"path", eu::path_to_utf8(outside)}}})["result"]["code"] == -32010);
+    CHECK(run(h, 9, "test.call", {"fs/write", {{"path", "relatif.txt"}, {"text", "x"}}})["result"]["code"] == -32010);
+    CHECK(run(h, 10, "ami.call", {"fs/read", {{"path", file}}})["result"]["code"] == -32010);
+    CHECK(run(h, 11, "ami.call", {"fs/watch", {{"patterns", {"*.txt"}}}})["result"]["code"] == -32010);
+    // Une modification hors portee dans un WorkspaceEdit est refusee.
+    const Json bad_edit{{"edit", {{"changes", {{eu::mods::path_to_uri(outside), Json::array()}}}}}};
+    CHECK(run(h, 12, "test.call", {"documents/applyEdit", bad_edit})["result"]["code"] == -32010);
+
+    // Document ouvert : le Mod lit le texte de l'editeur, pas celui du disque.
+    h.post(Json{{"type", "didOpen"}, {"path", file}, {"language", "txt"}, {"text", "texte non enregistre"}});
+    auto doc = run(h, 13, "test.call", {"documents/get", {{"path", file}}})["result"];
+    CHECK(doc["open"] == true);
+    CHECK(doc["text"] == "texte non enregistre");
+    CHECK(run(h, 14, "test.call", {"documents/list", Json::object()})["result"].size() == 1);
+
+    // Avant l'enregistrement, le participant ajoute un en-tete.
+    h.post(Json{{"type", "willSave"}, {"path", file}, {"requestId", 15}});
+    auto ws_result = wait_for(h, result_of(15));
+    REQUIRE(ws_result);
+    const auto& edits = (*ws_result)["result"]["edit"]["changes"][eu::mods::path_to_uri(eu::path_from_utf8(file))];
+    REQUIRE(edits.size() == 1);
+    CHECK(edits[0]["newText"] == "// en-tete\n");
+    CHECK((*ws_result)["result"]["participants"][0] == "com.europaide.test");
+
+    // Surveillance : le Mod est prevenu des fichiers crees par d'autres.
+    CHECK(run(h, 16, "test.call", {"fs/watch", {{"id", "notes"}, {"patterns", {"src/*.txt"}}}})["result"] == Json::object());
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // releve de reference
+    std::ofstream(ws / "src" / "autre.txt") << "x";
+    REQUIRE(wait_for(h, output_containing("autre.txt")));
+    std::filesystem::remove(outside);
 }

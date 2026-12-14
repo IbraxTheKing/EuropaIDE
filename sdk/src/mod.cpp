@@ -34,6 +34,8 @@ struct Mod::Impl {
     std::function<void()> shutdown;
     std::function<void(const Json&)> settings_changed;
     std::function<void(const Json&)> task_event;
+    Mod::WillSaveHandler will_save;
+    std::map<std::string, std::function<void(const Json&)>> file_watches;  // sous dyn_mutex
 
     // Mod API 1.1 : commandes dynamiques et abonnements (modifiables apres run()).
     std::mutex dyn_mutex;
@@ -185,6 +187,27 @@ int Mod::run() {
     p.on_notification("tasks/didChange", [&d](const Json& params) {
         if (d.task_event) d.post([&d, params] { d.task_event(params); });
     });
+    p.on_notification("fs/didChange", [&d](const Json& params) {
+        std::function<void(const Json&)> h;
+        {
+            std::lock_guard lock(d.dyn_mutex);
+            if (auto it = d.file_watches.find(params.value("id", std::string())); it != d.file_watches.end()) h = it->second;
+        }
+        if (h) d.post([h, changes = params.value("changes", Json::array())] { h(changes); });
+    });
+    if (d.will_save) {
+        p.on_request_async("documents/willSave", [&d](const Json& params, rpc::Responder respond) {
+            d.post([&d, params, respond] {
+                try {
+                    Json edits = d.will_save(path_from_utf8(params.value("path", std::string())), params.value("language", std::string()),
+                                             params.value("text", std::string()));
+                    respond(edits.is_array() ? std::move(edits) : Json::array());
+                } catch (const std::exception& e) {
+                    respond(std::unexpected(rpc::ResponseError{rpc::codes::InternalError, e.what(), nullptr}));
+                }
+            });
+        });
+    }
     p.on_notification("settings/didChange", [&d](const Json& params) {
         {
             std::lock_guard lock(d.init_mutex);
@@ -435,6 +458,58 @@ void Mod::define_problem_matcher(Json matcher) { request("tasks/defineMatcher", 
 void Mod::on_task(std::function<void(const Json&)> handler) { impl_->task_event = std::move(handler); }
 
 Json Mod::detect_tool(Json query) { return request("tools/detect", std::move(query)); }
+
+std::string Mod::read_file(const std::filesystem::path& path) {
+    return request("fs/read", Json{{"path", path_to_utf8(path)}}).value("text", std::string());
+}
+
+void Mod::write_file(const std::filesystem::path& path, std::string_view text) {
+    request("fs/write", Json{{"path", path_to_utf8(path)}, {"text", text}});
+}
+
+Json Mod::stat(const std::filesystem::path& path) { return request("fs/stat", Json{{"path", path_to_utf8(path)}}); }
+
+Json Mod::list_dir(const std::filesystem::path& path) { return request("fs/list", Json{{"path", path_to_utf8(path)}}); }
+
+void Mod::make_dir(const std::filesystem::path& path) { request("fs/mkdir", Json{{"path", path_to_utf8(path)}}); }
+
+void Mod::remove_path(const std::filesystem::path& path, bool recursive) {
+    request("fs/delete", Json{{"path", path_to_utf8(path)}, {"recursive", recursive}});
+}
+
+void Mod::rename_path(const std::filesystem::path& from, const std::filesystem::path& to) {
+    request("fs/rename", Json{{"path", path_to_utf8(from)}, {"to", path_to_utf8(to)}});
+}
+
+void Mod::watch_files(std::string id, std::vector<std::string> patterns, std::function<void(const Json&)> handler) {
+    {
+        std::lock_guard lock(impl_->dyn_mutex);
+        impl_->file_watches[id] = std::move(handler);
+    }
+    request("fs/watch", Json{{"id", id}, {"patterns", std::move(patterns)}});
+}
+
+void Mod::unwatch_files(std::string_view id) {
+    request("fs/unwatch", Json{{"id", id}});
+    std::lock_guard lock(impl_->dyn_mutex);
+    impl_->file_watches.erase(std::string(id));
+}
+
+Json Mod::document_type(const std::filesystem::path& path) { return request("documents/typeOf", Json{{"path", path_to_utf8(path)}}); }
+
+Json Mod::open_documents() { return request("documents/list", Json::object()); }
+
+Json Mod::document(const std::filesystem::path& path) { return request("documents/get", Json{{"path", path_to_utf8(path)}}); }
+
+void Mod::apply_edit(Json workspace_edit, std::string_view label) {
+    request("documents/applyEdit", Json{{"edit", std::move(workspace_edit)}, {"label", label}});
+}
+
+void Mod::on_will_save(WillSaveHandler handler) { impl_->will_save = std::move(handler); }
+
+void Mod::register_save_participant(std::vector<std::string> languages, std::vector<std::string> patterns) {
+    request("documents/registerSaveParticipant", Json{{"languages", std::move(languages)}, {"patterns", std::move(patterns)}});
+}
 
 void Mod::every(std::function<int()> interval_seconds, std::function<void()> task) {
     impl_->periodic.push_back({std::move(interval_seconds), std::move(task)});

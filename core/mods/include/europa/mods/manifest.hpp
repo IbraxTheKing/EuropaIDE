@@ -108,6 +108,9 @@ struct Discovery {
 
 [[nodiscard]] bool glob_match(std::string_view pattern, std::string_view name);
 
+// Dossier jamais parcouru (.git, node_modules, build, target…).
+[[nodiscard]] bool is_skipped_dir(std::string_view name);
+
 // Index des fichiers d'un espace de travail (un ou plusieurs dossiers),
 // construit en un seul parcours : sert a toutes les activations
 // « workspaceContains: » des Mods. Profondeur et nombre d'entrees bornes ;

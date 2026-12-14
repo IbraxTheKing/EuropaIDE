@@ -49,6 +49,7 @@ int main() {
         if (cmd == "task") return ask("tasks/run", arg(0), respond);
         if (cmd == "define") return ask("tasks/define", arg(0), respond);
         if (cmd == "detect") return ask("tools/detect", arg(0), respond);
+        if (cmd == "call") return ask(arg(0).get<std::string>(), arg(1).is_null() ? eu::Json::object() : arg(1), respond);
         if (cmd == "publish") {
             p.notify("events/publish", {{"event", arg(0)}, {"data", arg(1)}});
             return respond(eu::Json::object());
@@ -79,6 +80,14 @@ int main() {
     });
     p.on_notification("settings/didChange", [&](const eu::Json& params) {
         p.notify("output/append", {{"text", "parametres " + params.value("settings", eu::Json()).dump()}});
+    });
+    p.on_notification("fs/didChange", [&](const eu::Json& params) {
+        p.notify("output/append", {{"text", "fichiers " + params.dump()}});
+    });
+    // Participant a l'enregistrement : ajoute un en-tete s'il manque.
+    p.on_request("documents/willSave", [&](const eu::Json& params) -> eu::rpc::Result {
+        if (params.value("text", std::string()).starts_with("// en-tete")) return eu::Json::array();
+        return eu::Json::array({{{"range", {{"start", {{"line", 0}, {"character", 0}}}, {"end", {{"line", 0}, {"character", 0}}}}}, {"newText", "// en-tete\n"}}});
     });
     p.on_request("shutdown", [](const eu::Json&) -> eu::rpc::Result { return nullptr; });
     p.on_notification("exit", [](const eu::Json&) { std::exit(0); });
