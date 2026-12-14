@@ -533,7 +533,7 @@ TEST_CASE("editeurs specialises : declaration, sessions, enregistrement", "[mods
                                       {{"id", "test.bizarre"}, {"kind", "canvas3d"}, {"filePatterns", {"*.y"}}}});  // genre inconnu
     const auto dir = make_mods("europa-contract-editors", {{"com.europaide.test", {{"contributes", {{"commands", commands({"test.echo"})}, {"customEditors", editors}}}}}});
     const auto file = std::filesystem::temp_directory_path() / "europa-contract-editors.lignes";
-    std::ofstream(file) << "a\nb\n";
+    std::ofstream(file, std::ios::binary) << "a\nb\n";
     TestHost h(config(dir));
     h.start();
     auto list = wait_for(h, [](const Json& e) { return e["type"] == "customEditors"; });

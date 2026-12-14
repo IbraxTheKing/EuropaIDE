@@ -54,12 +54,17 @@ struct FileWatcher::State {
         return false;
     }
 
-    void poll() {
+    // `only_if_requested` : releve demande (watch) et pas encore fait par
+    // poll_now() entre-temps ; sinon deux releves se suivraient et le second
+    // pourrait voir un fichier a moitie ecrit.
+    void poll(bool only_if_requested = false) {
         std::lock_guard poll_lock(poll_mutex);
         std::vector<std::filesystem::path> r;
         std::map<std::string, std::vector<std::string>> s;
         {
             std::lock_guard lock(mutex);
+            if (only_if_requested && !poll_requested) return;
+            poll_requested = false;
             r = roots;
             s = subs;
         }
@@ -121,11 +126,10 @@ struct FileWatcher::State {
     void run() {
         std::unique_lock lock(mutex);
         while (!quitting) {
-            cv.wait_for(lock, interval, [&] { return quitting || poll_requested; });
+            const bool requested = cv.wait_for(lock, interval, [&] { return quitting || poll_requested; });
             if (quitting) break;
-            poll_requested = false;
             lock.unlock();
-            poll();
+            poll(requested);
             lock.lock();
         }
     }
