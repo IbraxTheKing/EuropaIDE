@@ -504,10 +504,12 @@
               "location": {
                 "enum": [
                   "sidebar",
+                  "aside",
                   "panel",
                   "editor",
                   "statusbar"
-                ]
+                ],
+                "description": "sidebar : barre latérale de gauche ; aside : volet de droite (bouton dans la barre d'outils, Ctrl+Alt+B) ; editor : onglet d'éditeur."
               },
               "container": {
                 "type": "string",

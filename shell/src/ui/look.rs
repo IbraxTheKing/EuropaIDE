@@ -22,6 +22,8 @@ const FONTS: [(&str, &[u8]); 6] = [
 ];
 /// Police et taille (points) de l'interface.
 const UI_FONT: (&str, f32) = ("Inter", 10.0);
+/// Code en ligne et blocs de code (assistant, Markdown).
+const MONO_FONT: &str = "JetBrains Mono";
 
 /// Un thème : id (nom du fichier), titre, feuille, accent clair et sombre.
 pub struct Theme {
@@ -100,7 +102,12 @@ fn prefs_file() -> Option<PathBuf> {
 
 /// Icônes et polices communes ; à appeler avant `Application::new`.
 pub fn install() {
-    nativeui::set_look(Look { icon_set: IconSet::Bundled, font_files: font_files(), ui_font: Some((UI_FONT.0.into(), UI_FONT.1)) });
+    nativeui::set_look(Look {
+        icon_set: IconSet::Bundled,
+        font_files: font_files(),
+        ui_font: Some((UI_FONT.0.into(), UI_FONT.1)),
+        mono_font: Some(MONO_FONT.into()),
+    });
 }
 
 /// Fichiers des polices : installés à côté de l'exécutable (`fonts/`), sinon

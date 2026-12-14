@@ -1,6 +1,7 @@
 #include "europa/mods/files.hpp"
 
 #include <condition_variable>
+#include <cwctype>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -180,9 +181,26 @@ void FileWatcher::unwatch_prefix(const std::string& prefix) {
 
 void FileWatcher::poll_now() { state_->poll(); }
 
+namespace {
+// Chemin compare : sous Windows, la casse et le separateur ne comptent pas
+// (C:\Projets\a.java et c:/projets/A.java designent le meme fichier).
+std::filesystem::path comparable(const std::filesystem::path& p) {
+    auto out = std::filesystem::weakly_canonical(p).lexically_normal();
+#if defined(_WIN32)
+    std::wstring w = out.native();
+    for (auto& c : w) {
+        if (c == L'/') c = L'\\';
+        else if (c < 128) c = static_cast<wchar_t>(std::towlower(c));
+    }
+    out = std::filesystem::path(w);
+#endif
+    return out;
+}
+}  // namespace
+
 bool path_in_scope(const std::filesystem::path& path, const Json& scope_paths, const PathScope& vars) {
     if (!scope_paths.is_array() || scope_paths.empty()) return true;
-    const auto target = std::filesystem::weakly_canonical(path).lexically_normal();
+    const auto target = comparable(path);
     const auto home = process::get_env("HOME").value_or(process::get_env("USERPROFILE").value_or(std::string()));
     for (const auto& entry : scope_paths) {
         if (!entry.is_string()) continue;
@@ -218,9 +236,14 @@ bool path_in_scope(const std::filesystem::path& path, const Json& scope_paths, c
                 const auto cut = text.find_last_of("/\\", wild);
                 std::string glob = text;
                 if (cut != std::string::npos) {
-                    const auto fixed = std::filesystem::weakly_canonical(path_from_utf8(text.substr(0, cut))).lexically_normal();
+                    const auto fixed = comparable(path_from_utf8(text.substr(0, cut)));
                     glob = path_to_utf8(fixed) + "/" + text.substr(cut + 1);
                 }
+#if defined(_WIN32)
+                for (auto& c : glob) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+#endif
                 std::string t = path_to_utf8(target);
                 for (std::string* s : {&glob, &t}) {
                     for (auto& c : *s) {
@@ -230,7 +253,7 @@ bool path_in_scope(const std::filesystem::path& path, const Json& scope_paths, c
                 if (glob_match(glob, t)) return true;
                 continue;
             }
-            const auto base = std::filesystem::weakly_canonical(b).lexically_normal();
+            const auto base = comparable(b);
             if (target == base) return true;
             const auto rel = target.lexically_relative(base);
             if (!rel.empty() && path_to_utf8(*rel.begin()) != ".." && !rel.is_absolute()) return true;

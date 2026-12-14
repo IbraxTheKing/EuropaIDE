@@ -316,8 +316,9 @@ public:
                     mod_.show_message("error", "Assistant : " + err);
                     return;
                 }
-                if (insert_doc(path, f, r.value("text", std::string())))
-                    mod_.show_message("info", "Commentaire ajouté à " + f.name + " (Ctrl+Z pour annuler).");
+                const std::string why = insert_doc(path, f, r.is_object() ? r.value("text", std::string()) : std::string());
+                if (why.empty()) mod_.show_message("info", "Commentaire ajouté à " + f.name + " (Ctrl+Z pour annuler).");
+                else mod_.show_message("error", "Commentaire de " + f.name + " non ajouté : " + why);
             });
         });
     }
@@ -341,6 +342,7 @@ public:
             return;
         }
         documenting_ = true;
+        doc_error_.clear();
         mod_.output("Assistant : rédaction de " + std::to_string(todo.size()) + " commentaire(s) pour " + eu::path_to_utf8(t->path) + "…\n");
         const std::size_t total = todo.size() + (header ? 1 : 0);
         document_next(t->path, std::move(todo), header, total, 0);
@@ -438,29 +440,30 @@ private:
 
     // Insere la documentation de `f` si sa declaration est toujours la (le
     // texte a pu bouger : on retrouve la fonction par son nom et sa ligne).
-    bool insert_doc(const fs::path& path, const codedoc::FnSpan& f, const std::string& doc) {
-        if (doc.find_first_not_of(" \t\r\n") == std::string::npos) return false;
+    // Renvoie la raison d'un echec, vide si le commentaire est insere.
+    std::string insert_doc(const fs::path& path, const codedoc::FnSpan& f, const std::string& doc) {
+        if (doc.find_first_not_of(" \t\r\n") == std::string::npos) return "le modèle n'a rien proposé";
         std::string text, language;
         try {
             const Json d = mod_.document(path);
             text = d.value("text", std::string());
             language = d.value("language", std::string());
-        } catch (const std::exception&) {
-            return false;
+        } catch (const std::exception& e) {
+            return std::string("document illisible (") + e.what() + ")";
         }
         std::optional<codedoc::FnSpan> now;
         auto dist = [&](const codedoc::FnSpan& g) { return g.decl > f.decl ? g.decl - f.decl : f.decl - g.decl; };
         for (auto& g : codedoc::functions(text, language)) {
             if (g.name == f.name && (!now || dist(g) < dist(*now))) now = std::move(g);
         }
-        if (!now) return false;
+        if (!now) return f.name + " n'est plus dans le fichier";
         const auto [line, indent] = codedoc::doc_insertion(text, language, *now);
-        insert_at(path, text, line, codedoc::format_doc(doc, language, indent, false));
-        return true;
+        return insert_at(path, text, line, codedoc::format_doc(doc, language, indent, false));
     }
 
-    // Insere `block` (lignes terminees par \n) au debut de la ligne `line`.
-    void insert_at(const fs::path& path, const std::string& text, std::size_t line, std::string block) {
+    // Insere `block` (lignes terminees par \n) au debut de la ligne `line` ;
+    // renvoie l'erreur de l'hote (permission, fichier hors du projet…).
+    std::string insert_at(const fs::path& path, const std::string& text, std::size_t line, std::string block) {
         std::size_t lines = 1, last_start = 0;
         for (std::size_t i = 0; i < text.size(); ++i) {
             if (text[i] == '\n') {
@@ -481,7 +484,20 @@ private:
         }
         const Json pos{{"line", line}, {"character", character}};
         const Json edit{{"range", {{"start", pos}, {"end", pos}}}, {"newText", block}};
-        mod_.apply_edit(Json{{"changes", {{eu::modsdk::file_uri(path), Json::array({edit})}}}}, "Commenter");
+        try {
+            mod_.apply_edit(Json{{"changes", {{eu::modsdk::file_uri(path), Json::array({edit})}}}}, "Commenter");
+        } catch (const std::exception& e) {
+            mod_.log(std::string("commentaire non inséré : ") + e.what());
+            return std::string("modification refusée (") + e.what() + ")";
+        }
+        return {};
+    }
+
+    // Premiere raison d'echec de « commenter le fichier » (affichee a la fin).
+    void note_doc_error(const std::string& name, const std::string& why) {
+        if (why.empty()) return;
+        mod_.output("[intelligence] " + name + " : " + why + "\n");
+        if (doc_error_.empty()) doc_error_ = why;
     }
 
     void document_next(fs::path path, std::vector<codedoc::FnSpan> todo, bool header, std::size_t total, std::size_t done) {
@@ -498,16 +514,28 @@ private:
             const Json d = mod_.document(path);
             text = d.value("text", std::string());
             language = d.value("language", std::string());
-            if (!d.value("open", true)) return finish_documenting(total, done);  // fichier ferme : on s'arrete
-        } catch (const std::exception&) {
+            if (!d.value("open", true)) {  // fichier ferme : on s'arrete
+                note_doc_error(f.name, "fichier fermé avant la fin");
+                return finish_documenting(total, done);
+            }
+        } catch (const std::exception& e) {
+            note_doc_error(f.name, std::string("document illisible (") + e.what() + ")");
             return finish_documenting(total, done);
         }
         Json a{{"kind", "function"}, {"language", language}, {"name", f.name}, {"code", codedoc::span_text(text, f)}};
         document(Json::array({a}), [this, path, todo = std::move(todo), header, total, done, f](Json r, std::string err) mutable {
             mod_.post([this, path, todo = std::move(todo), header, total, done, f, r = std::move(r), err = std::move(err)]() mutable {
-                if (!err.empty()) mod_.output("[intelligence] " + err + "\n");
-                const bool ok = err.empty() && insert_doc(path, f, r.value("text", std::string()));
-                document_next(path, std::move(todo), header, total, done + (ok ? 1 : 0));
+                // Une erreur n'arrete pas les fonctions suivantes.
+                std::string why = err;
+                if (why.empty()) {
+                    try {
+                        why = insert_doc(path, f, r.is_object() ? r.value("text", std::string()) : std::string());
+                    } catch (const std::exception& e) {
+                        why = e.what();
+                    }
+                }
+                note_doc_error(f.name, why);
+                document_next(path, std::move(todo), header, total, done + (why.empty() ? 1 : 0));
             });
         });
     }
@@ -527,18 +555,22 @@ private:
             mod_.post([this, path, total, done, r = std::move(r), err = std::move(err)] {
                 std::size_t n = done;
                 const std::string doc = r.is_object() ? r.value("text", std::string()) : std::string();
-                if (err.empty() && doc.find_first_not_of(" \t\r\n") != std::string::npos) {
+                std::string why = err;
+                if (why.empty() && doc.find_first_not_of(" \t\r\n") == std::string::npos) why = "le modèle n'a rien proposé";
+                if (why.empty()) {
                     try {
                         const Json d = mod_.document(path);
                         const std::string now = d.value("text", std::string());
                         const std::string lang = d.value("language", std::string());
                         if (auto line = codedoc::header_line(now, lang)) {
-                            insert_at(path, now, *line, codedoc::format_doc(doc, lang, "", true) + "\n");
-                            ++n;
+                            why = insert_at(path, now, *line, codedoc::format_doc(doc, lang, "", true) + "\n");
+                            if (why.empty()) ++n;
                         }
-                    } catch (const std::exception&) {
+                    } catch (const std::exception& e) {
+                        why = e.what();
                     }
                 }
+                note_doc_error("en-tête du fichier", why);
                 finish_documenting(total, n);
             });
         });
@@ -546,9 +578,10 @@ private:
 
     void finish_documenting(std::size_t total, std::size_t done) {
         documenting_ = false;
-        const std::string m = "Assistant : " + std::to_string(done) + "/" + std::to_string(total) +
-                              " commentaire(s) ajouté(s) (Ctrl+Z annule une insertion à la fois).";
-        mod_.show_message("info", m);
+        std::string m = "Assistant : " + std::to_string(done) + "/" + std::to_string(total) + " commentaire(s) ajouté(s)";
+        if (done < total && !doc_error_.empty()) m += " — " + doc_error_ + " (détails dans Sortie)";
+        else m += " (Ctrl+Z annule une insertion à la fois).";
+        mod_.show_message(done == 0 && total > 0 ? "error" : "info", m);
         mod_.output(m + "\n");
     }
 
@@ -1168,6 +1201,7 @@ private:
     Settings settings_;
     mutable std::mutex mutex_;
     ChatState state_;
+    std::string doc_error_;
     Backend backend_;
     std::atomic<bool> cancel_{false};
     std::thread worker_;

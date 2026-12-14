@@ -87,6 +87,12 @@ impl Workbench {
             }
         });
         let me = Rc::downgrade(self);
+        self.aside.view_command.connect(move |(view, cmd)| {
+            if let Some(me) = me.upgrade() {
+                me.run_contributed(cmd, json!([view]));
+            }
+        });
+        let me = Rc::downgrade(self);
         self.editors.changed.connect(move |_| {
             if let Some(me) = me.upgrade() {
                 me.publish_ui_context();
@@ -162,7 +168,7 @@ impl Workbench {
     pub(super) fn on_views(self: &Rc<Self>, e: &Value) {
         let views = e.get("views").and_then(Value::as_array).cloned().unwrap_or_default();
         *self.ui_views.borrow_mut() = views.clone();
-        for err in self.sidebar.set_views(&views) {
+        for err in self.sidebar.set_views(&views).into_iter().chain(self.aside.set_views(&views)) {
             self.panel.log(&format!("Vue de Mod illisible : {err}"));
         }
         self.refresh_view_titles();
@@ -177,7 +183,7 @@ impl Workbench {
             tab.view.set_values(values);
             return;
         }
-        if !self.sidebar.set_view_values(&view, values) {
+        if !self.sidebar.set_view_values(&view, values) && !self.aside.set_view_values(&view, values) {
             self.panel.log(&format!("view/set : vue inconnue « {view} »"));
         }
     }
@@ -187,6 +193,10 @@ impl Workbench {
     pub(super) fn on_view_open(self: &Rc<Self>, e: &Value) {
         let id = str_of(e, "view");
         let Some(v) = self.ui_views.borrow().iter().find(|v| str_of(v, "id") == id).cloned() else { return };
+        if self.aside.has(&id) {
+            self.show_aside(&id);
+            return;
+        }
         if v.get("location").and_then(Value::as_str).unwrap_or("sidebar") != "editor" {
             self.sidebar.show_container(v.get("container").and_then(Value::as_str).unwrap_or("scm"));
             return;
@@ -311,10 +321,14 @@ impl Workbench {
     }
 
     /// Boutons du titre de chaque vue de Mod (emplacement « view/title »).
-    fn refresh_view_titles(&self) {
+    pub(super) fn refresh_view_titles(&self) {
         for id in self.sidebar.mod_view_ids() {
             let entries = self.menu_entries("view/title", &self.context_for(None, None, Some(&id)));
             self.sidebar.set_view_title_actions(&id, &entries);
+        }
+        if let Some(id) = self.aside.current_id() {
+            let entries = self.menu_entries("view/title", &self.context_for(None, None, Some(&id)));
+            self.aside.set_view_title_actions(&id, &entries);
         }
     }
 

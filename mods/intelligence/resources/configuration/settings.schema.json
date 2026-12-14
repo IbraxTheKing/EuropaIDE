@@ -7,7 +7,7 @@
     "inlineCompletion": { "type": "boolean", "default": true, "description": "Propositions de l'IA en gris pendant la frappe (Tab pour accepter, Ctrl+→ un mot, Échap pour ignorer)." },
     "inlineMaxLines": { "type": "integer", "minimum": 1, "maximum": 30, "default": 6, "description": "Lignes au plus dans une proposition." },
     "commentLanguage": { "type": "string", "default": "français", "description": "Langue des commentaires rédigés par « IA : commenter »." },
-    "endpoint": { "type": "string", "default": "http://127.0.0.1:8080/v1", "description": "Point d'accès compatible OpenAI (llama.cpp, Ollama : http://127.0.0.1:11434/v1, LM Studio…). Réglé, il remplace le modèle téléchargé." },
+    "endpoint": { "type": "string", "description": "Point d'accès compatible OpenAI (llama-server : http://127.0.0.1:8080/v1, Ollama : http://127.0.0.1:11434/v1, LM Studio…). Réglé, il remplace le modèle téléchargé ; vide ou absent : modèle téléchargé depuis la vue Assistant." },
     "model": { "type": "string", "default": "", "description": "Nom du modèle (requis par Ollama ou les services distants ; ignoré par llama.cpp)." },
     "apiKeyEnv": { "type": "string", "default": "", "description": "Variable d'environnement qui contient la clé d'API (la clé n'est jamais écrite dans settings.json)." },
     "systemPrompt": { "type": "string", "description": "Consigne système envoyée en tête de conversation." },

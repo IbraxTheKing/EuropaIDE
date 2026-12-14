@@ -709,6 +709,38 @@ appliqué que s'il est présent (pour vider le champ après un commit, par
 exemple) : le texte que l'utilisateur tape n'est jamais écrasé sinon. Les
 sections vides avec un titre sont masquées.
 
+#### Conversation
+
+Une vue peut afficher une conversation (assistant, discussion) au lieu des
+sections : le champ `conversation` remplace `sections`.
+
+```json
+{
+  "view": "intelligence.chat",
+  "message": "llama-server · qwen2.5-coder",
+  "actions": [{ "id": "new", "title": "Nouvelle conversation", "icon": "add" }],
+  "input": { "placeholder": "Demander à l'assistant…", "action": "ask" },
+  "conversation": {
+    "empty": "Posez une question sur votre code.",
+    "messages": [
+      { "role": "user", "title": "Vous", "markdown": "Explique `somme`" },
+      { "role": "assistant", "title": "Assistant", "markdown": "**somme** additionne…", "pending": true }
+    ]
+  }
+}
+```
+
+Chaque message est rendu en Markdown par des contrôles natifs (texte riche
+NativeUI : titres, listes, citations, tableaux, code en ligne et blocs de
+code avec boutons Copier et Insérer). Un message `pending` (réponse en cours)
+peut être renvoyé à chaque morceau reçu : seul le dernier paragraphe est mis
+à jour. Le champ de saisie est en bas ; Entrée envoie `view/action` avec
+`item: input.action` et `value`.
+
+Emplacement `views[].location: "aside"` : la vue va dans le volet de droite
+(bouton à droite de la barre d'outils, Ctrl+Alt+B), qui reste ouvert à côté
+de l'éditeur et du panneau du bas.
+
 Icônes nommées : `document`, `folder`, `branch`, `refresh`, `add`, `remove`,
 `delete`, `edit`, `play`, `stop`, `server`, `container`, `image`, `volume`,
 `storage`, `network`, `settings`, `search`, `terminal`, `logs`, `code`,

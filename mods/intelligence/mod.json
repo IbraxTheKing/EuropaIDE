@@ -41,11 +41,8 @@
     "process": { "executable": "bin/europa-mod-intelligence${exe}" }
   },
   "contributes": {
-    "viewContainers": [
-      { "id": "intelligence", "title": "Assistant", "icon": "ai" }
-    ],
     "views": [
-      { "id": "intelligence.chat", "title": "Assistant", "location": "sidebar", "container": "intelligence" }
+      { "id": "intelligence.chat", "title": "Assistant IA", "location": "aside", "icon": "ai" }
     ],
     "commands": [
       { "id": "intelligence.newChat", "title": "Nouvelle conversation", "category": "Assistant" },

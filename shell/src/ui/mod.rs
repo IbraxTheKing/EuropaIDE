@@ -18,7 +18,9 @@
 //! `GtkPaned`/`NSSplitView`/grille WinUI, onglets `AdwTabBar`/`TabView`,
 //! menus selon la convention de la plateforme.
 
+mod aside;
 mod code_editor;
+mod conversation;
 mod contributions;
 mod custom_editors;
 mod debug;
@@ -90,6 +92,10 @@ pub struct Workbench {
     /// Volet de gauche (vues et structure), masqué par Ctrl+B.
     left_split: Splitter,
     panel_split: Splitter,
+    /// Volet de droite (vues « aside » des Mods : assistant IA…).
+    pub(crate) aside: Rc<aside::Aside>,
+    aside_split: Splitter,
+    aside_width: Cell<i32>,
     structure: structure::Structure,
     goto_file: LineEdit,
     /// Vue de la fenêtre (ui/workbench.nuiv).
@@ -205,6 +211,11 @@ impl Workbench {
         let structure = structure::Structure::new(&view);
         let goto_file: LineEdit = view.get("goto-file");
         let panel_split: Splitter = view.get("panel-split");
+        let aside = aside::Aside::new();
+        aside.set_visible(false);
+        view.fill("aside", &aside.root);
+        view.fill("aside-buttons", &aside.buttons);
+        let aside_split: Splitter = view.get("aside-split");
         // Tailles par défaut : attribut position de la vue.
         let (side_width, panel_height) = (side_split.position(), panel_split.position());
         let status = StatusBar::new(&view);
@@ -219,6 +230,9 @@ impl Workbench {
             side_split,
             left_split,
             panel_split,
+            aside,
+            aside_split,
+            aside_width: Cell::new(380),
             structure,
             goto_file,
             view,
@@ -403,7 +417,10 @@ impl Workbench {
                 self.on_debuggers_changed(&list);
             }
             "view" => {
-                self.sidebar.update_view(&text("view"), e);
+                let id = text("view");
+                if !self.sidebar.update_view(&id, e) {
+                    self.aside.update_view(&id, e);
+                }
             }
             "status" => {
                 self.status.set_mod_item(self, e);
@@ -666,6 +683,32 @@ impl Workbench {
                 me.post_to_mods(json!({"type": "viewOpened", "view": v}));
             }
         });
+        // Volet de droite : mêmes évènements que les vues de la barre latérale.
+        let me = Rc::downgrade(self);
+        self.aside.view_action.connect(move |a| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "viewAction", "view": a.view, "item": a.item, "action": a.action, "value": a.value}));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.aside.view_opened.connect(move |v| {
+            if let Some(me) = me.upgrade() {
+                me.post_to_mods(json!({"type": "viewOpened", "view": v}));
+                me.refresh_view_titles();
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.aside.toggle_requested.connect(move |id| {
+            if let Some(me) = me.upgrade() {
+                me.toggle_aside(Some(id));
+            }
+        });
+        let me = Rc::downgrade(self);
+        self.aside.insert_code.connect(move |code| {
+            if let Some(me) = me.upgrade() {
+                me.insert_at_cursor(code);
+            }
+        });
         let me = Rc::downgrade(self);
         self.sidebar.mod_enabled.connect(move |(id, on)| {
             if let Some(me) = me.upgrade() {
@@ -742,6 +785,34 @@ impl Workbench {
         let visible = !self.panel.is_visible();
         self.panel.set_visible(visible);
         self.panel_split.set_position(if visible { self.panel_height.get() } else { 0 });
+    }
+
+    /// Montre ou masque le volet de droite avec la vue `id` ; une autre vue
+    /// que celle montrée prend sa place sans masquer le volet.
+    pub fn toggle_aside(&self, id: Option<&str>) {
+        let Some(id) = id.map(str::to_string).or_else(|| self.aside.default_id()) else { return };
+        if self.aside.is_visible() && self.aside.current_id().as_deref() == Some(id.as_str()) {
+            let width = self.aside_split.position();
+            if width > 120 {
+                self.aside_width.set(width);
+            }
+            self.aside.set_visible(false);
+            self.aside_split.set_position(0);
+            return;
+        }
+        self.show_aside(&id);
+    }
+
+    /// Montre la vue `id` dans le volet de droite.
+    pub fn show_aside(&self, id: &str) {
+        if !self.aside.has(id) {
+            return;
+        }
+        if !self.aside.is_visible() {
+            self.aside.set_visible(true);
+            self.aside_split.set_position(self.aside_width.get());
+        }
+        self.aside.show(id);
     }
 
     pub fn show_view(&self, v: View) {
@@ -863,6 +934,19 @@ impl Workbench {
     }
 
     /// Commande sur l'éditeur courant (rien sans document texte).
+    /// Insère `text` à la place de la sélection de l'éditeur courant
+    /// (bouton « Insérer » d'un bloc de code de l'assistant).
+    fn insert_at_cursor(&self, text: &str) {
+        match self.editors.current_editor() {
+            Some(e) => {
+                let (start, end) = e.selection();
+                e.apply_edits(vec![(start, end, text.to_string())]);
+                e.focus();
+            }
+            None => self.status.set_message("Ouvrez un fichier pour y insérer le code."),
+        }
+    }
+
     fn with_editor(&self, f: impl FnOnce(&Rc<code_editor::CodeEditor>)) {
         if let Some(e) = self.editors.current_editor() {
             f(&e);
@@ -1135,6 +1219,7 @@ impl Workbench {
         let mods = self.action("view.mods", "Mods", Some("Primary+Shift+X"), |w| w.show_view(View::Mods));
         let sidebar = self.action("view.sidebar", "Afficher ou masquer la barre latérale", Some("Primary+B"), |w| w.toggle_sidebar());
         let panel = self.action("view.panel", "Afficher ou masquer le panneau", Some("Primary+J"), |w| w.toggle_panel());
+        let aside = self.action("view.aside", "Afficher ou masquer le volet de droite (assistant)", Some("Primary+Alt+B"), |w| w.toggle_aside(None));
         let problems = self.action("view.problems", "Problèmes", Some("Primary+Shift+M"), |w| {
             if !w.panel.is_visible() {
                 w.toggle_panel();
@@ -1266,6 +1351,7 @@ impl Workbench {
                 .separator()
                 .action(&sidebar)
                 .action(&panel)
+                .action(&aside)
                 .action(&problems)
                 .action(&terminal)
                 .separator()

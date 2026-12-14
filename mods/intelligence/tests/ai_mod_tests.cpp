@@ -83,11 +83,12 @@ TEST_CASE("le Mod Intelligence converse en flux avec le modele", "[ai][integrati
         return is_chat(e) && e.value("message", "") != "Réponse en cours…" && e.dump().find("Bonjour !") != std::string::npos;
     });
     REQUIRE(done);
-    const auto& items = (*done)["sections"][0]["items"];
-    CHECK(items[1]["label"] == "Que fait ce programme ?");
-    CHECK(items[2]["label"] == "📎 a.cpp");
-    CHECK(items[3]["label"] == "Assistant");
-    CHECK(items[4]["label"] == "Bonjour !");
+    const auto& messages = (*done)["conversation"]["messages"];
+    REQUIRE(messages.size() == 2);
+    CHECK(messages[0]["role"] == "user");
+    CHECK(messages[0]["markdown"] == "Que fait ce programme ?\n\n📎 a.cpp");
+    CHECK(messages[1]["role"] == "assistant");
+    CHECK(messages[1]["markdown"] == "Bonjour !");
 
     // La cle passe par la configuration sur stdin, jamais par les arguments.
     const auto calls = read(log);
@@ -101,7 +102,7 @@ TEST_CASE("le Mod Intelligence converse en flux avec le modele", "[ai][integrati
     CHECK((*r)["result"].get<std::string>().find("qwen2.5-coder-7b") != std::string::npos);
 
     h.post(Json{{"type", "viewAction"}, {"view", "intelligence.chat"}, {"action", "new"}});
-    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e["sections"][0]["items"].empty(); }));
+    REQUIRE(wait_event(h, [](const Json& e) { return is_chat(e) && e.contains("conversation") && e["conversation"]["messages"].empty(); }));
 }
 
 TEST_CASE("le Mod Intelligence explique les erreurs de connexion", "[ai][integration]") {
@@ -186,6 +187,23 @@ TEST_CASE("le Mod Intelligence complete le code et redige la documentation", "[a
     CHECK(first["range"]["start"]["line"] == 1);
     CHECK(first["range"]["start"]["character"] == 0);
     CHECK(first["newText"] == "    /**\n     * Additionne a et b.\n     * @param a premier terme\n     */\n");
+
+    // Fichier hors du projet : l'hote refuse la modification ; le Mod le dit
+    // au lieu d'annoncer un commentaire ajoute.
+    const auto outside = fs::temp_directory_path() / "europa-ai-hors-projet" / "Out.java";
+    fs::create_directories(outside.parent_path());
+    std::ofstream(outside) << "class Out {\n    int add(int a, int b) {\n        return a + b;\n    }\n}\n";
+    h.post(Json{{"type", "didOpen"}, {"path", eu::path_to_utf8(outside)}, {"language", "java"},
+                {"text", "class Out {\n    int add(int a, int b) {\n        return a + b;\n    }\n}\n"}});
+    h.post(Json{{"type", "command"},
+                {"command", "intelligence.documentFunction"},
+                {"args", Json::array({eu::path_to_utf8(outside), Json{{"line", 2}, {"column", 8}}})},
+                {"requestId", 11}});
+    auto refused = wait_event(h, [](const Json& e) {
+        return e.value("type", "") == "message" && e.value("text", "").find("non ajouté") != std::string::npos;
+    });
+    REQUIRE(refused);
+    CHECK((*refused)["level"] == "error");
 
     // Extrait joint a la conversation, question posee tout de suite.
     h.post(Json{{"type", "command"},

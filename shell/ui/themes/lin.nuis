@@ -9,6 +9,8 @@
     #toolbar, #status-bar { background: #24211e; }
     .tool-pane { background: #2a2622; }
     #welcome { background: #1f1c19; }
+    .md-code { background: #1f1c19; }
+    .chat-user { background: #3a342d; }
     Canvas.code-editor {
         --editor-background: #1f1c19; --editor-text: #e6dccb;
         --editor-gutter-text: #6a6052; --editor-gutter-current: #e6dccb;
@@ -43,6 +45,8 @@
     #toolbar, #status-bar { background: #ece7dd; }
     .tool-pane { background: #f4f1ea; }
     #welcome { background: #fbf9f4; }
+    .md-code { background: #fbf9f4; }
+    .chat-user { background: #e9e3d6; }
     Canvas.code-editor {
         --editor-background: #fbf9f4; --editor-text: #3b3228;
         --editor-gutter-text: #b3a792; --editor-gutter-current: #3b3228;
